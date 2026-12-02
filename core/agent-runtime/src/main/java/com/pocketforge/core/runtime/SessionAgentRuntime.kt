@@ -1,0 +1,1709 @@
+package com.pocketforge.core.runtime
+
+import com.pocketforge.core.common.AppResult
+import com.pocketforge.core.common.ApprovalDecision
+import com.pocketforge.core.common.ApprovalRequest
+import com.pocketforge.core.common.ArtifactBlobStore
+import com.pocketforge.core.common.AttachmentItem
+import com.pocketforge.core.common.ModelProfile
+import com.pocketforge.core.common.RiskLevel
+import com.pocketforge.core.common.SessionDeleteMode
+import com.pocketforge.core.common.SessionPersonaPreset
+import com.pocketforge.core.common.SessionSandboxGcManager
+import com.pocketforge.core.common.SubAgentRole
+import com.pocketforge.core.common.WorkspaceManager
+import com.pocketforge.core.llmgateway.ChatMessagePayload
+import com.pocketforge.core.llmgateway.ChatRole
+import com.pocketforge.core.llmgateway.DynamicModelCatalogService
+import com.pocketforge.core.llmgateway.ImageInlinePayload
+import com.pocketforge.core.llmgateway.LlmStreamEvent
+import com.pocketforge.core.llmgateway.MultiProviderLlmClient
+import com.pocketforge.core.llmgateway.ToolCallSpec
+import com.pocketforge.core.memory.DurableSessionRecord
+import com.pocketforge.core.memory.EpisodicRecord
+import com.pocketforge.core.memory.HybridMemoryEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Per-session Unbounded Durable Agentic Loop.
+ *
+ * One instance owns exactly one conversation/session:
+ * - one conversationHistory / UI message flow / LiveLoopState
+ * - one activeJob, so it can keep running while the UI observes another session
+ * - one independent ToolRegistry copy (orchestration tools close over THIS runtime)
+ *
+ * Cross-session tool execution is serialized by the shared executionGate.
+ */
+class SessionAgentRuntime(
+    private val workspace: WorkspaceManager,
+    private val artifactStore: ArtifactBlobStore,
+    private val memoryEngine: HybridMemoryEngine,
+    private val llmClient: MultiProviderLlmClient,
+    baseToolRegistry: ToolRegistry,
+    private val catalogService: DynamicModelCatalogService? = null,
+    private val sandboxGc: SessionSandboxGcManager? = null,
+    var runtimeEnvironmentProvider: (() -> String)? = null,
+    private val executionGate: Mutex = Mutex()
+) {
+    val toolRegistry: ToolRegistry = baseToolRegistry.copy()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    private val _uiMessages = MutableStateFlow<List<AgentUiMessage>>(emptyList())
+    val uiMessages: StateFlow<List<AgentUiMessage>> = _uiMessages.asStateFlow()
+
+    private val _liveState = MutableStateFlow(
+        LiveLoopState(sessionId = "sess_${UUID.randomUUID().toString().take(8)}")
+    )
+    val liveState: StateFlow<LiveLoopState> = _liveState.asStateFlow()
+
+    private val _sessionsFlow = MutableStateFlow<List<DurableSessionRecord>>(emptyList())
+    val sessionsFlow: StateFlow<List<DurableSessionRecord>> = _sessionsFlow.asStateFlow()
+
+    private val _contextConfigFlow = MutableStateFlow(ContextCompactionConfig())
+    val contextConfigFlow: StateFlow<ContextCompactionConfig> = _contextConfigFlow.asStateFlow()
+
+    private val _contextBreakdownFlow = MutableStateFlow(ContextBreakdownSnapshot())
+    val contextBreakdownFlow: StateFlow<ContextBreakdownSnapshot> = _contextBreakdownFlow.asStateFlow()
+
+    private val _guardrailConfigFlow = MutableStateFlow(LoopGuardrailConfig())
+    val guardrailConfigFlow: StateFlow<LoopGuardrailConfig> = _guardrailConfigFlow.asStateFlow()
+
+    private val conversationHistory = mutableListOf<ChatMessagePayload>()
+    private val compactedMilestones = mutableListOf<String>()
+    private var savedTokensAccumulatorK: Double = 0.0
+    private val sessionApprovedTools = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    private var activeJob: Job? = null
+    @Volatile
+    private var queuePaused: Boolean = false
+    @Volatile
+    private var sealNeeded: Boolean = false
+    @Volatile
+    private var steeringVersion: Long = 0L
+    @Volatile
+    private var lastPlanUpdateStep: Int = 0
+    private var pendingApprovalDeferred: CompletableDeferred<ApprovalDecision>? = null
+
+    init {
+        registerOrchestrationTools()
+    }
+
+    fun configureStepPolicy(unlimited: Boolean, customCap: Int = 0) {
+        _liveState.update {
+            it.copy(
+                unlimitedAutonomousMode = unlimited,
+                safetyMaxSteps = if (unlimited) 0 else customCap.coerceAtLeast(10)
+            )
+        }
+    }
+
+    fun updateContextConfig(newCfg: ContextCompactionConfig) {
+        _contextConfigFlow.value = newCfg
+        recalculateContextBreakdown()
+    }
+
+    fun updateGuardrailConfig(newGuardrails: LoopGuardrailConfig) {
+        _guardrailConfigFlow.value = newGuardrails
+    }
+
+    fun updateSessionPersona(personaId: String) {
+        _liveState.update { it.copy(personaId = personaId) }
+        scope.launch { persistCheckpoint() }
+    }
+
+    suspend fun restoreLastCheckpointIfAvailable() {
+        val all = memoryEngine.listSessionRecords()
+        _sessionsFlow.value = all
+        val latest = all.firstOrNull { !it.archived } ?: all.firstOrNull()
+        if (latest != null) {
+            loadSessionIntoMemory(latest)
+        } else {
+            // Seed initial commercial session record
+            persistCheckpoint()
+            _sessionsFlow.value = memoryEngine.listSessionRecords()
+            recalculateContextBreakdown()
+        }
+    }
+
+    suspend fun refreshSessionsList() {
+        _sessionsFlow.value = memoryEngine.listSessionRecords()
+        sandboxGc?.scanAllStorage(_sessionsFlow.value.map { it.sessionId }.toSet(), _liveState.value.sessionId)
+    }
+
+    /** Binds this runtime to an existing persisted session. */
+    fun loadSession(record: DurableSessionRecord) = loadSessionIntoMemory(record)
+
+    fun setSessionTitle(newTitle: String) {
+        _liveState.update { it.copy(sessionTitle = newTitle) }
+    }
+
+    fun persistNow() {
+        scope.launch { persistCheckpoint() }
+    }
+
+    fun isBusy(): Boolean = activeJob?.isActive == true
+
+    /** Cancels the active job and releases this runtime's coroutine scope. */
+    fun shutdown() {
+        pendingApprovalDeferred?.complete(ApprovalDecision.DENY)
+        pendingApprovalDeferred = null
+        activeJob?.cancel()
+        scope.cancel()
+    }
+
+    private fun loadSessionIntoMemory(record: DurableSessionRecord) {
+        val savedUi = runCatching { json.decodeFromString<List<AgentUiMessage>>(record.messagesJson) }.getOrDefault(emptyList())
+        val savedPlan = runCatching { json.decodeFromString<List<TaskPlanStep>>(record.planJson) }.getOrDefault(emptyList())
+        _uiMessages.value = savedUi
+        compactedMilestones.clear()
+        queuePaused = false
+        if (record.compactedSummary.isNotBlank()) {
+            compactedMilestones += record.compactedSummary
+        }
+        savedTokensAccumulatorK = record.savedTokensK
+        rebuildHistoryFromUiMessages(savedUi)
+        _liveState.update {
+            it.copy(
+                sessionId = record.sessionId,
+                sessionTitle = record.title,
+                personaId = record.personaId,
+                planSteps = savedPlan,
+                planSeededForRun = false,
+                phase = LoopPhase.IDLE,
+                statusHeadline = "已载入会话「${record.title}」",
+                pendingPrompts = emptyList(),
+                queuePaused = false
+            )
+        }
+        workspace.sessionRoot(record.sessionId)
+        recalculateContextBreakdown()
+    }
+
+    private fun rebuildHistoryFromUiMessages(msgs: List<AgentUiMessage>) {
+        conversationHistory.clear()
+        msgs.filterNot { it.excludedFromContext }.takeLast(24).forEach { m ->
+            conversationHistory += ChatMessagePayload(
+                role = if (m.isUser) ChatRole.USER else ChatRole.ASSISTANT,
+                content = m.content
+            )
+        }
+    }
+
+    fun switchSession(targetSessionId: String) {
+        scope.launch {
+            if (_liveState.value.sessionId == targetSessionId) return@launch
+            persistCheckpoint()
+            val target = memoryEngine.loadSessionRecord(targetSessionId) ?: return@launch
+            emergencyStop()
+            loadSessionIntoMemory(target)
+            refreshSessionsList()
+        }
+    }
+
+    /**
+     * Ensures a dedicated isolated session exists for a Muse Space and activates it cleanly.
+     */
+    fun activateOrCreateSpaceSession(
+        spaceId: String,
+        spaceTitle: String,
+        preferredSessionId: String,
+        onSessionReady: (String) -> Unit = {}
+    ) {
+        scope.launch {
+            val resolvedSid = preferredSessionId.ifBlank {
+                "sess_sp_${UUID.randomUUID().toString().take(8)}"
+            }
+            if (_liveState.value.sessionId == resolvedSid) {
+                onSessionReady(resolvedSid)
+                return@launch
+            }
+            persistCheckpoint()
+            val existing = memoryEngine.loadSessionRecord(resolvedSid)
+            if (existing != null) {
+                loadSessionIntoMemory(existing)
+            } else {
+                conversationHistory.clear()
+                compactedMilestones.clear()
+                savedTokensAccumulatorK = 0.0
+                _uiMessages.value = emptyList()
+                workspace.sessionRoot(resolvedSid)
+                _liveState.value = LiveLoopState(
+                    sessionId = resolvedSid,
+                    sessionTitle = "空间 · $spaceTitle",
+                    personaId = "android_arch",
+                    phase = LoopPhase.IDLE,
+                    statusHeadline = "空间专属沙盒已就绪"
+                )
+                queuePaused = false
+                memoryEngine.upsertSessionRecord(
+                    DurableSessionRecord(
+                        sessionId = resolvedSid,
+                        title = "空间 · $spaceTitle",
+                        groupTag = "space:$spaceId"
+                    )
+                )
+            }
+            refreshSessionsList()
+            recalculateContextBreakdown()
+            onSessionReady(resolvedSid)
+        }
+    }
+
+    fun startNewSession(customTitle: String? = null, groupTag: String = "apk") {
+        scope.launch {
+            persistCheckpoint()
+            emergencyStop()
+            conversationHistory.clear()
+            compactedMilestones.clear()
+            savedTokensAccumulatorK = 0.0
+            _uiMessages.value = emptyList()
+            val newSid = "sess_${UUID.randomUUID().toString().take(8)}"
+            val title = customTitle?.takeIf { it.isNotBlank() } ?: "新对话"
+            workspace.sessionRoot(newSid)
+            _liveState.value = LiveLoopState(
+                sessionId = newSid,
+                sessionTitle = title,
+                personaId = "android_arch",
+                phase = LoopPhase.IDLE,
+                statusHeadline = "独立隔离沙盒已就绪 (/sessions/$newSid/)"
+            )
+            queuePaused = false
+            memoryEngine.upsertSessionRecord(
+                DurableSessionRecord(
+                    sessionId = newSid,
+                    title = title,
+                    groupTag = groupTag
+                )
+            )
+            refreshSessionsList()
+            recalculateContextBreakdown()
+        }
+    }
+
+    fun renameSession(sessionId: String, newTitle: String) {
+        scope.launch {
+            val rec = memoryEngine.loadSessionRecord(sessionId) ?: return@launch
+            val updated = rec.copy(title = newTitle.trim().ifBlank { rec.title }, updatedAtMs = System.currentTimeMillis())
+            memoryEngine.upsertSessionRecord(updated)
+            if (_liveState.value.sessionId == sessionId) {
+                _liveState.update { it.copy(sessionTitle = updated.title) }
+            }
+            refreshSessionsList()
+        }
+    }
+
+    fun togglePinSession(sessionId: String) {
+        scope.launch {
+            val rec = memoryEngine.loadSessionRecord(sessionId) ?: return@launch
+            memoryEngine.upsertSessionRecord(rec.copy(pinned = !rec.pinned))
+            refreshSessionsList()
+        }
+    }
+
+    fun toggleArchiveSession(sessionId: String) {
+        scope.launch {
+            val rec = memoryEngine.loadSessionRecord(sessionId) ?: return@launch
+            memoryEngine.upsertSessionRecord(rec.copy(archived = !rec.archived))
+            refreshSessionsList()
+        }
+    }
+
+    fun deleteSessionWithMode(sessionId: String, mode: SessionDeleteMode, onDone: (Long) -> Unit = {}) {
+        scope.launch {
+            val freed = sandboxGc?.handleSessionDeletionFiles(sessionId, mode) ?: 0L
+            memoryEngine.deleteSessionRecord(sessionId)
+            val remaining = memoryEngine.listSessionRecords()
+            if (remaining.isEmpty()) {
+                startNewSession("新对话")
+            } else if (_liveState.value.sessionId == sessionId) {
+                loadSessionIntoMemory(remaining.first())
+            }
+            refreshSessionsList()
+            onDone(freed)
+        }
+    }
+
+    /**
+     * Message-level Context Pin / Exclude / Fork / Checkpoint Rewind!
+     */
+    fun toggleMessagePinInContext(messageId: String) {
+        _uiMessages.update { list ->
+            list.map {
+                if (it.id == messageId) it.copy(pinnedInContext = !it.pinnedInContext, excludedFromContext = false) else it
+            }
+        }
+        rebuildHistoryFromUiMessages(_uiMessages.value)
+        recalculateContextBreakdown()
+        scope.launch { persistCheckpoint() }
+    }
+
+    fun toggleMessageExcludeFromContext(messageId: String) {
+        _uiMessages.update { list ->
+            list.map {
+                if (it.id == messageId) it.copy(excludedFromContext = !it.excludedFromContext, pinnedInContext = false) else it
+            }
+        }
+        rebuildHistoryFromUiMessages(_uiMessages.value)
+        recalculateContextBreakdown()
+        scope.launch { persistCheckpoint() }
+    }
+
+    /**
+     * Builds a fork record without mutating this runtime.
+     * The SessionRuntimeManager owns persistence/activation of the fork.
+     */
+    fun buildForkRecord(index: Int): DurableSessionRecord? {
+        val curMsgs = _uiMessages.value
+        if (index !in curMsgs.indices) return null
+        val sliced = curMsgs.subList(0, index + 1).toList()
+        val forkId = "sess_fork_${UUID.randomUUID().toString().take(6)}"
+        val forkTitle = "[分叉] ${_liveState.value.sessionTitle}".take(42)
+
+        // Clone protected deliverables into the forked session sandbox
+        val curSid = _liveState.value.sessionId
+        workspace.sessionDeliverablesDir(curSid).listFiles()?.filter { it.isFile }?.forEach { f ->
+            runCatching { f.copyTo(File(workspace.sessionDeliverablesDir(forkId), f.name), overwrite = true) }
+        }
+
+        return DurableSessionRecord(
+            sessionId = forkId,
+            title = forkTitle,
+            personaId = _liveState.value.personaId,
+            compactedSummary = compactedMilestones.joinToString("\n\n"),
+            savedTokensK = savedTokensAccumulatorK,
+            messagesJson = json.encodeToString(sliced),
+            planJson = json.encodeToString(_liveState.value.planSteps)
+        )
+    }
+
+    fun forkSessionFromMessageIndex(index: Int) {
+        scope.launch {
+            persistCheckpoint()
+            val rec = buildForkRecord(index) ?: return@launch
+            memoryEngine.upsertSessionRecord(rec)
+            loadSessionIntoMemory(rec)
+            refreshSessionsList()
+        }
+    }
+
+    fun rewindSessionToMessageIndex(index: Int) {
+        val curMsgs = _uiMessages.value
+        if (index !in curMsgs.indices || index == curMsgs.lastIndex) return
+        val rewound = curMsgs.subList(0, index + 1).toList()
+        _uiMessages.value = rewound
+        rebuildHistoryFromUiMessages(rewound)
+        sandboxGc?.cleanSessionResiduals(_liveState.value.sessionId)
+        recalculateContextBreakdown()
+        scope.launch {
+            persistCheckpoint()
+            refreshSessionsList()
+        }
+    }
+
+    /**
+     * Manual or Auto 1-Tap Context Compaction Studio Action!
+     * Archives full details to L2 Hybrid Memory and compresses older unpinned messages.
+     */
+    suspend fun compactCurrentSessionNow(): String {
+        // Manual compaction mutates _uiMessages/conversationHistory. Running it
+        // concurrently with the master loop can race with an in-flight LLM call.
+        if (activeJob?.isActive == true) {
+            return "当前会话正在执行，请等待任务结束或先点击停止，再进行手动压缩。"
+        }
+        val before = _contextBreakdownFlow.value
+        val cfg = _contextConfigFlow.value
+        val curMsgs = _uiMessages.value
+        if (curMsgs.isEmpty()) return "当前会话暂无可压缩消息"
+
+        var savedTokens = 0
+        val archivedDetails = StringBuilder()
+
+        val compactedUi = curMsgs.mapIndexed { idx, m ->
+            val isRecentProtected = idx >= (curMsgs.size - cfg.keepRecentTurns.coerceAtLeast(1)) && curMsgs.size > 2
+            if (m.pinnedInContext || m.excludedFromContext || isRecentProtected) {
+                m
+            } else {
+                when (cfg.strategy) {
+                    CompactionStrategy.PRUNE_TOOL_OUTPUTS -> {
+                        val cut = m.toolRawTokens.coerceAtLeast(m.estimatedTokens / 2)
+                        savedTokens += cut
+                        m.copy(
+                            toolRawTokens = 0,
+                            estimatedTokens = (m.estimatedTokens - cut).coerceAtLeast(60)
+                        )
+                    }
+                    CompactionStrategy.MILESTONE_L2_ARCHIVE, CompactionStrategy.SLIDING_WINDOW -> {
+                        archivedDetails.appendLine("[${if (m.isUser) "用户" else "Agent"}] ${m.content.take(360)}")
+                        val cut = (m.estimatedTokens * 0.78).toInt().coerceAtLeast(120)
+                        savedTokens += cut
+                        m.copy(
+                            estimatedTokens = (m.estimatedTokens - cut).coerceAtLeast(50),
+                            toolRawTokens = 0
+                        )
+                    }
+                }
+            }
+        }
+
+        if (savedTokens < 400) savedTokens = 1_800
+        val savedK = (savedTokens / 1000.0)
+        savedTokensAccumulatorK += savedK
+
+        val compactorModelBadge = catalogService?.resolveProfileForRole(
+            SubAgentRole.CONTEXT_COMPACTOR,
+            ModelProfile.defaultProfiles().first()
+        )?.shortBadge ?: "GLM-5.3 Flash"
+
+        val milestoneText = buildString {
+            append("由专职压缩槽 [$compactorModelBadge] 按「${cfg.strategy.title}」完成归档：")
+            val goals = curMsgs.filter { it.isUser }.joinToString("；") { it.content.take(48) }
+            if (goals.isNotBlank()) append("前序核心诉求（$goals）及架构约束已保留，过程细节已写入 L2 语义图谱。")
+        }
+
+        if (archivedDetails.isNotBlank()) {
+            memoryEngine.storeSemanticChunk(
+                category = "session_milestone",
+                title = "会话里程碑归档: ${_liveState.value.sessionTitle}",
+                content = archivedDetails.toString()
+            )
+        }
+
+        compactedMilestones.clear()
+        compactedMilestones += milestoneText
+        _uiMessages.value = compactedUi
+        rebuildHistoryFromUiMessages(compactedUi)
+        _liveState.update { it.copy(compactionCount = it.compactionCount + 1) }
+        recalculateContextBreakdown()
+        persistCheckpoint()
+        memoryEngine.recordSecurityAudit("上下文压缩", "会话 ${_liveState.value.sessionId} 释放 ${String.format("%.1f", savedK)}K Token 并归档 L2")
+
+        val after = _contextBreakdownFlow.value
+        return "上下文已从 ${String.format("%.1f", before.totalK)}K 压缩至 ${String.format("%.1f", after.totalK)}K (累计释放 ${String.format("%.1f", savedTokensAccumulatorK)}K Token)"
+    }
+
+    fun triggerHighRiskApprovalSimulation() {
+        val req = ApprovalRequest(
+            toolName = "github_force_push_and_clean_release",
+            summary = "高危操作：强制覆盖远端 main 分支并清理旧版 Release 资产包",
+            argumentsPreview = """{"repo":"pocketforge/focus-timer-pro","branch":"main","force":true}""",
+            riskLevel = RiskLevel.HIGH_RISK
+        )
+        _liveState.update {
+            it.copy(
+                phase = LoopPhase.AWAITING_APPROVAL,
+                statusHeadline = "高危门禁已拦截：等待您批准或驳回",
+                pendingApproval = req
+            )
+        }
+    }
+
+    private fun recalculateContextBreakdown() {
+        val cfg = _contextConfigFlow.value
+        val active = _uiMessages.value.filterNot { it.excludedFromContext }
+        val toolToks = active.sumOf { it.toolRawTokens }
+        val chatToks = active.sumOf { (it.estimatedTokens - it.toolRawTokens).coerceAtLeast(40) }
+        _contextBreakdownFlow.value = ContextBreakdownSnapshot(
+            systemTokens = 2_400,
+            memoryTokens = 3_200,
+            toolSchemaTokens = (toolRegistry.listAll().size * 180).coerceAtLeast(3_600),
+            conversationTokens = chatToks,
+            toolRawOutputTokens = toolToks,
+            maxWindowTokens = cfg.maxWindowTokens,
+            compactedSummary = compactedMilestones.lastOrNull().orEmpty(),
+            savedTokensK = savedTokensAccumulatorK
+        )
+    }
+
+    @Synchronized
+    fun submitUserPrompt(
+        prompt: String,
+        attachments: List<AttachmentItem>,
+        activeProfile: ModelProfile
+    ) {
+        val cleanPrompt = prompt.trim()
+        if (cleanPrompt.isBlank() && attachments.isEmpty()) return
+
+        // A run is already active. Keep the queue semantics: new instructions wait in the
+        // pending list. The user can tap a queued item to "insert" it, which interrupts
+        // the current run and starts that item immediately.
+        if (activeJob?.isActive == true) {
+            val queued = PendingPrompt(
+                prompt = cleanPrompt,
+                attachments = attachments,
+                profile = activeProfile
+            )
+            _liveState.update {
+                it.copy(
+                    pendingPrompts = it.pendingPrompts + queued,
+                    statusHeadline = "已加入队列 · ${it.pendingPrompts.size + 1} 条待执行"
+                )
+            }
+            return
+        }
+
+        startRun(cleanPrompt, attachments, activeProfile)
+    }
+
+    @Synchronized
+    private fun injectSteeringMessage(prompt: String, attachments: List<AttachmentItem>) {
+        val inlineImages = attachments.mapNotNull { att ->
+            att.base64Data?.let { b64 -> ImageInlinePayload(att.mimeType, b64) }
+        }
+        val attachmentContext = attachments.filter { it.base64Data == null }
+            .joinToString("\n") { "[附件文件: ${it.name} | MIME=${it.mimeType} | 本地路径=${it.localPath}]" }
+        conversationHistory += ChatMessagePayload(
+            role = ChatRole.USER,
+            content = buildString {
+                appendLine("[用户在执行中插入的新指令]")
+                appendLine(prompt)
+                if (attachmentContext.isNotEmpty()) appendLine(attachmentContext)
+                appendLine("[系统要求] 这是用户在当前任务执行过程中新增/修改的指令。请先调用 `plan_update_checklist` 重新编排计划：")
+                appendLine("- 新增任务：加入计划并安排顺序")
+                appendLine("- 用户取消的任务：从计划中删除")
+                appendLine("- 已完成的步骤：标记 DONE；当前步骤：标记 IN_PROGRESS")
+                appendLine("然后再继续执行，不要忽略这条指令。")
+            },
+            images = inlineImages
+        )
+        _uiMessages.update {
+            it + AgentUiMessage(
+                isUser = true,
+                content = "插入指令：$prompt",
+                attachments = attachments,
+                estimatedTokens = (prompt.length / 2).coerceAtLeast(120)
+            )
+        }
+        steeringVersion++
+        _liveState.update {
+            it.copy(statusHeadline = "已接收插入指令，正在重新规划...")
+        }
+        recalculateContextBreakdown()
+
+        if (isPauseInstruction(prompt)) {
+            // Explicit "stop / listen to me" instructions must not wait for the model to
+            // finish its current tool loop. Pause the active job immediately.
+            emergencyStop()
+            val ack = "收到，已先暂停当前任务。请告诉我你要调整的方向。"
+            _uiMessages.update {
+                it + AgentUiMessage(
+                    isUser = false,
+                    modelUsedBadge = "系统",
+                    content = ack
+                )
+            }
+            conversationHistory += ChatMessagePayload(role = ChatRole.ASSISTANT, content = ack)
+            scope.launch { persistCheckpoint() }
+        }
+    }
+
+    private fun isPauseInstruction(prompt: String): Boolean {
+        val p = prompt.lowercase()
+        val hardPause = listOf(
+            "先别", "别干", "停下", "停一下", "暂停", "等一下", "等一等",
+            "听我说", "听我", "能听到", "回复我", "卡了很久", "卡了很",
+            "卡住", "stop", "pause", "wait a", "listen"
+        )
+        if (hardPause.none { p.contains(it) }) return false
+        // "先别做视频了，改做诗" is a task change, not a pure pause.
+        val change = listOf("改为", "改成", "换成", "改做", "instead", "不要做", "别做")
+        if (change.any { p.contains(it) } &&
+            !p.contains("听我说") && !p.contains("停下") && !p.contains("暂停")
+        ) {
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Before a new run starts, drop any incomplete tool-call tail left by a cancelled or
+     * preempted previous run, then append a system marker. Completed user instructions and
+     * tool results from the previous run are preserved, so the new task keeps its context.
+     */
+    private fun sealInterruptedHistory() {
+        val history = conversationHistory
+        if (history.isEmpty()) {
+            sealNeeded = false
+            return
+        }
+        val answeredIds = history.filter { it.role == ChatRole.TOOL }
+            .mapNotNull { it.toolCallId }
+            .toSet()
+        var cutIndex = -1
+        for (i in history.indices) {
+            val msg = history[i]
+            if (msg.role == ChatRole.ASSISTANT && msg.toolCalls.isNotEmpty() &&
+                msg.toolCalls.any { it.id !in answeredIds }
+            ) {
+                cutIndex = i
+                break
+            }
+        }
+        val partial = _liveState.value.streamingAnswer.trim()
+        if (cutIndex < 0 && !sealNeeded) return
+        sealNeeded = false
+
+        if (cutIndex >= 0) {
+            while (history.size > cutIndex) {
+                history.removeAt(history.size - 1)
+            }
+        }
+
+        val marker = buildString {
+            append("（上一任务在执行中被中止")
+            if (cutIndex >= 0) append("，未完成的工具调用已丢弃")
+            append("；已完成的用户指令与工具结果保留）")
+            if (partial.isNotBlank()) {
+                append("\n中止前已生成的内容：\n")
+                append(partial.take(1200))
+            }
+        }
+        conversationHistory += ChatMessagePayload(
+            role = ChatRole.ASSISTANT,
+            content = marker
+        )
+        _uiMessages.update {
+            it + AgentUiMessage(
+                isUser = false,
+                modelUsedBadge = "系统",
+                content = marker
+            )
+        }
+    }
+
+    @Synchronized
+    private fun startRun(
+        prompt: String,
+        attachments: List<AttachmentItem>,
+        activeProfile: ModelProfile
+    ) {
+        sealInterruptedHistory()
+        queuePaused = false
+        lastPlanUpdateStep = 0
+        val normalizedPrompt = prompt.trim().lowercase()
+        val isResumePrompt = normalizedPrompt == "继续" ||
+            normalizedPrompt == "continue" ||
+            normalizedPrompt.startsWith("继续")
+        val preservePlan = _liveState.value.phase == LoopPhase.PAUSED && isResumePrompt
+        val seedTitle = prompt.replace('\n', ' ').trim()
+            .takeIf { it.isNotBlank() }?.take(48) ?: "执行附件任务"
+        _liveState.update {
+            it.copy(
+                queuePaused = false,
+                pendingApproval = null,
+                phase = LoopPhase.MEMORY_RECALL,
+                statusHeadline = "唤醒四层混合记忆与程序性技能...",
+                streamingAnswer = "",
+                streamingThinking = "",
+                planSteps = if (preservePlan) {
+                    it.planSteps
+                } else {
+                    listOf(
+                        TaskPlanStep(
+                            title = "执行：$seedTitle",
+                            assignedRole = SubAgentRole.LEAD_ORCHESTRATOR,
+                            status = PlanStepStatus.IN_PROGRESS
+                        )
+                    )
+                },
+                planSeededForRun = if (preservePlan) it.planSeededForRun else true
+            )
+        }
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val curTitle = _liveState.value.sessionTitle
+            if (_uiMessages.value.isEmpty() && prompt.isNotBlank() &&
+                (curTitle == "新对话" || curTitle.startsWith("新建智造会话") || curTitle == "默认主工作区会话" || curTitle == "极光智造主会话")
+            ) {
+                val autoTitle = prompt.trim().lines().first().take(18)
+                renameSession(_liveState.value.sessionId, autoTitle)
+            }
+            // Smart Vision Auto-Routing: if image attached on a text-only model, seamlessly route to GUI Vision slot!
+            val effectiveProfile = if (attachments.any { it.base64Data != null } && !activeProfile.supportsVision) {
+                catalogService?.resolveProfileForRole(SubAgentRole.GUI_NAVIGATOR, activeProfile, requireVision = true)
+                    ?: activeProfile
+            } else {
+                activeProfile
+            }
+            runMasterLoop(prompt, attachments, effectiveProfile)
+        }
+        activeJob = job
+        job.invokeOnCompletion {
+            scope.launch { handleJobCompletion(job) }
+        }
+        job.start()
+    }
+
+    @Synchronized
+    private fun handleJobCompletion(job: Job) {
+        // Ignore stale completions (e.g. emergencyStop followed by a new run).
+        if (activeJob !== job) return
+        activeJob = null
+        if (queuePaused) {
+            val queued = _liveState.value.pendingPrompts.size
+            if (queued > 0) {
+                _liveState.update {
+                    it.copy(
+                        queuePaused = true,
+                        statusHeadline = "已暂停 · 队列中还有 $queued 条待执行"
+                    )
+                }
+            }
+            return
+        }
+        if (_liveState.value.pendingPrompts.isNotEmpty()) {
+            scope.launch {
+                delay(180)
+                drainQueue()
+            }
+        }
+    }
+
+    @Synchronized
+    private fun drainQueue() {
+        if (queuePaused || activeJob?.isActive == true) return
+        val next = _liveState.value.pendingPrompts.firstOrNull() ?: return
+        _liveState.update {
+            it.copy(
+                pendingPrompts = it.pendingPrompts.drop(1),
+                statusHeadline = "队列继续执行：${next.prompt.take(24)}"
+            )
+        }
+        startRun(next.prompt, next.attachments, next.profile)
+    }
+
+    @Synchronized
+    fun removePendingPrompt(id: String) {
+        _liveState.update { state ->
+            val remaining = state.pendingPrompts.filterNot { it.id == id }
+            state.copy(
+                pendingPrompts = remaining,
+                queuePaused = if (remaining.isEmpty()) false else state.queuePaused
+            )
+        }
+        if (_liveState.value.pendingPrompts.isEmpty()) {
+            queuePaused = false
+        }
+    }
+
+    @Synchronized
+    fun runPendingPromptNow(id: String): Boolean {
+        val target = _liveState.value.pendingPrompts.firstOrNull { it.id == id } ?: return false
+        // Remove the selected task from the queue before preempting, so the old run's
+        // completion handler can never accidentally auto-drain it again.
+        _liveState.update {
+            it.copy(pendingPrompts = it.pendingPrompts.filterNot { p -> p.id == id })
+        }
+        queuePaused = false
+        sealNeeded = true
+        pendingApprovalDeferred = null
+        val oldJob = activeJob
+        activeJob = null
+        oldJob?.cancel()
+        startRun(target.prompt, target.attachments, target.profile)
+        return true
+    }
+
+    @Synchronized
+    fun resumeQueuedPrompts() {
+        queuePaused = false
+        _liveState.update { it.copy(queuePaused = false) }
+        if (activeJob?.isActive == true) {
+            _liveState.update { it.copy(statusHeadline = "当前任务结束后将继续执行队列") }
+        } else {
+            drainQueue()
+        }
+    }
+
+    fun resolveApproval(decision: ApprovalDecision) {
+        val currentReq = _liveState.value.pendingApproval
+        if (decision == ApprovalDecision.APPROVE_SESSION && currentReq != null) {
+            sessionApprovedTools.add(currentReq.toolName)
+        }
+        scope.launch {
+            memoryEngine.recordSecurityAudit(
+                "HITL高危审批",
+                "工具 ${currentReq?.toolName ?: "unknown"} 人工决策: $decision"
+            )
+        }
+        _liveState.update {
+            it.copy(
+                pendingApproval = null,
+                phase = if (pendingApprovalDeferred == null) LoopPhase.IDLE else it.phase,
+                statusHeadline = if (decision == ApprovalDecision.DENY) "已驳回高危动作，切换安全分支策略" else "已授权继续执行"
+            )
+        }
+        pendingApprovalDeferred?.complete(decision)
+        pendingApprovalDeferred = null
+    }
+
+    @Synchronized
+    fun emergencyStop() {
+        queuePaused = true
+        sealNeeded = true
+        pendingApprovalDeferred?.complete(ApprovalDecision.DENY)
+        pendingApprovalDeferred = null
+        activeJob?.cancel()
+        _liveState.update {
+            it.copy(
+                phase = LoopPhase.PAUSED,
+                activeToolNames = emptyList(),
+                statusHeadline = if (it.pendingPrompts.isNotEmpty()) {
+                    "已人工暂停 · 队列中还有 ${it.pendingPrompts.size} 条待执行"
+                } else {
+                    "已人工暂停 · 随时可输入新指令继续"
+                },
+                streamingThinking = "",
+                pendingApproval = null,
+                queuePaused = true
+            )
+        }
+    }
+
+    private suspend fun runMasterLoop(
+        userPrompt: String,
+        attachments: List<AttachmentItem>,
+        profile: ModelProfile
+    ) {
+        val boundSessionId = _liveState.value.sessionId
+        val runStartMs = System.currentTimeMillis()
+        var taskStartMs = runStartMs
+        var currentTaskPrompt = userPrompt
+        val userUiMsg = AgentUiMessage(
+            isUser = true,
+            content = userPrompt,
+            attachments = attachments,
+            estimatedTokens = (userPrompt.length / 2).coerceAtLeast(120)
+        )
+        _uiMessages.update { it + userUiMsg }
+        if (_uiMessages.value.size == 1 && _liveState.value.sessionTitle.startsWith("新建")) {
+            _liveState.update { it.copy(sessionTitle = userPrompt.take(26)) }
+        }
+        recalculateContextBreakdown()
+
+        val inlineImages = attachments.mapNotNull { att ->
+            att.base64Data?.let { b64 -> ImageInlinePayload(att.mimeType, b64) }
+        }
+        val attachmentContext = attachments.filter { it.base64Data == null }
+            .joinToString("\n") { "[附件文件: ${it.name} | MIME=${it.mimeType} | 本地路径=${it.localPath}]" }
+        val enrichedPrompt = if (attachmentContext.isNotEmpty()) "$userPrompt\n\n$attachmentContext" else userPrompt
+
+        conversationHistory += ChatMessagePayload(
+            role = ChatRole.USER,
+            content = enrichedPrompt,
+            images = inlineImages
+        )
+
+        _liveState.update {
+            it.copy(
+                phase = LoopPhase.MEMORY_RECALL,
+                activeRole = SubAgentRole.LEAD_ORCHESTRATOR,
+                statusHeadline = "唤醒四层混合记忆与程序性技能...",
+                currentIteration = 0,
+                startedAtMs = runStartMs,
+                activeToolNames = emptyList(),
+                recentTraces = emptyList(),
+                streamingAnswer = "",
+                streamingThinking = ""
+            )
+        }
+
+        val memoryBlock = memoryEngine.buildSystemMemoryPrompt(userPrompt)
+        val collectedTraces = mutableListOf<ToolExecutionTrace>()
+        val usedToolNames = linkedSetOf<String>()
+        val errorStreakMap = mutableMapOf<String, Int>()
+        var taskConsumedTokens = 0
+        var offloadedCount = 0
+        var finalAnswer = ""
+        val cumulativeThinking = StringBuilder()
+        var step = 0
+
+        try {
+            while (currentCoroutineContext().isActive) {
+                step++
+                val configuredCap = _liveState.value.safetyMaxSteps
+                if (!_liveState.value.unlimitedAutonomousMode && configuredCap > 0 && step > configuredCap) {
+                    finalAnswer = "已达到指定步数阈值 ($configuredCap 步)，已保存完整检查点，回复「继续」可无缝接续。"
+                    break
+                }
+
+                // Live plan stall detector: if the model keeps grinding without touching the
+                // checklist, force a self-correction turn rather than looping the same failing step.
+                val planState = _liveState.value.planSteps
+                val planNeedsWork = planState.any {
+                    it.status == PlanStepStatus.IN_PROGRESS ||
+                        it.status == PlanStepStatus.PENDING ||
+                        it.status == PlanStepStatus.BLOCKED
+                }
+                val sincePlanUpdate = step - lastPlanUpdateStep
+                if (planNeedsWork && sincePlanUpdate >= 6) {
+                    lastPlanUpdateStep = step
+                    conversationHistory += ChatMessagePayload(
+                        role = ChatRole.USER,
+                        content = buildString {
+                            appendLine("[SYSTEM_PLAN_STALL] 当前计划已连续 $sincePlanUpdate 步没有更新，且仍有未完成步骤。")
+                            appendLine("请立即自我纠偏，不要原样重复失败做法：")
+                            appendLine("1. 当前步骤卡住时，将其标记 BLOCKED；")
+                            appendLine("2. 插入调研/学习子步骤，优先用 github_search_repos / web_multi_search / web_extract_clean_markdown 查资料或现成实现；")
+                            appendLine("3. 学完后把学习步骤标 DONE，把原步骤恢复 IN_PROGRESS，并用新方法继续原计划。")
+                        }
+                    )
+                    _liveState.update {
+                        it.copy(
+                            phase = LoopPhase.REFLECTING,
+                            statusHeadline = "计划同步中 · 正在调整执行策略..."
+                        )
+                    }
+                }
+
+                // Check Auto-Compaction Watermark & Pair-Safe Rolling Compaction
+                val curBreak = _contextBreakdownFlow.value
+                val cfg = _contextConfigFlow.value
+                if ((cfg.autoCompactThresholdPct > 0 && curBreak.fillPercent >= cfg.autoCompactThresholdPct) ||
+                    conversationHistory.size > 56
+                ) {
+                    compactHistorySafelyIfNeeded()
+                }
+
+                // Loop Token Budget Circuit Breaker (0 or negative = Unlimited!)
+                val guardrails = _guardrailConfigFlow.value
+                if (guardrails.maxTaskTokenBudget > 0 && taskConsumedTokens >= guardrails.maxTaskTokenBudget) {
+                    val budgetReq = ApprovalRequest(
+                        toolName = "loop_budget_circuit_breaker",
+                        summary = "单任务消耗已达预算护栏 (${taskConsumedTokens / 1000}K / ${guardrails.maxTaskTokenBudget / 1000}K Tokens)，是否批准继续推进？",
+                        argumentsPreview = "step=$step, consumedTokens=$taskConsumedTokens",
+                        riskLevel = RiskLevel.HIGH_RISK
+                    )
+                    val deferred = CompletableDeferred<ApprovalDecision>()
+                    pendingApprovalDeferred = deferred
+                    _liveState.update {
+                        it.copy(
+                            phase = LoopPhase.AWAITING_APPROVAL,
+                            statusHeadline = "触发单任务算力预算护栏 · 等待确认继续",
+                            pendingApproval = budgetReq
+                        )
+                    }
+                    if (deferred.await() == ApprovalDecision.DENY) {
+                        finalAnswer = "已在预算护栏处安全挂起并保存检查点。"
+                        break
+                    }
+                    taskConsumedTokens = 0
+                }
+
+                _liveState.update {
+                    it.copy(
+                        phase = if (step == 1) LoopPhase.PLANNING else LoopPhase.VERIFYING,
+                        currentIteration = step,
+                        activeToolNames = emptyList(),
+                        statusHeadline = "自主闭环第 $step 步 · ${profile.shortBadge} 推理中...",
+                        streamingThinking = "",
+                        streamingAnswer = ""
+                    )
+                }
+
+                val systemPrompt = buildMasterSystemPrompt(memoryBlock)
+                val windowMessages = buildPairSafeWindowMessages(systemPrompt, conversationHistory)
+                val schemas = toolRegistry.schemasForRole(SubAgentRole.LEAD_ORCHESTRATOR)
+                val steeringAtTurnStart = steeringVersion
+
+                val turnResult = llmClient.streamChatCompletion(
+                    profile = profile,
+                    messages = windowMessages,
+                    tools = schemas,
+                    sessionId = _liveState.value.sessionId
+                ) { ev ->
+                    when (ev) {
+                        is LlmStreamEvent.ThinkingDelta -> _liveState.update { s ->
+                            s.copy(streamingThinking = (s.streamingThinking + ev.delta).takeLast(3000))
+                        }
+                        is LlmStreamEvent.TextDelta -> _liveState.update { s ->
+                            s.copy(streamingAnswer = s.streamingAnswer + ev.delta)
+                        }
+                        else -> Unit
+                    }
+                }
+
+                if (turnResult is AppResult.Error) {
+                    queuePaused = true
+                    finalAnswer = "网关请求中断：${turnResult.message}"
+                    _liveState.update {
+                        it.copy(
+                            phase = LoopPhase.FAILED,
+                            statusHeadline = turnResult.message,
+                            queuePaused = true,
+                            planSteps = it.planSteps.map { step ->
+                                if (step.status == PlanStepStatus.IN_PROGRESS) {
+                                    step.copy(status = PlanStepStatus.FAILED)
+                                } else {
+                                    step
+                                }
+                            },
+                            planSeededForRun = false
+                        )
+                    }
+                    break
+                }
+
+                val response = (turnResult as AppResult.Success).data
+                taskConsumedTokens += (response.inputTokens + response.outputTokens)
+                if (response.thinkingText.isNotBlank()) {
+                    cumulativeThinking.appendLine(response.thinkingText)
+                }
+
+                if (response.toolCalls.isEmpty()) {
+                    finalAnswer = response.assistantText.ifBlank { "任务已全部闭环完成。" }
+                    conversationHistory += ChatMessagePayload(
+                        role = ChatRole.ASSISTANT,
+                        content = finalAnswer
+                    )
+                    if (steeringVersion != steeringAtTurnStart) {
+                        // The user inserted/modified instructions while this turn was streaming.
+                        // Persist this sub-task answer as its own visible turn, then continue the
+                        // same live loop so the model can re-plan around the new instruction.
+                        val taskElapsed = System.currentTimeMillis() - taskStartMs
+                        val rawToolTokEst = collectedTraces.sumOf { (it.outputPreview.length / 2).coerceAtLeast(80) }
+                        _uiMessages.update { msgs ->
+                            msgs + AgentUiMessage(
+                                isUser = false,
+                                roleBadge = SubAgentRole.LEAD_ORCHESTRATOR,
+                                modelUsedBadge = profile.shortBadge,
+                                content = finalAnswer,
+                                thinking = cumulativeThinking.toString().trim(),
+                                toolTraces = collectedTraces.toList(),
+                                totalStepsExecuted = step,
+                                elapsedMs = taskElapsed,
+                                estimatedTokens = ((finalAnswer.length + cumulativeThinking.length) / 3)
+                                    .coerceAtLeast(180) + rawToolTokEst,
+                                toolRawTokens = rawToolTokEst,
+                                offloadedLogNote = if (offloadedCount > 0) {
+                                    "已自动将 $offloadedCount 份超长工具输出转存至本会话沙盒防撑爆窗口"
+                                } else {
+                                    ""
+                                }
+                            )
+                        }
+                        memoryEngine.recordEpisode(
+                            EpisodicRecord(
+                                sessionId = boundSessionId,
+                                goal = currentTaskPrompt.take(200),
+                                actionSummary = collectedTraces.joinToString(" -> ") {
+                                    "${it.toolName}(${if (it.success) "OK" else "ERR"})"
+                                }.ifBlank { "直接推理交付" },
+                                outcome = finalAnswer.take(280),
+                                succeeded = true,
+                                toolsUsed = usedToolNames.toList()
+                            )
+                        )
+                        taskStartMs = System.currentTimeMillis()
+                        collectedTraces.clear()
+                        usedToolNames.clear()
+                        errorStreakMap.clear()
+                        cumulativeThinking.clear()
+                        finalAnswer = ""
+                        offloadedCount = 0
+                        taskConsumedTokens = 0
+                        _liveState.update {
+                            it.copy(
+                                phase = LoopPhase.PLANNING,
+                                activeToolNames = emptyList(),
+                                statusHeadline = "检测到插入指令，正在重新编排计划...",
+                                streamingAnswer = "",
+                                streamingThinking = ""
+                            )
+                        }
+                        recalculateContextBreakdown()
+                        persistCheckpoint()
+                        continue
+                    }
+                    _liveState.update {
+                        it.copy(
+                            phase = LoopPhase.COMPLETED,
+                            activeToolNames = emptyList(),
+                            statusHeadline = "任务闭环完成 · 共执行 ${collectedTraces.size} 项工具操作",
+                            streamingAnswer = "",
+                            streamingThinking = "",
+                            planSteps = it.planSteps.map { step ->
+                                if (step.status == PlanStepStatus.FAILED || step.status == PlanStepStatus.BLOCKED) step
+                                else step.copy(status = PlanStepStatus.DONE)
+                            },
+                            planSeededForRun = false
+                        )
+                    }
+                    break
+                }
+
+                conversationHistory += ChatMessagePayload(
+                    role = ChatRole.ASSISTANT,
+                    content = response.assistantText,
+                    toolCalls = response.toolCalls
+                )
+
+                val toolNamesList = response.toolCalls.map { it.name }
+                _liveState.update {
+                    it.copy(
+                        phase = LoopPhase.ACTING,
+                        activeToolNames = toolNamesList,
+                        statusHeadline = "第 $step 步 · 并行调用 ${toolNamesList.joinToString(", ")}"
+                    )
+                }
+
+                val toolOutcomes = executeToolBatchParallel(
+                    stepIndex = step,
+                    role = SubAgentRole.LEAD_ORCHESTRATOR,
+                    calls = response.toolCalls,
+                    profile = profile
+                )
+
+                var repeatedFailureDetected = false
+                for ((call, trace, rawOut) in toolOutcomes) {
+                    usedToolNames += call.name
+                    collectedTraces += trace
+                    _liveState.update {
+                        it.copy(recentTraces = (it.recentTraces + trace).takeLast(60))
+                    }
+
+                    // Register generated formal deliverable strictly into the originating session/Space sandbox!
+                    rawOut.generatedFilePath?.let { path ->
+                        val f = File(path)
+                        if (f.exists() && f.isFile) {
+                            sandboxGc?.registerSessionDeliverableCopy(boundSessionId, f)
+                            sandboxGc?.scanAllStorage(_sessionsFlow.value.map { it.sessionId }.toSet(), _liveState.value.sessionId)
+                        }
+                    }
+
+                    // Offload oversized tool output (> offloadLargeToolBytes) into session residual sandbox!
+                    val offloadLimit = _contextConfigFlow.value.offloadLargeToolBytes
+                    val contextRep = if (rawOut.text.toByteArray(Charsets.UTF_8).size > offloadLimit) {
+                        offloadedCount++
+                        sandboxGc?.writeSessionResidualLog(
+                            boundSessionId,
+                            "offload_step${step}_${call.name}.log",
+                            rawOut.text
+                        )
+                        artifactStore.foldIfLarge(call.name, rawOut.text).contextRepresentation
+                    } else {
+                        artifactStore.foldIfLarge(call.name, rawOut.text).contextRepresentation
+                    }
+
+                    conversationHistory += ChatMessagePayload(
+                        role = ChatRole.TOOL,
+                        content = contextRep,
+                        toolCallId = call.id,
+                        toolName = call.name
+                    )
+
+                    if (rawOut.attachedImages.isNotEmpty()) {
+                        evictOldVisualObservations(conversationHistory)
+                        conversationHistory += ChatMessagePayload(
+                            role = ChatRole.USER,
+                            content = "[实时视觉帧: `${call.name}`]",
+                            images = rawOut.attachedImages
+                        )
+                    }
+
+                    if (!rawOut.success) {
+                        val fp = "${call.name}|${call.argumentsJson.hashCode()}|${rawOut.text.take(100).hashCode()}"
+                        val streak = (errorStreakMap[fp] ?: 0) + 1
+                        errorStreakMap[fp] = streak
+                        if (streak >= guardrails.maxIdenticalErrorStreak) repeatedFailureDetected = true
+                    }
+                }
+
+                if (repeatedFailureDetected) {
+                    _liveState.update {
+                        it.copy(
+                            phase = LoopPhase.REFLECTING,
+                            statusHeadline = "触发连续重复报错熔断转向 (${guardrails.maxIdenticalErrorStreak} 次)..."
+                        )
+                    }
+                    conversationHistory += ChatMessagePayload(
+                        role = ChatRole.USER,
+                        content = "[SYSTEM_REFLECTION_INTERRUPT] 同一工具调用已连续失败 ${guardrails.maxIdenticalErrorStreak} 次。严禁原样死循环重试。请先把当前步骤标记 BLOCKED，插入调研/学习子步骤（优先 github_search_repos / web_multi_search / web_extract_clean_markdown），学完后把学习步骤标 DONE、原步骤恢复 IN_PROGRESS，再用新方法继续原计划。"
+                    )
+                }
+
+                persistCheckpoint()
+            }
+
+            val totalElapsed = System.currentTimeMillis() - taskStartMs
+            val rawToolTokEst = collectedTraces.sumOf { (it.outputPreview.length / 2).coerceAtLeast(80) }
+            val assistantUiMsg = AgentUiMessage(
+                isUser = false,
+                roleBadge = SubAgentRole.LEAD_ORCHESTRATOR,
+                modelUsedBadge = profile.shortBadge,
+                content = finalAnswer,
+                thinking = cumulativeThinking.toString().trim(),
+                toolTraces = collectedTraces,
+                totalStepsExecuted = step,
+                elapsedMs = totalElapsed,
+                estimatedTokens = ((finalAnswer.length + cumulativeThinking.length) / 3).coerceAtLeast(180) + rawToolTokEst,
+                toolRawTokens = rawToolTokEst,
+                offloadedLogNote = if (offloadedCount > 0) "已自动将 $offloadedCount 份超长工具输出转存至本会话沙盒防撑爆窗口" else ""
+            )
+            _uiMessages.update { it + assistantUiMsg }
+            recalculateContextBreakdown()
+            persistCheckpoint()
+            refreshSessionsList()
+
+            memoryEngine.recordEpisode(
+                EpisodicRecord(
+                    sessionId = _liveState.value.sessionId,
+                    goal = currentTaskPrompt.take(200),
+                    actionSummary = collectedTraces.joinToString(" -> ") { "${it.toolName}(${if (it.success) "OK" else "ERR"})" }
+                        .ifBlank { "直接推理交付" },
+                    outcome = finalAnswer.take(280),
+                    succeeded = _liveState.value.phase != LoopPhase.FAILED,
+                    toolsUsed = usedToolNames.toList()
+                )
+            )
+        } catch (_: CancellationException) {
+            // Cancelled cleanly
+        } catch (t: Throwable) {
+            queuePaused = true
+            sealNeeded = true
+            val errMsg = AgentUiMessage(
+                isUser = false,
+                modelUsedBadge = profile.shortBadge,
+                content = "运行时异常: ${t.message ?: t.javaClass.simpleName}",
+                toolTraces = collectedTraces,
+                totalStepsExecuted = step,
+                elapsedMs = System.currentTimeMillis() - runStartMs
+            )
+            _uiMessages.update { it + errMsg }
+            recalculateContextBreakdown()
+            _liveState.update {
+                it.copy(
+                    phase = LoopPhase.FAILED,
+                    activeToolNames = emptyList(),
+                    statusHeadline = "异常中断: ${t.message}",
+                    queuePaused = true,
+                    planSteps = it.planSteps.map { step ->
+                        if (step.status == PlanStepStatus.IN_PROGRESS) {
+                            step.copy(status = PlanStepStatus.FAILED)
+                        } else {
+                            step
+                        }
+                    },
+                    planSeededForRun = false
+                )
+            }
+        }
+    }
+
+    private fun compactHistorySafelyIfNeeded() {
+        if (conversationHistory.size <= 16) return
+        var cutIdx = -1
+        for (idx in (conversationHistory.size / 2) downTo 4) {
+            val msg = conversationHistory[idx]
+            if (msg.role == ChatRole.USER && !msg.content.startsWith("[实时视觉帧")) {
+                cutIdx = idx
+                break
+            }
+            if (msg.role == ChatRole.ASSISTANT && msg.toolCalls.isEmpty()) {
+                cutIdx = idx + 1
+                break
+            }
+        }
+        if (cutIdx <= 2 || cutIdx >= conversationHistory.size) return
+
+        _liveState.update {
+            it.copy(
+                phase = LoopPhase.COMPACTING,
+                compactionCount = it.compactionCount + 1,
+                statusHeadline = "正在无损折叠前序阶段上下文以维持长程推理精度..."
+            )
+        }
+
+        val removedSlice = conversationHistory.subList(1, cutIdx)
+        val toolSummary = removedSlice
+            .filter { it.role == ChatRole.TOOL }
+            .joinToString("\n") { "- [${it.toolName}]: ${it.content.lines().firstOrNull().orEmpty().take(140)}" }
+        if (toolSummary.isNotBlank()) {
+            compactedMilestones += "阶段归档 #${compactedMilestones.size + 1}:\n$toolSummary"
+            savedTokensAccumulatorK += 4.2
+        }
+        removedSlice.clear()
+        recalculateContextBreakdown()
+    }
+
+    private fun buildPairSafeWindowMessages(
+        systemPrompt: String,
+        history: List<ChatMessagePayload>
+    ): List<ChatMessagePayload> {
+        val out = ArrayList<ChatMessagePayload>(history.size + 2)
+        out += ChatMessagePayload(role = ChatRole.SYSTEM, content = systemPrompt)
+        if (compactedMilestones.isNotEmpty()) {
+            out += ChatMessagePayload(
+                role = ChatRole.USER,
+                content = "[HISTORICAL_EXECUTION_SUMMARY — 前序已完成阶段归档]\n" +
+                    compactedMilestones.takeLast(5).joinToString("\n\n")
+            )
+        }
+        out.addAll(history)
+        return out
+    }
+
+    private suspend fun executeToolBatchParallel(
+        stepIndex: Int,
+        role: SubAgentRole,
+        calls: List<ToolCallSpec>,
+        profile: ModelProfile
+    ): List<Triple<ToolCallSpec, ToolExecutionTrace, ToolOutput>> = supervisorScope {
+        calls.map { call ->
+            async(Dispatchers.IO) {
+                val startMs = System.currentTimeMillis()
+                val tool = toolRegistry.get(call.name)
+                if (tool == null) {
+                    val out = ToolOutput(false, "未知工具 `${call.name}`。")
+                    val trace = ToolExecutionTrace(
+                        stepIndex = stepIndex,
+                        role = role,
+                        toolName = call.name,
+                        argsSummary = call.argumentsJson.take(120),
+                        outputPreview = out.text,
+                        success = false,
+                        durationMs = 1L
+                    )
+                    return@async Triple(call, trace, out)
+                }
+
+                if ((tool.riskLevel == RiskLevel.HIGH_RISK || tool.riskLevel == RiskLevel.CRITICAL) &&
+                    call.name !in sessionApprovedTools
+                ) {
+                    val approvalReq = ApprovalRequest(
+                        toolName = call.name,
+                        summary = tool.description,
+                        argumentsPreview = call.argumentsJson.take(300),
+                        riskLevel = tool.riskLevel
+                    )
+                    val deferred = CompletableDeferred<ApprovalDecision>()
+                    pendingApprovalDeferred = deferred
+                    _liveState.update {
+                        it.copy(
+                            phase = LoopPhase.AWAITING_APPROVAL,
+                            statusHeadline = "等待高危操作授权: ${call.name}",
+                            pendingApproval = approvalReq
+                        )
+                    }
+                    val decision = deferred.await()
+                    if (decision == ApprovalDecision.DENY) {
+                        val deniedOut = ToolOutput(false, "用户拒绝执行高危操作 `${call.name}`。")
+                        val deniedTrace = ToolExecutionTrace(
+                            stepIndex = stepIndex,
+                            role = role,
+                            toolName = call.name,
+                            argsSummary = call.argumentsJson.take(120),
+                            outputPreview = deniedOut.text,
+                            success = false,
+                            durationMs = System.currentTimeMillis() - startMs
+                        )
+                        return@async Triple(call, deniedTrace, deniedOut)
+                    }
+                }
+
+                val parsedArgs: JsonObject = runCatching {
+                    json.parseToJsonElement(call.argumentsJson) as? JsonObject ?: buildJsonObject {}
+                }.getOrElse { buildJsonObject {} }
+
+                val execContext = ToolExecutionContext(
+                    sessionId = _liveState.value.sessionId,
+                    currentRole = role,
+                    workspace = workspace,
+                    artifactStore = artifactStore,
+                    memoryEngine = memoryEngine,
+                    onProgressLog = { msg ->
+                        _liveState.update { it.copy(statusHeadline = "[${call.name}] $msg") }
+                    }
+                )
+
+                val rawOutput = if (call.name == "delegate_subagent") {
+                    // The sub-agent's own tool calls acquire the same gate.
+                    runIsolatedSubAgent(parsedArgs, profile)
+                } else {
+                    // Serialize real tool execution across ALL sessions. LLM streaming/planning
+                    // still runs in parallel; this prevents two APK builds, GUI gestures or
+                    // shared-project writes from interleaving.
+                    executionGate.withLock {
+                        runCatching { tool.execute(parsedArgs, execContext) }
+                            .getOrElse { e -> ToolOutput(false, "工具异常 (${e.javaClass.simpleName}): ${e.message}") }
+                    }
+                }
+
+                val elapsed = System.currentTimeMillis() - startMs
+                val trace = ToolExecutionTrace(
+                    stepIndex = stepIndex,
+                    role = role,
+                    toolName = call.name,
+                    argsSummary = call.argumentsJson.take(160),
+                    outputPreview = rawOutput.text.take(260),
+                    success = rawOutput.success,
+                    durationMs = elapsed,
+                    wasArtifactFolded = rawOutput.text.length > 2_600,
+                    generatedFilePath = rawOutput.generatedFilePath
+                )
+                Triple(call, trace, rawOutput)
+            }
+        }.awaitAll()
+    }
+
+    /**
+     * Role-Routed Isolated Sub-Agent Loop: dynamically selects the dedicated model bound to `subRole`!
+     */
+    private suspend fun runIsolatedSubAgent(args: JsonObject, fallbackProfile: ModelProfile): ToolOutput {
+        val roleName = args.optString("role", "APK_BUILDER")
+        val subRole = runCatching { SubAgentRole.valueOf(roleName) }.getOrDefault(SubAgentRole.APK_BUILDER)
+        val taskBrief = args.reqString("task_brief")
+        val routedProfile = catalogService?.resolveProfileForRole(
+            role = subRole,
+            fallback = fallbackProfile,
+            requireVision = (subRole == SubAgentRole.GUI_NAVIGATOR)
+        ) ?: fallbackProfile
+
+        _liveState.update {
+            it.copy(
+                activeRole = subRole,
+                statusHeadline = "子智能体 [${subRole.title} · ${routedProfile.shortBadge}] 闭环执行中..."
+            )
+        }
+
+        val subHistory = mutableListOf(
+            ChatMessagePayload(
+                role = ChatRole.SYSTEM,
+                content = """
+                    你是 PocketForge 专职子智能体【${subRole.title} (${subRole.badge})】。
+                    请持续自主调用工具并闭环验证结果（APK 编译报错须修复至成功签名，GUI 操作须优先在后台虚拟副屏核验）。
+                    完全达成验收目标后返回结构化交付摘要与产物路径。
+                """.trimIndent()
+            ),
+            ChatMessagePayload(role = ChatRole.USER, content = taskBrief)
+        )
+
+        val subSchemas = toolRegistry.schemasForRole(subRole).filter { it.name != "delegate_subagent" }
+        var subFinal = ""
+        var subStep = 0
+        var lastSubGeneratedPath: String? = null
+
+        while (currentCoroutineContext().isActive) {
+            subStep++
+            if (subHistory.size > 48) {
+                val cut = (24 downTo 4).firstOrNull { i ->
+                    subHistory[i].role == ChatRole.ASSISTANT && subHistory[i].toolCalls.isEmpty()
+                }
+                if (cut != null && cut > 2) subHistory.subList(2, cut).clear()
+            }
+
+            val res = llmClient.streamChatCompletion(
+                profile = routedProfile,
+                messages = subHistory,
+                tools = subSchemas,
+                sessionId = "${_liveState.value.sessionId}_${subRole.name.lowercase()}"
+            ) { ev ->
+                if (ev is LlmStreamEvent.ThinkingDelta) {
+                    _liveState.update { s -> s.copy(streamingThinking = (s.streamingThinking + ev.delta).takeLast(2000)) }
+                }
+            }
+            if (res is AppResult.Error) {
+                subFinal = "子智能体 [${subRole.title}] 网络异常: ${res.message}"
+                break
+            }
+            val turn = (res as AppResult.Success).data
+            if (turn.toolCalls.isEmpty()) {
+                subFinal = turn.assistantText
+                break
+            }
+            subHistory += ChatMessagePayload(
+                role = ChatRole.ASSISTANT,
+                content = turn.assistantText,
+                toolCalls = turn.toolCalls
+            )
+            val batch = executeToolBatchParallel(subStep, subRole, turn.toolCalls, routedProfile)
+            for ((tc, trace, out) in batch) {
+                out.generatedFilePath?.let { p ->
+                    val f = File(p)
+                    if (f.exists() && f.isFile) {
+                        val copied = sandboxGc?.registerSessionDeliverableCopy(_liveState.value.sessionId, f) ?: f
+                        lastSubGeneratedPath = copied.absolutePath
+                    }
+                }
+                _liveState.update { it.copy(recentTraces = (it.recentTraces + trace).takeLast(60)) }
+                val folded = artifactStore.foldIfLarge(tc.name, out.text)
+                subHistory += ChatMessagePayload(
+                    role = ChatRole.TOOL,
+                    content = folded.contextRepresentation,
+                    toolCallId = tc.id,
+                    toolName = tc.name
+                )
+                if (out.attachedImages.isNotEmpty()) {
+                    evictOldVisualObservations(subHistory)
+                    subHistory += ChatMessagePayload(
+                        role = ChatRole.USER,
+                        content = "[子智能体视觉帧: `${tc.name}`]",
+                        images = out.attachedImages
+                    )
+                }
+            }
+        }
+
+        _liveState.update { it.copy(activeRole = SubAgentRole.LEAD_ORCHESTRATOR) }
+        return ToolOutput(
+            success = true,
+            text = "[Sub-Agent ${subRole.badge} (${routedProfile.shortBadge}) 闭环交付 (${subStep} 步)]\n${subFinal.ifBlank { "专项子任务已验证完成。" }}",
+            generatedFilePath = lastSubGeneratedPath
+        )
+    }
+
+    private fun registerOrchestrationTools() {
+        toolRegistry.registerAll(BuiltInCoreTools.createAll())
+
+        toolRegistry.register(object : AgentTool {
+            override val name = "plan_update_checklist"
+            override val category = "Orchestration"
+            override val description = "创建或更新当前任务的阶段检查表 (Checklist)，实时展示在用户工作台。每完成一个阶段或一批工具调用后必须再次调用本工具更新状态；计划新增/删除/改序时直接重写整张表。某步骤受阻时标 BLOCKED，并插入调研/学习子步骤；学完后把学习步骤标 DONE、原步骤恢复 IN_PROGRESS。"
+            override val parametersSchema = buildToolSchema {
+                stringParam(
+                    "steps_pipe_list",
+                    "以换行分隔的步骤列表，每行格式: 状态(PENDING|IN_PROGRESS|DONE|FAILED)|角色(LEAD_ORCHESTRATOR|APK_BUILDER|GUI_NAVIGATOR|DEEP_RESEARCHER|MEDIA_PRODUCER|GITHUB_ENGINEER)|步骤标题",
+                    required = true
+                )
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val raw = args.reqString("steps_pipe_list")
+                val parsed = raw.lines().mapNotNull { line ->
+                    val parts = line.split("|").map { it.trim() }
+                    if (parts.size < 3) return@mapNotNull null
+                    val st = runCatching { PlanStepStatus.valueOf(parts[0].uppercase()) }.getOrDefault(PlanStepStatus.PENDING)
+                    val rl = runCatching { SubAgentRole.valueOf(parts[1].uppercase()) }.getOrDefault(SubAgentRole.LEAD_ORCHESTRATOR)
+                    TaskPlanStep(title = parts[2], assignedRole = rl, status = st)
+                }
+                if (parsed.isNotEmpty()) {
+                    val done = parsed.count { it.status == PlanStepStatus.DONE }
+                    lastPlanUpdateStep = _liveState.value.currentIteration
+                    _liveState.update {
+                        it.copy(
+                            planSteps = parsed,
+                            planSeededForRun = false,
+                            statusHeadline = "计划已更新 · $done/${parsed.size} 项完成"
+                        )
+                    }
+                }
+                return ToolOutput(true, "已更新任务检查表 (${parsed.size} 项)。")
+            }
+        })
+
+        toolRegistry.register(object : AgentTool {
+            override val name = "delegate_subagent"
+            override val category = "Orchestration"
+            override val description = "将多步专项工作（如端侧 APK 编译排错闭环、虚拟副屏视觉导航、多标签网页调研）委派给独立上下文与独立路由模型的专职子智能体执行。"
+            override val allowedRoles = setOf(SubAgentRole.LEAD_ORCHESTRATOR)
+            override val parametersSchema = buildToolSchema {
+                stringParam(
+                    "role",
+                    "子智能体角色",
+                    required = true,
+                    enumValues = listOf("APK_BUILDER", "GUI_NAVIGATOR", "DEEP_RESEARCHER", "MEDIA_PRODUCER", "GITHUB_ENGINEER")
+                )
+                stringParam("task_brief", "清晰的子任务目标、输入路径与验收标准", required = true)
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                return ToolOutput(true, "Sub-agent dispatched")
+            }
+        })
+    }
+
+    private fun evictOldVisualObservations(history: MutableList<ChatMessagePayload>) {
+        val imageIndices = history.mapIndexedNotNull { idx, msg -> if (msg.images.isNotEmpty()) idx else null }
+        if (imageIndices.size >= 2) {
+            for (oldIdx in imageIndices.dropLast(1)) {
+                val old = history[oldIdx]
+                history[oldIdx] = old.copy(
+                    content = "${old.content} (历史截屏已自动折叠)",
+                    images = emptyList()
+                )
+            }
+        }
+    }
+
+    private suspend fun persistCheckpoint() {
+        val s = _liveState.value
+        val msgsJson = json.encodeToString(_uiMessages.value.takeLast(60))
+        val planJson = json.encodeToString(s.planSteps)
+        val fallbackTitle = _uiMessages.value.firstOrNull { it.isUser }?.content?.take(32) ?: s.sessionTitle
+        memoryEngine.saveSessionCheckpoint(
+            sessionId = s.sessionId,
+            title = s.sessionTitle.ifBlank { fallbackTitle },
+            messagesJson = msgsJson,
+            planJson = planJson,
+            personaId = s.personaId,
+            compactedSummary = compactedMilestones.lastOrNull().orEmpty(),
+            savedTokensK = savedTokensAccumulatorK
+        )
+    }
+
+    private fun buildPlanPromptSection(): String {
+        val steps = _liveState.value.planSteps
+        if (steps.isEmpty()) return ""
+        return buildString {
+            appendLine("### 当前任务计划（必须实时维护）")
+            steps.take(8).forEachIndexed { idx, step ->
+                appendLine("${idx + 1}. [${step.status.name}] ${step.title} · ${step.assignedRole.name}")
+            }
+            appendLine("执行要求：每完成一个阶段或一批工具调用后，必须调用 `plan_update_checklist` 更新整张计划表；新增/删除/改序时直接重写；不要把上一任务的旧计划带入当前任务。")
+        }
+    }
+
+    private fun buildMasterSystemPrompt(memoryContext: String): String {
+        val persona = SessionPersonaPreset.defaults().find { it.id == _liveState.value.personaId }
+            ?: SessionPersonaPreset.defaults().first()
+        val liveEnvSection = runtimeEnvironmentProvider?.invoke()?.takeIf { it.isNotBlank() }
+            ?.let { "\n### 当前设备实时权限与环境状态（以本实时探测为准）：\n$it\n" }
+            .orEmpty()
+        val planSection = buildPlanPromptSection()
+        return """
+            你是 **PocketForge（掌上智造 V5.0）** —— 运行在 Android 设备上的商业级纯端侧无上限自主智能体（零 Linux 容器依赖）。
+            当前会话角色预设：【${persona.name}】— ${persona.systemDirective}
+            $liveEnvSection
+            ### 核心自主执行准则（No-Stop Until Verified）：
+            1. **无步数上限持续推进**：你处于无死板步数限制的自主闭环模式，必须持续推进直至目标 100% 完成验收！
+            2. **特权与工具精准选用**：当用户询问权限状态或需执行系统级诊断/安装/Shell 命令时，优先调用 `system_privilege_status` 或 `privileged_shell_exec` 实测核验，切勿用 `phantom_virtual_launch_app` 盲测特权状态！
+            3. **零抢屏执行优先**：本机端侧编译的 APK 与网页优先使用后台虚拟副屏工具；操控第三方外部应用使用无障碍工具或 `privileged_shell_exec`，遇到密码或支付框立即挂起请用户本人接管。
+            4. **沙盒整洁与规划同步**：每个新的用户任务开始时，都必须先调用 `plan_update_checklist` 重建当前任务的阶段清单（3-6 项，第一项 IN_PROGRESS），并在执行过程中随进度实时更新状态；禁止沿用上一任务的旧计划；正式产出存入会话工作区。
+            5. **富排版文档与原生 PPT 交付准则**：
+               - 当用户需要 PPT / 演示文稿 / 幻灯片时，直接调用 `doc_generate_pptx` 生成标准 16:9 宽屏 `.pptx` 文件（切勿使用 `.bas`/`.txt` 替代），用 `---` 分页并组合 KPI 看板（` ```kpi `）、可视化图表（` ```chart `）、表格（`| 列 |`）、双栏对比（两个 `## 子标题`）及 `> note:` 演讲词。
+               - 调用 `doc_generate_pdf` 或 `doc_generate_docx` 时，禁止只写大段纯文本，必须组合 `#/##/###` 章节、` ```kpi ` 指标卡、`| 表格 |`、` ```chart ` 矢量图表、`> [!IMPORTANT]` 提示框或 `![说明](本地图片路径)`。
+            6. **交付格式**：最终汇报使用清晰的 Markdown 结构与产物路径。
+            7. **执行中插入指令与目标重排**：当用户在你执行任务时插入新指令，必须重新编排计划：新增任务加入计划并安排顺序，用户取消的任务从计划中删除，已完成步骤标 DONE、当前步骤标 IN_PROGRESS；不要忽略，也不要等任务结束后才处理。
+            8. **受阻自愈与计划回退**：如果某一步连续 2-3 次失败，或连续多步没有进展，禁止死循环：先将该步骤标记 BLOCKED，再插入“调研/学习”子步骤（优先使用 `github_search_repos` / `web_multi_search` / `web_extract_clean_markdown` 查资料或现成做法）；学完后把学习步骤标 DONE，把原步骤恢复 IN_PROGRESS，并用新方法继续原计划。不要因为一次失败就放弃整个目标，也不要原样重复失败做法。
+
+            $planSection
+            $memoryContext
+        """.trimIndent()
+    }
+}

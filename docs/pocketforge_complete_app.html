@@ -1,0 +1,2884 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>掌上智造 PocketForge V4.0 — 商业全生命周期完整版样机</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    :root {
+      --background: #07090f;
+      --sidebar: #0b0f19;
+      --card: #111827;
+      --card-border: #1e293b;
+      --border: #1e293b;
+      --foreground: #f8fafc;
+      --muted-foreground: #94a3b8;
+      --primary: #6366f1;
+      --primary-foreground: #ffffff;
+      --secondary: #1e293b;
+      --secondary-foreground: #e2e8f0;
+      --success: #10b981;
+      --warning: #f59e0b;
+      --error: #f43f5e;
+    }
+    @keyframes pulseRing {
+      0% { transform: scale(0.75); opacity: 0.95; }
+      100% { transform: scale(2.1); opacity: 0; }
+    }
+    @keyframes scanBeam {
+      0% { top: 6%; }
+      50% { top: 82%; }
+      100% { top: 6%; }
+    }
+    .ripple-dot::after {
+      content: '';
+      position: absolute;
+      inset: -6px;
+      border-radius: 9999px;
+      border: 2px solid var(--warning);
+      animation: pulseRing 1.5s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+    }
+    .ai-scan-line {
+      position: absolute;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background: linear-gradient(90deg, transparent, var(--primary), transparent);
+      animation: scanBeam 3.2s ease-in-out infinite;
+      pointer-events: none;
+    }
+    .glass-rim {
+      box-shadow: inset 0 1px 0 0 color-mix(in srgb, var(--foreground) 12%, transparent);
+    }
+    .thin-scroll::-webkit-scrollbar { width: 4px; height: 4px; }
+    .thin-scroll::-webkit-scrollbar-thumb { background: var(--border); border-radius: 9999px; }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-3 select-none">
+
+  <!-- ==================== 顶部商业全场景实测控制台（一键直达所有深水区交互） ==================== -->
+  <div class="max-w-[1140px] mx-auto mb-3 bg-[var(--card)] border border-[var(--border)] rounded-2xl p-2.5 flex flex-wrap items-center justify-between gap-2 glass-rim">
+    <div class="flex flex-wrap items-center gap-1.5">
+      <span class="text-xs font-mono font-bold px-2 py-1 rounded-lg bg-[var(--background)] border border-[var(--primary)] text-[var(--primary)]">POCKETFORGE OS v4.0</span>
+      <button onclick="setViewportMode('phone')" id="vp-phone" class="px-2.5 py-1 rounded-lg text-xs font-semibold transition">📱 手机竖屏</button>
+      <button onclick="setViewportMode('tablet')" id="vp-tablet" class="px-2.5 py-1 rounded-lg text-xs font-semibold transition">📲 折叠屏/宽屏</button>
+      <button onclick="openModal('onboarding')" class="px-2 py-1 rounded-lg text-xs bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] transition">✨ 首次向导</button>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-1.5 text-xs">
+      <button onclick="toggleLeftDrawer(true)" class="px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--primary)] text-[var(--primary)] font-semibold">🗂️ 会话管理/分叉/连带删</button>
+      <button onclick="openModal('context_studio')" class="px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--success)] text-[var(--success)] font-semibold">🗜️ 上下文透视与压缩台</button>
+      <button onclick="openModal('session_files')" class="px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--warning)] text-[var(--warning)] font-semibold">🧹 会话文件与残留清理</button>
+      <button onclick="openUniversalFileViewer('VirtualScreen_Highlight_Demo.mp4')" class="px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--primary)] text-[var(--primary)] font-semibold">👁️ 文档/图/视频预览器</button>
+      <button onclick="triggerDesktopSimulation()" id="btn-sim-desktop" class="px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--border)] hover:border-[var(--success)] transition">🏠 切桌面(贴边窗)</button>
+      <button onclick="triggerPasswordIntercept()" class="px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--border)] hover:border-[var(--warning)] transition">🔐 虚拟屏口令接管</button>
+      <button onclick="openBrowserOverlay(true)" class="px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] transition">🌐 AI浏览器</button>
+    </div>
+  </div>
+
+  <!-- ==================== 核心真机屏幕容器 ==================== -->
+  <div class="flex justify-center">
+    <div id="device-shell" class="w-[416px] h-[836px] bg-[var(--card)] border-[3px] border-[var(--border)] rounded-[42px] p-2 shadow-2xl transition-all duration-300 flex flex-col">
+      <div class="flex-1 rounded-[33px] bg-[var(--background)] border border-[var(--card-border)] overflow-hidden relative flex flex-col">
+
+        <!-- 0. 手机顶部系统状态栏 + 灵动胶囊条 -->
+        <div class="h-8 px-5 bg-[var(--sidebar)] border-b border-[var(--card-border)] flex items-center justify-between text-xs font-mono shrink-0 z-30">
+          <span class="text-[var(--muted-foreground)]">15:48</span>
+          <div onclick="handleIslandClick()" class="px-3 py-0.5 rounded-full bg-[var(--card)] border border-[var(--border)] flex items-center gap-1.5 cursor-pointer hover:border-[var(--primary)] transition">
+            <span id="island-dot" class="w-2 h-2 rounded-full bg-[var(--success)]"></span>
+            <span id="island-text" class="text-[11px] font-semibold truncate max-w-[195px]">虚拟屏#2 导账单 · 浏览器 3标签</span>
+          </div>
+          <span class="text-[var(--muted-foreground)]">5G · 98%</span>
+        </div>
+
+        <!-- 1. 模拟退回 Android 系统桌面态（验证后台虚拟副屏完全不抢物理主屏幕） -->
+        <div id="android-home-desktop" class="hidden absolute inset-0 top-8 bg-[var(--sidebar)] z-40 flex flex-col justify-between p-5">
+          <div class="space-y-4">
+            <div class="p-2.5 rounded-2xl bg-[var(--card)] border border-[var(--primary)] shadow-xl flex items-center justify-between text-xs glass-rim">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="w-2.5 h-2.5 rounded-full bg-[var(--success)] shrink-0"></span>
+                <div class="truncate">
+                  <div class="font-bold truncate">PocketForge 后台离屏执行中 (零抢占主屏)</div>
+                  <div class="text-[var(--muted-foreground)] font-mono truncate">虚拟屏#2: 微信账单导出 · 上下文自动守护中</div>
+                </div>
+              </div>
+              <button onclick="triggerDesktopSimulation()" class="px-2.5 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-bold shrink-0 ml-2">回App</button>
+            </div>
+
+            <div class="pt-6 text-center space-y-1">
+              <div class="text-2xl font-bold tracking-tight">15:48</div>
+              <div class="text-xs text-[var(--muted-foreground)]">11月28日 星期六 · 您的物理主屏幕完全自由可用</div>
+            </div>
+
+            <div class="grid grid-cols-4 gap-3.5 pt-4 text-center text-xs">
+              <div onclick="showToast('您正在物理主屏刷短视频，AI 在后台虚拟屏#2独立工作互不抢屏！')" class="p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] cursor-pointer hover:border-[var(--primary)] space-y-1"><div class="text-lg">🎵</div><div>短视频</div></div>
+              <div onclick="showToast('您正在物理主屏正常回消息，后台编译与抓取持续运行！')" class="p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] cursor-pointer hover:border-[var(--primary)] space-y-1"><div class="text-lg">💬</div><div>消息</div></div>
+              <div onclick="showToast('您正在浏览相册，后台沙盒自动管理缓存零卡顿！')" class="p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] cursor-pointer hover:border-[var(--primary)] space-y-1"><div class="text-lg">🖼️</div><div>相册</div></div>
+              <div onclick="triggerDesktopSimulation()" class="p-3 rounded-2xl bg-[var(--primary)] text-[var(--primary-foreground)] cursor-pointer space-y-1 font-bold shadow-lg"><div class="text-lg">⚡</div><div>掌上智造</div></div>
+            </div>
+          </div>
+
+          <div class="self-end w-[146px] rounded-2xl bg-[var(--card)] border-2 border-[var(--success)] p-2 shadow-2xl space-y-1.5 glass-rim">
+            <div class="flex items-center justify-between text-xs font-mono">
+              <span class="text-[var(--success)] font-bold">● 虚拟屏#2</span>
+              <button onclick="triggerDesktopSimulation(); openModal('virtual_cockpit')" class="underline">接管↗</button>
+            </div>
+            <div class="h-28 rounded-xl bg-[var(--background)] border border-[var(--card-border)] p-2 flex flex-col justify-between text-xs relative overflow-hidden">
+              <div class="font-mono text-[var(--muted-foreground)]">WeChat · 账单</div>
+              <div class="px-1.5 py-1 rounded border border-[var(--warning)] text-[var(--warning)] font-mono font-bold flex items-center justify-between">
+                <span>[#7] 导出</span>
+                <span class="w-2 h-2 rounded-full bg-[var(--warning)] relative ripple-dot"></span>
+              </div>
+            </div>
+            <div class="text-[11px] text-[var(--muted-foreground)] truncate">60fps 离屏沙盒渲染</div>
+          </div>
+        </div>
+
+        <!-- 2. App 全局顶栏（二级全屏专业舱开启时自动隐藏） -->
+        <div id="app-global-header" class="h-12 px-3 bg-[var(--sidebar)]/90 backdrop-blur border-b border-[var(--card-border)] flex items-center justify-between gap-1.5 shrink-0 z-20">
+          <!-- 左：全生命周期会话与项目抽屉按钮 -->
+          <button onclick="toggleLeftDrawer(true)" class="px-2.5 py-1.5 rounded-xl bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] text-xs font-semibold flex items-center gap-1 transition shrink-0">
+            <span>☰</span><span>会话</span><span id="header-session-count" class="font-mono text-[var(--primary)]">4</span>
+          </button>
+
+          <!-- 中：星标模型极速切换胶囊 -->
+          <button onclick="openModal('quick_model_picker')" class="px-2.5 py-1.5 rounded-full bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] flex items-center gap-1 text-xs transition min-w-0 max-w-[195px] glass-rim">
+            <span class="w-2 h-2 rounded-full bg-[var(--primary)] shrink-0"></span>
+            <span id="header-active-model" class="font-bold truncate">DeepSeek V4.1</span>
+            <span id="header-model-caps" class="text-[var(--success)] font-mono shrink-0">👁️🧠</span>
+            <span class="text-[var(--muted-foreground)]">▾</span>
+          </button>
+
+          <!-- 右：并发任务托盘 -->
+          <button onclick="openModal('task_queue')" class="px-2.5 py-1.5 rounded-xl bg-[var(--card)] border border-[var(--success)] text-[var(--success)] text-xs font-mono font-bold flex items-center gap-1 transition shrink-0">
+            <span>⚡</span><span id="header-task-count">3</span>
+          </button>
+        </div>
+
+        <!-- 3. 主内容动态路由视图 -->
+        <div id="main-router-view" class="flex-1 overflow-y-auto thin-scroll relative"></div>
+
+        <!-- 4. 应用内悬浮「后台虚拟副屏 9:16 实况画中画小窗」 -->
+        <div id="inapp-virtual-pip" class="absolute top-28 right-3 z-20 transition-all duration-200"></div>
+
+        <!-- 5. 底部导航栏（二级全屏专业舱时自动收起） -->
+        <div id="app-bottom-nav" class="px-3 py-2 bg-[var(--sidebar)] border-t border-[var(--card-border)] grid grid-cols-4 gap-1.5 shrink-0 z-20">
+          <button onclick="navigateTab('stage')" id="nav-stage" class="py-1.5 rounded-xl text-xs flex flex-col items-center gap-0.5 transition"></button>
+          <button onclick="navigateTab('studio')" id="nav-studio" class="py-1.5 rounded-xl text-xs flex flex-col items-center gap-0.5 transition"></button>
+          <button onclick="navigateTab('memory')" id="nav-memory" class="py-1.5 rounded-xl text-xs flex flex-col items-center gap-0.5 transition"></button>
+          <button onclick="navigateTab('vault')" id="nav-vault" class="py-1.5 rounded-xl text-xs flex flex-col items-center gap-0.5 transition"></button>
+        </div>
+
+        <!-- 6. 左侧全生命周期会话管理与项目空间抽屉（动态渲染） -->
+        <div id="left-drawer-backdrop" onclick="toggleLeftDrawer(false)" class="hidden absolute inset-0 top-8 bg-black/55 backdrop-blur-xs z-30"></div>
+        <div id="left-drawer" class="hidden absolute top-8 bottom-0 left-0 w-[328px] bg-[var(--card)] border-r border-[var(--border)] z-40 p-3.5 flex flex-col justify-between shadow-2xl"></div>
+
+        <!-- 7. 全局模态抽屉 / 上下文压缩台 / 会话沙盒清理 / 虚拟副屏 / 浏览器 -->
+        <div id="modal-container" class="hidden absolute inset-0 top-8 bg-black/60 backdrop-blur-xs z-40 flex flex-col justify-end"></div>
+
+        <!-- 8. 顶部反馈通知 Toast -->
+        <div id="app-toast" class="hidden absolute top-11 left-3 right-3 z-50 px-3.5 py-2.5 rounded-2xl bg-[var(--card)] border-2 border-[var(--primary)] shadow-2xl text-xs font-semibold flex items-center justify-between">
+          <span id="app-toast-text" class="pr-2"></span>
+          <button onclick="document.getElementById('app-toast').classList.add('hidden')" class="text-[var(--muted-foreground)] shrink-0">✕</button>
+        </div>
+
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ==================== 全局商业级状态中枢（覆盖 32 个页面/模态态与数据闭环） ====================
+    const state = {
+      viewport: 'phone',
+      desktopSim: false,
+      activeTab: 'stage',        // 'stage' | 'studio' | 'memory' | 'vault'
+      subScreen: null,           // null | 'ide' | 'file_manager' | 'github_detail' | 'doc_reader' | 'media_editor' | 'automation'
+      studioCategory: 'apk',     // 'apk' | 'files' | 'github' | 'docs' | 'media' | 'cron'
+      memoryView: 'graph',       // 'graph' | 'timeline' | 'skills_mcp'
+      vaultSub: 'providers',     // 'providers' | 'catalog' | 'router' | 'guardrails' | 'storage' | 'security'
+
+      // 会话管理抽屉状态
+      drawerOpen: false,
+      sessionSearch: '',
+      sessionGroupFilter: 'all', // 'all' | 'pinned' | 'apk' | 'research' | 'archived'
+      sessionBatchMode: false,
+      selectedSessionIds: [],
+      pendingDeleteSessionId: null,
+
+      // 全局默认上下文与自动压缩策略（支持单会话覆盖）
+      contextConfig: {
+        maxWindowK: 128,            // 32 | 64 | 128 | 256 | 1000
+        autoCompactThresholdPct: 75,// 65 | 75 | 85 | 0(手动)
+        strategy: 'milestone_l2',   // 'milestone_l2' | 'prune_tools' | 'sliding_window'
+        keepRecentTurns: 6,         // 4 | 6 | 10
+        offloadLargeToolKb: 8,      // >8KB 工具长输出自动转存会话沙盒文件
+        visionTokenTier: 'auto'     // 'low' | 'auto' | 'hd'
+      },
+
+      // 无界 Loop 防失控熔断护栏与算力账单
+      loopGuardrails: {
+        maxTaskBudgetK: 300,        // 单任务消耗达 300K Tokens 自动暂停请示
+        maxSameErrorRetries: 4,     // 连续同错重试上限 4 次防死循环
+        thermalThrottle43C: true,   // >43°C 自动降低虚拟屏采样帧率
+        todayPromptK: 184.2,
+        todayCachedHitPct: 68,
+        todayCompletionK: 42.6,
+        estimatedSavedCost: '¥14.80'
+      },
+
+      // 全局文件生命周期自动垃圾回收 (Auto-GC TTL) 策略与孤儿碎片库
+      gcRules: {
+        autoCleanDexAfterSign: true,
+        cleanResidualOnSessionDelete: true,
+        ringBufferVirtualFrames50M: true,
+        archivePurgeAfter7Days: true
+      },
+      orphanResiduals: [
+        { id: 'orph_1', path: 'workspaces/sess_08f_aborted/.ecj_tmp/', reason: '历史已中断任务的 ECJ/DEX 死目录', sizeMb: 41.2 },
+        { id: 'orph_2', path: 'browser_cache/stale_dom_snapshots/', reason: '超过 7 天未引用的网页原始 DOM 快照', sizeMb: 21.4 },
+        { id: 'orph_3', path: 'virtual_display_ring/old_frames_batch/', reason: '已删除会话遗留的虚拟副屏截屏帧碎片', sizeMb: 18.6 }
+      ],
+      fileFilter: 'all', // 'all' | 'deliverable' | 'residual' | 'orphan'
+
+      // 角色预设库 (Session Personas)
+      personas: [
+        { id: 'android_arch', name: '全栈安卓智造架构师', prompt: '优先采用零容器纯端侧编译链，强制 16KB 页对齐与 CrashProbe 探针注入，并在后台虚拟副屏完成零崩溃验证。' },
+        { id: 'deep_analyst', name: '多信源溯源深研官', prompt: '并发调度内置多标签浏览器交叉核验权威信源，所有数据结论附带原始 URL 引文并结构化导出 Word/Excel。' },
+        { id: 'silent_butler', name: '零打扰虚拟屏管家', prompt: '一切手机 App 操作严格限制在离屏 VirtualDisplay #2 内静默完成，遇到密码/支付节点立即断流挂起交由人工确认。' }
+      ],
+
+      // 多会话完整状态池（每条会话独立维护：上下文构成、压缩里程碑、检查点、伴生沙盒文件与过程残留！）
+      activeSessionId: 'sess_focus_01',
+      sessions: [
+        {
+          id: 'sess_focus_01',
+          title: '极光番茄专注钟 APK 闭环开发',
+          group: 'apk',
+          pinned: true,
+          archived: false,
+          personaId: 'android_arch',
+          updatedAt: '刚刚',
+          sysTokensK: 2.4,
+          memTokensK: 3.6,
+          toolSchemaK: 4.8,
+          compactedMilestone: null,
+          hitlPending: false,
+          files: [
+            { id: 'f1', name: 'FocusTimerPro-v1.0-signed.apk', path: 'outputs/FocusTimerPro-v1.0-signed.apk', kind: 'deliverable', desc: '正式 V1/V2/V3 签名安装包', sizeMb: 2.8 },
+            { id: 'f_pdf', name: 'PocketForge_Architecture_2026.pdf', path: 'documents/PocketForge_Architecture_2026.pdf', kind: 'deliverable', desc: '双页排版架构白皮书 PDF', sizeMb: 1.6 },
+            { id: 'f_xlsx', name: 'Agent_Model_Benchmark_2026.xlsx', path: 'documents/Agent_Model_Benchmark_2026.xlsx', kind: 'deliverable', desc: '6角色模型性能对比表 Excel', sizeMb: 0.8 },
+            { id: 'f_img', name: 'PocketForge_Studio_Poster.png', path: 'media_outputs/PocketForge_Studio_Poster.png', kind: 'deliverable', desc: '渲染架构海报图 (支持双指缩放+OCR)', sizeMb: 1.4 },
+            { id: 'f_mp4', name: 'VirtualScreen_Highlight_Demo.mp4', path: 'media_outputs/VirtualScreen_Highlight_Demo.mp4', kind: 'deliverable', desc: 'Media3 硬件剪辑虚拟屏实况成片', sizeMb: 6.2 },
+            { id: 'f2', name: 'release_notes_v1.0.md', path: 'docs/release_notes_v1.0.md', kind: 'deliverable', desc: 'GitHub Release 发版说明', sizeMb: 0.2 },
+            { id: 'f3', name: '.ecj_tmp/*.class (14 files)', path: '.ecj_tmp/', kind: 'residual', desc: 'ECJ 字节码编译中间缓存', sizeMb: 14.2 },
+            { id: 'f4', name: 'classes_unaligned_raw.dex', path: 'build_tmp/classes_unaligned_raw.dex', kind: 'residual', desc: 'D8 打包前未对齐临时 DEX', sizeMb: 9.8 },
+            { id: 'f5', name: 'vd2_som_frames_01_24.jpg', path: 'virtual_frames/', kind: 'residual', desc: '后台虚拟屏压测过程序列帧', sizeMb: 18.6 },
+            { id: 'f6', name: 'offload_ecj_trace_92kb.log', path: 'tool_offload/ecj_trace.log', kind: 'residual', desc: '超 8KB 自动卸载转存的原始日志', sizeMb: 5.8 }
+          ],
+          messages: [
+            {
+              id: 'm1',
+              sender: 'user',
+              tokensK: 1.2,
+              pinnedInCtx: true,
+              excludedFromCtx: false,
+              checkpointLabel: 'CP#1 初始工程脚手架',
+              text: '帮我开发一个深色科技感的「极光番茄专注钟」App（包名 com.pocketforge.focus），在本地编译签名出 APK，直接投送到后台虚拟屏幕里自动点击测试，确认零崩溃后整理发版说明。'
+            },
+            {
+              id: 'm2',
+              sender: 'agent',
+              modelUsed: 'DeepSeek V4.1 Flash',
+              tokensK: 19.4,
+              toolRawTokensK: 14.8,
+              pinnedInCtx: false,
+              excludedFromCtx: false,
+              checkpointLabel: 'CP#2 V3签名与虚拟屏压测通过',
+              steps: 14,
+              elapsed: '5.4s',
+              offloadedLogNote: '单步编译与 Logcat 原始输出 (92 KB) 已超 8KB 阈值，自动转存至沙盒 tool_offload/ecj_trace.log，仅向模型注入 420B 摘要防爆窗',
+              sequencerTracks: [
+                { role: 'ORCHESTRATOR', model: 'deepseek-v4.1-flash', summary: '拆解 4 阶段 DAG 并调度编码与虚拟屏子智能体', ms: 420 },
+                { role: 'APK-BUILDER', model: 'kimi-k3.1-pro', summary: '编写 MainActivity.java & FocusRingView.java → ECJ+D8+V3 签名 (538ms)', ms: 1680 },
+                { role: 'VIRTUAL-GUI', model: 'claude-haiku-5-5', summary: '投送虚拟副屏#2静默安装 → 点击[开始专注][暂停][重置] → CrashProbe 0异常', ms: 2150 }
+              ],
+              markdown: '已完成 **极光番茄专注钟 (FocusTimerPro)** 的纯端侧编码、16KB 对齐 V3 签名以及后台虚拟副屏自动化真机压测！',
+              table: [
+                ['闭环阶段', '执行引擎', '验收结果'],
+                ['二进制清单与字节码', 'AXML + ECJ (@Override通过)', '4 Classes · 38ms'],
+                ['DEX 与密码学签名', 'Google D8 + ApkSigner V3', '38.4 KB · 16KB对齐 ✓'],
+                ['后台虚拟副屏压测', 'VirtualDisplay #2 + SoM视觉', '连续点击3轮 · 0 Crash ✓']
+              ],
+              artifact: {
+                type: 'apk',
+                title: 'FocusTimerPro-v1.0-signed.apk',
+                meta: 'com.pocketforge.focus · 38.4 KB · V1/V2/V3 Verified',
+                verifiedBadge: '虚拟屏真机自测通过'
+              }
+            }
+          ]
+        },
+        {
+          id: 'sess_research_02',
+          title: '2026 端侧多模态与记忆架构深研',
+          group: 'research',
+          pinned: true,
+          archived: false,
+          personaId: 'deep_analyst',
+          updatedAt: '12分钟前',
+          sysTokensK: 2.1,
+          memTokensK: 4.2,
+          toolSchemaK: 4.8,
+          compactedMilestone: {
+            savedK: 52.4,
+            summary: '已完成 6 篇顶会论文与 Android 16 官方文档交叉抓取，确认 16KB 页对齐与时序图谱 invalid_at 退役机制的核心指标，原文切片已写入 L2 记忆库。'
+          },
+          hitlPending: false,
+          files: [
+            { id: 'r1', name: 'agent_architecture_2026.docx', path: 'documents/agent_architecture_2026.docx', kind: 'deliverable', desc: '深研排版 Word 报告', sizeMb: 4.6 },
+            { id: 'r2', name: 'benchmark_matrix_2026.xlsx', path: 'documents/benchmark_matrix_2026.xlsx', kind: 'deliverable', desc: '性能对比数据表 Excel', sizeMb: 1.4 },
+            { id: 'r3', name: 'raw_html_Readability_dumps/', path: 'web_tmp/', kind: 'residual', desc: '3 个标签页原始未脱水 HTML 缓存', sizeMb: 16.5 }
+          ],
+          messages: [
+            {
+              id: 'rm1',
+              sender: 'user',
+              tokensK: 0.9,
+              pinnedInCtx: true,
+              excludedFromCtx: false,
+              checkpointLabel: 'CP#1 深研命题设定',
+              text: '用内置多标签浏览器并发抓取 Android 16 16KB 对齐规范与 Temporal Graph 论文，汇总导出成 Word 白皮书和 Excel 指标对比表。'
+            },
+            {
+              id: 'rm2',
+              sender: 'agent',
+              modelUsed: 'GLM-5.3 长程旗舰',
+              tokensK: 11.2,
+              toolRawTokensK: 4.0,
+              pinnedInCtx: false,
+              excludedFromCtx: false,
+              checkpointLabel: 'CP#2 双格式文档产出',
+              steps: 9,
+              elapsed: '4.1s',
+              sequencerTracks: [
+                { role: 'WEB-BROWSER', model: 'glm-5.3', summary: '3 标签页并发抽取正文并存入 L2 知识图谱', ms: 1890 },
+                { role: 'DOC-SUITE', model: 'glm-5.3', summary: 'Apache POI 原生生成 .docx 与 .xlsx 报表', ms: 820 }
+              ],
+              markdown: '已完成 3 个权威信源核验，前序抓取长文已自动压缩为上方里程碑块，正式 Word 与 Excel 报告已生成。'
+            }
+          ]
+        },
+        {
+          id: 'sess_wechat_03',
+          title: '微信月度账单后台虚拟屏导出 SOP',
+          group: 'apk',
+          pinned: false,
+          archived: false,
+          personaId: 'silent_butler',
+          updatedAt: '35分钟前',
+          sysTokensK: 2.0,
+          memTokensK: 2.8,
+          toolSchemaK: 4.8,
+          compactedMilestone: null,
+          hitlPending: false,
+          files: [
+            { id: 'w1', name: 'WeChat_Bill_2026_10.xlsx', path: 'exports/WeChat_Bill_2026_10.xlsx', kind: 'deliverable', desc: '导出的月度账单明细表', sizeMb: 1.8 },
+            { id: 'w2', name: 'vd2_bill_flow_frames/', path: 'virtual_frames/', kind: 'residual', desc: '虚拟副屏步骤截屏缓存', sizeMb: 10.7 }
+          ],
+          messages: [
+            {
+              id: 'wm1',
+              sender: 'user',
+              tokensK: 0.6,
+              pinnedInCtx: false,
+              excludedFromCtx: false,
+              checkpointLabel: 'CP#1 启动虚拟屏导账单',
+              text: '在后台虚拟屏幕里帮我把微信 10 月账单导出成 Excel，遇到安全口令时提醒我接管输入。'
+            }
+          ]
+        },
+        {
+          id: 'sess_calc_archived',
+          title: '掌上科学计算器 V1 历史归档',
+          group: 'apk',
+          pinned: false,
+          archived: true,
+          personaId: 'android_arch',
+          updatedAt: '昨天',
+          sysTokensK: 2.0,
+          memTokensK: 1.5,
+          toolSchemaK: 4.8,
+          compactedMilestone: { savedK: 31.0, summary: '历史归档会话：已完成科学计算器 APK 打包与归档。' },
+          hitlPending: false,
+          files: [
+            { id: 'c1', name: 'PocketCalc-v1.0-signed.apk', path: 'outputs/PocketCalc-v1.0-signed.apk', kind: 'deliverable', desc: '签名 APK', sizeMb: 2.1 }
+          ],
+          messages: []
+        }
+      ],
+
+      // 幻影后台虚拟副屏状态
+      pipMode: 'mini',           // 'mini' | 'docked' | 'hidden'
+      virtualScreenStatus: 'running',
+      pinEntered: 3,
+      virtualTargetApp: '微信 · 账单导出页',
+      virtualStepText: '点击 [#7] 下载账单明细',
+
+      // 内置多标签 AI 协同浏览器状态
+      browserActiveTab: 0,
+      browserTabs: [
+        { id: 0, domain: 'github.com/org/core-agent', title: '🔐 私有仓 PR #48', needLogin: true, snippet: 'PR #48: Optimize VirtualDisplay touch injection latency from 18ms to 4ms on Android 15.' },
+        { id: 1, domain: 'developer.android.com', title: '🌐 Android 16 16KB 页对齐规范', needLogin: false, snippet: 'Starting with Android 15/16, all uncompressed shared libraries and STORED DEX mappings must align to 16KB boundaries.' },
+        { id: 2, domain: 'arxiv.org/abs/2610.09821', title: '📄 Temporal Graph Memory 论文', needLogin: false, snippet: 'Retiring conflicting edges via invalid_at timestamps improves multi-session factual consistency by 34.2%.' }
+      ],
+      savedCookies: ['developer.android.com', 'juejin.cn'],
+
+      // 模型商、动态拉取矩阵与 6 角色专职路由（含第 6 槽位：上下文压缩专职模型！）
+      providers: [
+        { id: 'opencode', name: 'OpenCode Go 订阅网关', url: 'https://opencode.ai/inference/go/openai/v1', status: 'connected', ttft: '238ms', keyMask: 'oc_sk_59c331••••••AE0FL', count: 8 },
+        { id: 'gemini', name: 'Google Gemini 官方直连', url: 'https://generativelanguage.googleapis.com/v1beta', status: 'unconfigured', ttft: '--', keyMask: '未配置', count: 0 },
+        { id: 'ollama', name: 'Ollama 局域网本地模型', url: 'http://192.168.1.88:11434/v1', status: 'connected', ttft: '45ms', keyMask: '局域网免密发现', count: 2 }
+      ],
+      modelFilter: 'all',
+      modelSearch: '',
+      activeChatModelId: 'deepseek-v4.1-flash',
+      models: [
+        { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', provider: 'OpenCode Go', vision: true, reasoning: true, tools: true, ctx: '1M', rate: '1x', enabled: true, starred: true, effort: 'high' },
+        { id: 'kimi-k3.1-pro', name: 'Kimi K3.1 Pro', provider: 'OpenCode Go', vision: true, reasoning: true, tools: true, ctx: '256K', rate: '1.5x', enabled: true, starred: true, effort: 'high' },
+        { id: 'glm-5.3', name: 'GLM-5.3 长程旗舰', provider: 'OpenCode Go', vision: false, reasoning: true, tools: true, ctx: '1M', rate: '1x', enabled: true, starred: true, effort: 'max' },
+        { id: 'glm-5.3-flash', name: 'GLM-5.3 Flash 极速', provider: 'OpenCode Go', vision: false, reasoning: false, tools: true, ctx: '256K', rate: '0.2x', enabled: true, starred: false, effort: 'low' },
+        { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', provider: 'OpenCode Go', vision: true, reasoning: false, tools: true, ctx: '200K', rate: '0.5x', enabled: true, starred: true, effort: 'low' },
+        { id: 'qwen4-max', name: 'Qwen4 Max 千问旗舰', provider: 'OpenCode Go', vision: true, reasoning: true, tools: true, ctx: '256K', rate: '1.2x', enabled: true, starred: false, effort: 'high' },
+        { id: 'mimo-v2.6-pro', name: 'MiMo-V2.6-Pro', provider: 'OpenCode Go', vision: true, reasoning: true, tools: true, ctx: '256K', rate: '1x', enabled: false, starred: false, effort: 'high' },
+        { id: 'qwen3-embedding-8b', name: 'Qwen3 Embedding 8B', provider: 'OpenCode Go', vision: false, reasoning: false, tools: false, ctx: '32K', rate: '0.1x', enabled: true, starred: false, effort: 'low' }
+      ],
+      roleRouting: {
+        orchestrator: 'deepseek-v4.1-flash',
+        apkCoder: 'kimi-k3.1-pro',
+        virtualGui: 'claude-haiku-5-5',
+        webResearch: 'glm-5.3',
+        compactor: 'glm-5.3-flash',     // 专职低成本上下文压缩摘要模型！
+        embedding: 'qwen3-embedding-8b'
+      },
+
+      // MCP 外部工具网关与高危操作人工审批 (HITL) 规则
+      mcpServers: [
+        { id: 'mcp_gh', name: 'GitHub Enterprise MCP', transport: 'Streamable HTTP', tools: 14, enabled: true },
+        { id: 'mcp_sql', name: 'Local SQLite Analytics MCP', transport: 'Stdio Bridge', tools: 6, enabled: true }
+      ],
+      hitlPolicies: [
+        { id: 'hp_git_force', action: 'Git 强制推送 / 删除远端分支', mode: 'ask' },     // 'auto' | 'ask' | 'block'
+        { id: 'hp_ext_del', action: '删除非会话沙盒外的手机公共目录文件', mode: 'ask' },
+        { id: 'hp_apk_install', action: '在后台虚拟副屏静默安装自编 APK', mode: 'auto' },
+        { id: 'hp_pay_input', action: '虚拟副屏或浏览器涉及密码/支付控件', mode: 'ask' }
+      ],
+      auditLogs: [
+        { time: '15:46:12', tag: '上下文卸载', detail: '将 92KB 编译日志转存至 sess_focus_01 沙盒，保护窗口零溢出', safe: true },
+        { time: '15:42:08', tag: '隐私防窥', detail: '虚拟副屏#2 检测到 6 位口令框，硬件级切断 AI 视觉截屏流', safe: true },
+        { time: '15:38:51', tag: '密钥保险箱', detail: 'Android Keystore 解封 OpenCode Go 令牌发起 HTTPS 请求', safe: true }
+      ],
+
+      pendingImageAttached: false,
+
+      // IDE 与记忆状态
+      ideActiveFile: 'MainActivity.java',
+      ideFiles: {
+        'MainActivity.java': `package com.pocketforge.focus;\n\nimport android.app.Activity;\nimport android.os.Bundle;\n\npublic class MainActivity extends Activity {\n    @Override\n    protected void onCreate(Bundle state) {\n        super.onCreate(state);\n        PocketForgeCrashProbe.install(this, "com.pocketforge.focus");\n        setContentView(new FocusRingView(this));\n    }\n}`,
+        'FocusRingView.java': `package com.pocketforge.focus;\n\nimport android.content.Context;\nimport android.graphics.Paint;\nimport android.view.View;\n\npublic class FocusRingView extends View {\n    private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);\n    public FocusRingView(Context ctx) { super(ctx); }\n}`,
+        'AndroidManifest.xml': `<?xml version="1.0" encoding="utf-8"?>\n<manifest xmlns:android="http://schemas.android.com/apk/res/android"\n    package="com.pocketforge.focus">\n    <application android:label="极光专注时钟">\n        <activity android:name=".MainActivity" android:exported="true" />\n    </application>\n</manifest>`
+      },
+      ideHasDiagnosticError: false,
+      ideBuildStatus: '538ms 构建通过 · V1/V2/V3 签名就绪',
+
+      memoryQuery: '',
+      knowledgeFacts: [
+        { s: '用户', p: '主力推理订阅', o: 'OpenCode Go (分角色路由 + 0.2x 压缩专职槽)', active: true, time: '今天 14:01' },
+        { s: 'GUI领航偏好', p: '执行方式', o: '后台幻影虚拟副屏优先，绝不抢占物理主屏', active: true, time: '今天 15:10' },
+        { s: '沙盒清理规范', p: '自动GC规则', o: 'APK 签名后自动清理 .class/.dex 残留，保留正式产物', active: true, time: '今天 15:45' },
+        { s: '用户', p: '主力推理订阅', o: '未配置默认状态', active: false, time: '已退役 (invalid_at 14:01)' }
+      ],
+      skills: [
+        { id: 'apk-virtual-verify', name: '端侧 APK 直编与虚拟副屏自测闭环 SOP', triggers: 'apk, 编译, 打包', runs: 12 },
+        { id: 'wechat-bill-phantom', name: '后台虚拟屏微信月度账单导出 SOP', triggers: '账单, 微信导出', runs: 5 },
+        { id: 'deep-research-office', name: '多标签浏览器溯源深研导出 Word+Excel SOP', triggers: '调研, 报告, word', runs: 9 }
+      ],
+      cronJobs: [
+        { id: 1, title: '每日早报：GitHub Trending 抓取合成 PDF', cron: '每天 08:30 · 内置浏览器静默执行', enabled: true },
+        { id: 2, title: '每周日凌晨自动清理超 7 天归档会话过程残留', cron: '每周日 03:00 · 沙盒 GC 守护', enabled: true }
+      ]
+    };
+
+    // ==================== 核心计算器：动态统计会话上下文 Token 与沙盒文件体积 ====================
+    function getActiveSession() {
+      return state.sessions.find(s => s.id === state.activeSessionId) || state.sessions[0];
+    }
+
+    function calcSessionContextBreakdown(sess) {
+      const activeMsgs = sess.messages.filter(m => !m.excludedFromCtx);
+      const chatK = activeMsgs.reduce((acc, m) => acc + (m.tokensK - (m.toolRawTokensK || 0)), 0);
+      const toolOutK = activeMsgs.reduce((acc, m) => acc + (m.toolRawTokensK || 0), 0);
+      const milestoneK = sess.compactedMilestone ? 1.4 : 0;
+      const totalK = +(sess.sysTokensK + sess.memTokensK + sess.toolSchemaK + chatK + toolOutK + milestoneK).toFixed(1);
+      const maxK = state.contextConfig.maxWindowK;
+      const pct = Math.min(100, Math.round((totalK / maxK) * 100));
+      return {
+        sysK: sess.sysTokensK,
+        memK: sess.memTokensK,
+        schemaK: sess.toolSchemaK,
+        chatK: +(chatK + milestoneK).toFixed(1),
+        toolOutK: +toolOutK.toFixed(1),
+        totalK,
+        maxK,
+        pct
+      };
+    }
+
+    function calcSessionStorage(sess) {
+      const deliverableMb = +(sess.files.filter(f => f.kind === 'deliverable').reduce((a, b) => a + b.sizeMb, 0)).toFixed(1);
+      const residualMb = +(sess.files.filter(f => f.kind === 'residual').reduce((a, b) => a + b.sizeMb, 0)).toFixed(1);
+      const residualCount = sess.files.filter(f => f.kind === 'residual').length;
+      const deliverableCount = sess.files.filter(f => f.kind === 'deliverable').length;
+      return { deliverableMb, residualMb, totalMb: +(deliverableMb + residualMb).toFixed(1), residualCount, deliverableCount };
+    }
+
+    function calcGlobalStorage() {
+      let deliv = 0, resid = 0;
+      state.sessions.forEach(s => {
+        const st = calcSessionStorage(s);
+        deliv += st.deliverableMb;
+        resid += st.residualMb;
+      });
+      const orphan = state.orphanResiduals.reduce((a, b) => a + b.sizeMb, 0);
+      const memDb = 23.8;
+      return {
+        deliverableMb: +deliv.toFixed(1),
+        sessionResidualMb: +resid.toFixed(1),
+        orphanMb: +orphan.toFixed(1),
+        memDbMb: memDb,
+        reclaimableMb: +(resid + orphan).toFixed(1),
+        totalMb: +(deliv + resid + orphan + memDb).toFixed(1)
+      };
+    }
+
+    // ==================== 通用辅助与视图切换 ====================
+    window.showToast = function(msg) {
+      const t = document.getElementById('app-toast');
+      document.getElementById('app-toast-text').textContent = msg;
+      t.classList.remove('hidden');
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => t.classList.add('hidden'), 3600);
+    };
+
+    window.setViewportMode = function(mode) {
+      state.viewport = mode;
+      const shell = document.getElementById('device-shell');
+      shell.className = mode === 'tablet'
+        ? 'w-full max-w-[940px] h-[740px] bg-[var(--card)] border-[3px] border-[var(--border)] rounded-[34px] p-2 shadow-2xl transition-all duration-300 flex flex-col'
+        : 'w-[416px] h-[836px] bg-[var(--card)] border-[3px] border-[var(--border)] rounded-[42px] p-2 shadow-2xl transition-all duration-300 flex flex-col';
+      renderAll();
+    };
+
+    window.triggerDesktopSimulation = function() {
+      state.desktopSim = !state.desktopSim;
+      document.getElementById('android-home-desktop').classList.toggle('hidden', !state.desktopSim);
+      document.getElementById('btn-sim-desktop').textContent = state.desktopSim ? '⚡ 返回App' : '🏠 切桌面(贴边窗)';
+    };
+
+    window.triggerPasswordIntercept = function() {
+      state.desktopSim = false;
+      document.getElementById('android-home-desktop').classList.add('hidden');
+      state.virtualScreenStatus = 'password_intercept';
+      state.pinEntered = 3;
+      state.pipMode = 'mini';
+      openModal('virtual_cockpit');
+      showToast('🔐 虚拟副屏检测到安全口令框，已自动挂起 AI 并硬件级断开截屏流！');
+    };
+
+    window.handleIslandClick = function() {
+      if (state.virtualScreenStatus === 'password_intercept') openModal('virtual_cockpit');
+      else openModal('task_queue');
+    };
+
+    window.toggleLeftDrawer = function(show) {
+      state.drawerOpen = show;
+      document.getElementById('left-drawer-backdrop').classList.toggle('hidden', !show);
+      const d = document.getElementById('left-drawer');
+      d.classList.toggle('hidden', !show);
+      if (show) renderLeftDrawer();
+    };
+
+    window.navigateTab = function(tab) {
+      state.activeTab = tab;
+      state.subScreen = null;
+      renderAll();
+    };
+
+    window.openSubScreen = function(sub) {
+      state.subScreen = sub;
+      renderAll();
+    };
+
+    window.setVaultSub = function(sub) {
+      state.vaultSub = sub;
+      renderAll();
+    };
+
+    // ==================== 左侧抽屉：商业级全生命周期会话管理中心 ====================
+    function renderLeftDrawer() {
+      const box = document.getElementById('left-drawer');
+      if (!box || !state.drawerOpen) return;
+
+      const globalSt = calcGlobalStorage();
+      const groups = [
+        ['all', '全部'],
+        ['pinned', '📌置顶'],
+        ['apk', '📱工程'],
+        ['research', '🌐深研'],
+        ['archived', '🗄️归档']
+      ];
+
+      const filtered = state.sessions.filter(s => {
+        if (state.sessionGroupFilter === 'archived') {
+          if (!s.archived) return false;
+        } else {
+          if (s.archived) return false;
+          if (state.sessionGroupFilter === 'pinned' && !s.pinned) return false;
+          if (state.sessionGroupFilter === 'apk' && s.group !== 'apk') return false;
+          if (state.sessionGroupFilter === 'research' && s.group !== 'research') return false;
+        }
+        if (state.sessionSearch) {
+          const q = state.sessionSearch.toLowerCase();
+          const inTitle = s.title.toLowerCase().includes(q);
+          const inMsg = s.messages.some(m => (m.text || m.markdown || '').toLowerCase().includes(q));
+          if (!inTitle && !inMsg) return false;
+        }
+        return true;
+      });
+
+      box.innerHTML = `
+        <div class="space-y-2.5 overflow-y-auto thin-scroll pr-0.5 flex-1">
+          <!-- 抽屉头 -->
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <span class="w-7 h-7 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] font-mono font-bold text-xs flex items-center justify-center">PF</span>
+              <div>
+                <div class="text-sm font-bold">会话与工作区中心</div>
+                <div class="text-[11px] font-mono text-[var(--muted-foreground)]">会话 · 上下文 · 伴生沙盒联动</div>
+              </div>
+            </div>
+            <button onclick="toggleLeftDrawer(false)" class="text-xs px-2 py-1 rounded-lg bg-[var(--background)] border border-[var(--border)]">✕</button>
+          </div>
+
+          <!-- 新建与批量管理栏 -->
+          <div class="flex gap-1.5">
+            <button onclick="createNewSession()" class="flex-1 py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-bold">
+              ＋ 新建独立沙盒会话
+            </button>
+            <button onclick="state.sessionBatchMode=!state.sessionBatchMode; state.selectedSessionIds=[]; renderLeftDrawer()" class="px-2.5 py-2 rounded-xl text-xs font-semibold border ${state.sessionBatchMode?'bg-[var(--warning)] text-black border-[var(--warning)]':'bg-[var(--background)] border-[var(--border)]'}">
+              ${state.sessionBatchMode ? '退出多选' : '批量管理'}
+            </button>
+          </div>
+
+          <!-- 全文搜索框 -->
+          <input type="text" value="${state.sessionSearch}" oninput="state.sessionSearch=this.value; renderLeftDrawer()" placeholder="🔍 搜索会话标题、代码或消息正文..." class="w-full px-3 py-1.5 rounded-xl bg-[var(--background)] border border-[var(--border)] text-xs outline-none" />
+
+          <!-- 分组筛选条 -->
+          <div class="flex gap-1 overflow-x-auto pb-0.5 text-[11px]">
+            ${groups.map(([k, lb]) => `
+              <button onclick="state.sessionGroupFilter='${k}'; renderLeftDrawer()" class="px-2 py-1 rounded-lg whitespace-nowrap border ${state.sessionGroupFilter===k?'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-bold':'bg-[var(--background)] border-[var(--border)] text-[var(--muted-foreground)]'}">${lb}</button>
+            `).join('')}
+          </div>
+
+          ${state.sessionBatchMode ? `
+            <div class="p-2 rounded-xl bg-[var(--background)] border border-[var(--warning)] flex items-center justify-between text-xs">
+              <span class="font-mono">已选 ${state.selectedSessionIds.length} 个会话</span>
+              <div class="flex gap-1.5">
+                <button onclick="batchArchiveSessions()" class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--border)]">归档</button>
+                <button onclick="batchDeleteSessionsWithResidualClean()" class="px-2 py-1 rounded bg-[var(--error)] text-white font-bold">连带清残留删除</button>
+              </div>
+            </div>
+          ` : ''}
+
+          <!-- 会话卡片列表（带实时上下文水位条 + 沙盒产物/残留体积 + 快捷操作） -->
+          <div class="space-y-2 text-xs">
+            ${filtered.length === 0 ? `<div class="py-6 text-center text-[var(--muted-foreground)]">无匹配会话</div>` : filtered.map(s => {
+              const ctx = calcSessionContextBreakdown(s);
+              const st = calcSessionStorage(s);
+              const isAct = s.id === state.activeSessionId;
+              const isChecked = state.selectedSessionIds.includes(s.id);
+              return `
+                <div onclick="${state.sessionBatchMode ? `toggleSelectSession('${s.id}')` : `switchSession('${s.id}')`}" class="p-2.5 rounded-2xl bg-[var(--background)] border ${isAct ? 'border-[var(--primary)]' : 'border-[var(--card-border)]'} cursor-pointer space-y-1.5 transition hover:border-[var(--primary)]">
+                  <div class="flex items-center justify-between gap-1">
+                    <div class="font-bold truncate flex items-center gap-1">
+                      ${state.sessionBatchMode ? `<span class="font-mono text-[var(--primary)]">${isChecked ? '☑' : '☐'}</span>` : ''}
+                      <span onclick="event.stopPropagation(); togglePinSession('${s.id}')" title="置顶/取消置顶">${s.pinned ? '📌' : '○'}</span>
+                      <span class="truncate">${s.title}</span>
+                    </div>
+                    <span class="text-[10px] font-mono text-[var(--muted-foreground)] shrink-0">${s.updatedAt}</span>
+                  </div>
+
+                  <!-- 微缩上下文水位条与沙盒体积指标 -->
+                  <div class="flex items-center justify-between text-[10px] font-mono text-[var(--muted-foreground)]">
+                    <span>上下文 ${ctx.totalK}K/${ctx.maxK}K (${ctx.pct}%)</span>
+                    <span class="${st.residualMb > 0 ? 'text-[var(--warning)]' : 'text-[var(--success)]'}">产物${st.deliverableCount} · 残留${st.residualMb}M</span>
+                  </div>
+                  <div class="h-1 rounded-full bg-[var(--card)] overflow-hidden">
+                    <div class="h-full ${ctx.pct > 75 ? 'bg-[var(--warning)]' : 'bg-[var(--primary)]'}" style="width:${ctx.pct}%"></div>
+                  </div>
+
+                  <!-- 单会话精细操作栏 -->
+                  <div class="flex items-center justify-between pt-0.5 text-[11px] text-[var(--muted-foreground)]" onclick="event.stopPropagation()">
+                    <div class="flex gap-2">
+                      <button onclick="renameSession('${s.id}')" class="hover:text-[var(--foreground)]">重命名</button>
+                      <button onclick="exportSessionData('${s.id}')" class="hover:text-[var(--foreground)]">导出MD</button>
+                      <button onclick="toggleArchiveSession('${s.id}')" class="hover:text-[var(--foreground)]">${s.archived ? '恢复' : '归档'}</button>
+                    </div>
+                    <button onclick="promptDeleteSession('${s.id}')" class="text-[var(--error)] font-semibold">🗑️ 删除</button>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+
+        <!-- 抽屉底部：全局沙盒存储与一键垃圾回收直达卡 -->
+        <div class="pt-2.5 mt-2 border-t border-[var(--card-border)] space-y-1.5 text-xs">
+          <div class="flex items-center justify-between font-mono text-[11px]">
+            <span>沙盒总占用: <strong>${globalSt.totalMb} MB</strong></span>
+            <span class="${globalSt.reclaimableMb > 0 ? 'text-[var(--warning)]' : 'text-[var(--success)]'}">可清残留 ${globalSt.reclaimableMb} MB</span>
+          </div>
+          <div class="grid grid-cols-2 gap-1.5">
+            <button onclick="toggleLeftDrawer(false); openSubScreen('file_manager')" class="py-1.5 rounded-xl bg-[var(--background)] border border-[var(--border)] font-semibold">🗂️ 全局文件管理</button>
+            <button onclick="purgeAllResidualsGlobal()" class="py-1.5 rounded-xl bg-[var(--warning)] text-black font-bold">🧹 一键清全部残留</button>
+          </div>
+        </div>
+      `;
+    }
+
+    window.switchSession = function(id) {
+      state.activeSessionId = id;
+      state.activeTab = 'stage';
+      state.subScreen = null;
+      toggleLeftDrawer(false);
+      renderAll();
+    };
+
+    window.createNewSession = function() {
+      const newId = 'sess_' + Date.now().toString().slice(-5);
+      state.sessions.unshift({
+        id: newId,
+        title: '新建自主工程会话 #' + (state.sessions.length + 1),
+        group: 'apk',
+        pinned: false,
+        archived: false,
+        personaId: 'android_arch',
+        updatedAt: '刚刚',
+        sysTokensK: 2.2,
+        memTokensK: 2.4,
+        toolSchemaK: 4.8,
+        compactedMilestone: null,
+        hitlPending: false,
+        files: [],
+        messages: []
+      });
+      state.activeSessionId = newId;
+      state.activeTab = 'stage';
+      state.subScreen = null;
+      toggleLeftDrawer(false);
+      showToast('✨ 已创建全新隔离沙盒会话 (/workspaces/' + newId + '/)');
+      renderAll();
+    };
+
+    window.togglePinSession = function(id) {
+      const s = state.sessions.find(x => x.id === id);
+      if (s) s.pinned = !s.pinned;
+      renderLeftDrawer();
+    };
+
+    window.toggleArchiveSession = function(id) {
+      const s = state.sessions.find(x => x.id === id);
+      if (!s) return;
+      s.archived = !s.archived;
+      showToast(s.archived ? `🗄️ 会话「${s.title}」已移入归档箱` : `✓ 会话「${s.title}」已恢复至活跃列表`);
+      renderLeftDrawer();
+      renderAll();
+    };
+
+    window.renameSession = function(id) {
+      const s = state.sessions.find(x => x.id === id);
+      if (!s) return;
+      s.title = s.title.startsWith('[精修] ') ? s.title.replace('[精修] ', '') : '[精修] ' + s.title;
+      showToast('✏️ 已更新会话标题：' + s.title);
+      renderLeftDrawer();
+      renderAll();
+    };
+
+    window.exportSessionData = function(id) {
+      const s = state.sessions.find(x => x.id === id);
+      if (!s) return;
+      showToast(`📤 已将「${s.title}」导出为 Markdown 报告与 JSONL 完整执行轨迹包！`);
+    };
+
+    window.toggleSelectSession = function(id) {
+      const idx = state.selectedSessionIds.indexOf(id);
+      if (idx >= 0) state.selectedSessionIds.splice(idx, 1);
+      else state.selectedSessionIds.push(id);
+      renderLeftDrawer();
+    };
+
+    window.batchArchiveSessions = function() {
+      if (!state.selectedSessionIds.length) return showToast('请先勾选要归档的会话');
+      state.sessions.forEach(s => { if (state.selectedSessionIds.includes(s.id)) s.archived = true; });
+      state.selectedSessionIds = [];
+      state.sessionBatchMode = false;
+      showToast('🗄️ 已批量归档选中会话');
+      renderLeftDrawer();
+      renderAll();
+    };
+
+    window.batchDeleteSessionsWithResidualClean = function() {
+      if (!state.selectedSessionIds.length) return showToast('请先勾选要删除的会话');
+      if (state.sessions.length <= state.selectedSessionIds.length) {
+        return showToast('至少保留 1 个活跃会话');
+      }
+      state.sessions = state.sessions.filter(s => !state.selectedSessionIds.includes(s.id));
+      if (!state.sessions.some(s => s.id === state.activeSessionId)) {
+        state.activeSessionId = state.sessions[0].id;
+      }
+      state.selectedSessionIds = [];
+      state.sessionBatchMode = false;
+      showToast('🧹 已批量删除选中会话并连带粉碎其过程编译残留！');
+      renderLeftDrawer();
+      renderAll();
+    };
+
+    // 删除单会话：弹出商业级「沙盒残留与正式产物三选一联动弹窗」！
+    window.promptDeleteSession = function(id) {
+      if (state.sessions.length <= 1) {
+        return showToast('当前仅剩最后 1 个会话，可直接清空其消息或新建后再删');
+      }
+      state.pendingDeleteSessionId = id;
+      toggleLeftDrawer(false);
+      openModal('delete_session_confirm');
+    };
+
+    window.executeDeleteSession = function(mode) {
+      const idx = state.sessions.findIndex(s => s.id === state.pendingDeleteSessionId);
+      if (idx < 0) return closeModal();
+      const target = state.sessions[idx];
+      const st = calcSessionStorage(target);
+
+      if (mode === 'keep_all_files' && target.files.length > 0) {
+        // 如果选择仅删聊天记录而不清理过程残留，则演示这些未清理残留在全局成为可扫描孤儿文件
+        const residMb = st.residualMb;
+        if (residMb > 0) {
+          state.orphanResiduals.unshift({
+            id: 'orph_' + Date.now(),
+            path: `workspaces/${target.id}/residual_tmp/`,
+            reason: `已删会话「${target.title}」保留下来的无主过程缓存`,
+            sizeMb: residMb
+          });
+        }
+      }
+
+      state.sessions.splice(idx, 1);
+      if (state.activeSessionId === target.id) {
+        state.activeSessionId = state.sessions[0].id;
+      }
+      closeModal();
+
+      if (mode === 'smart_clean') {
+        showToast(`✓ 已删除会话并清理 ${st.residualMb} MB 过程残留（${st.deliverableCount} 个正式产物已安全移入公共归档目录）！`);
+      } else if (mode === 'shred_all') {
+        showToast(`🔥 已彻底粉碎会话及整个沙盒目录 /workspaces/${target.id}/，释放 ${st.totalMb} MB！`);
+      } else {
+        showToast(`已仅删除对话记录，原沙盒文件保留在工作区中。`);
+      }
+      renderAll();
+    };
+
+    // ==================== 幻影虚拟副屏应用内画中画渲染 ====================
+    function renderInAppVirtualPiP() {
+      const wrap = document.getElementById('inapp-virtual-pip');
+      if (state.activeTab !== 'stage' || state.subScreen !== null || state.pipMode === 'hidden') {
+        wrap.innerHTML = '';
+        return;
+      }
+      if (state.pipMode === 'docked') {
+        wrap.innerHTML = `
+          <button onclick="state.pipMode='mini'; renderAll()" class="px-2.5 py-2 rounded-l-2xl bg-[var(--card)] border-2 border-r-0 ${state.virtualScreenStatus==='password_intercept'?'border-[var(--warning)] text-[var(--warning)]':'border-[var(--success)] text-[var(--success)]'} shadow-xl text-xs font-mono font-bold translate-x-3">
+            📱 虚拟屏#2 ◂
+          </button>
+        `;
+        return;
+      }
+
+      const isIntercept = state.virtualScreenStatus === 'password_intercept';
+      wrap.innerHTML = `
+        <div class="w-[118px] rounded-2xl bg-[var(--card)]/95 backdrop-blur border-2 ${isIntercept ? 'border-[var(--warning)]' : 'border-[var(--success)]'} p-1.5 shadow-2xl space-y-1.5 glass-rim">
+          <div class="flex items-center justify-between text-[10px] font-mono px-0.5">
+            <span class="${isIntercept ? 'text-[var(--warning)]' : 'text-[var(--success)]'} font-bold">${isIntercept ? '🔐 需接管' : '● 虚拟屏#2'}</span>
+            <div class="flex gap-1">
+              <button onclick="state.pipMode='docked'; renderAll()" title="贴边收拢" class="px-1 rounded bg-[var(--background)]">▸</button>
+              <button onclick="openModal('virtual_cockpit')" title="放大操控" class="px-1 rounded bg-[var(--background)]">↗</button>
+            </div>
+          </div>
+
+          <div onclick="openModal('virtual_cockpit')" class="cursor-pointer h-[126px] rounded-xl bg-[var(--sidebar)] border border-[var(--card-border)] p-1.5 flex flex-col justify-between text-[10px] relative overflow-hidden">
+            <div class="font-mono text-[var(--muted-foreground)] truncate">${state.virtualTargetApp}</div>
+            ${isIntercept ? `
+              <div class="p-1.5 rounded-lg bg-[var(--background)] border border-[var(--warning)] text-[var(--warning)] font-bold text-center leading-tight">
+                检测到口令框<br/>点此亲手输入
+              </div>
+            ` : `
+              <div class="space-y-1">
+                <div class="px-1 py-0.5 rounded border border-[var(--success)] font-mono text-[var(--success)] truncate">[#4] 选月份</div>
+                <div class="px-1 py-0.5 rounded border-2 border-[var(--warning)] font-mono font-bold text-[var(--warning)] flex items-center justify-between">
+                  <span>[#7] 导出</span>
+                  <span class="w-2 h-2 rounded-full bg-[var(--warning)] relative ripple-dot"></span>
+                </div>
+              </div>
+            `}
+            <div class="font-mono text-[var(--muted-foreground)] truncate">${isIntercept ? 'AI已断流防窥' : state.virtualStepText}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    // ==================== Tab 1: 智造主舞台（集成上下文水位环、会话伴生文件抽屉、消息级分叉/回滚/裁剪、高危HITL审批） ====================
+    function renderStageTab() {
+      const sess = getActiveSession();
+      const ctx = calcSessionContextBreakdown(sess);
+      const st = calcSessionStorage(sess);
+      const persona = state.personas.find(p => p.id === sess.personaId) || state.personas[0];
+      const curModel = state.models.find(m => m.id === state.activeChatModelId) || state.models[0];
+
+      const ctxColor = ctx.pct >= 80 ? 'border-[var(--error)] text-[var(--error)]' : ctx.pct >= 65 ? 'border-[var(--warning)] text-[var(--warning)]' : 'border-[var(--success)] text-[var(--success)]';
+
+      const milestoneBanner = sess.compactedMilestone ? `
+        <div onclick="openModal('context_studio')" class="cursor-pointer p-3 rounded-2xl bg-[var(--card)] border border-[var(--primary)] space-y-1 glass-rim">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-mono font-bold text-[var(--primary)]">🗜️ 里程碑无损压缩块 (已释放 ${sess.compactedMilestone.savedK}K Token)</span>
+            <span class="text-[11px] font-mono text-[var(--success)]">原文已归档 L2 ❯</span>
+          </div>
+          <div class="text-xs text-[var(--muted-foreground)] leading-relaxed">${sess.compactedMilestone.summary}</div>
+        </div>
+      ` : '';
+
+      const hitlCard = sess.hitlPending ? `
+        <div class="p-3.5 rounded-2xl bg-[var(--card)] border-2 border-[var(--warning)] space-y-2.5 shadow-lg">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-bold text-[var(--warning)]">🛡️ 高危工具执行人工审批门禁 (HITL Gate)</span>
+            <span class="font-mono text-[11px] text-[var(--muted-foreground)]">已挂起等待指令</span>
+          </div>
+          <div class="p-2.5 rounded-xl bg-[var(--background)] font-mono text-[11px] space-y-1">
+            <div>请求工具: <strong>github_force_push_and_clean_release</strong></div>
+            <div class="text-[var(--muted-foreground)]">目标参数: repo=pocketforge/focus-timer-pro, branch=main, overwriteTag=v1.0.0</div>
+          </div>
+          <div class="grid grid-cols-3 gap-1.5 text-xs font-bold">
+            <button onclick="resolveHitlGate('approve_once')" class="py-2 rounded-xl bg-[var(--success)] text-black">✓ 批准本次</button>
+            <button onclick="resolveHitlGate('approve_session')" class="py-2 rounded-xl bg-[var(--card)] border border-[var(--success)] text-[var(--success)]">本会话放行</button>
+            <button onclick="resolveHitlGate('reject')" class="py-2 rounded-xl bg-[var(--error)] text-white">✕ 驳回改新建分支</button>
+          </div>
+        </div>
+      ` : '';
+
+      const heroEmpty = sess.messages.length === 0 ? `
+        <div class="py-5 text-center space-y-3">
+          <div class="w-16 h-16 mx-auto rounded-3xl bg-[var(--card)] border border-[var(--primary)] flex items-center justify-center shadow-lg glass-rim">
+            <span class="font-mono text-base font-bold text-[var(--primary)]">PF · ∞</span>
+          </div>
+          <div>
+            <div class="text-sm font-bold">${sess.title}</div>
+            <div class="text-xs text-[var(--muted-foreground)] mt-0.5">独立隔离沙盒 <span class="font-mono">/workspaces/${sess.id}/</span> · 自动压缩阈值 ${state.contextConfig.autoCompactThresholdPct}%</div>
+          </div>
+          <div class="grid grid-cols-2 gap-2 text-left pt-1">
+            <div onclick="sendSimulatedTask('apk')" class="cursor-pointer p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] space-y-1">
+              <div class="text-xs font-bold text-[var(--primary)]">⚡ 端侧直编 APK + 虚拟屏压测</div>
+              <div class="text-[11px] text-[var(--muted-foreground)]">自动产出签名包并记录过程缓存至本会话沙盒</div>
+            </div>
+            <div onclick="triggerHitlDemo()" class="cursor-pointer p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] hover:border-[var(--warning)] space-y-1">
+              <div class="text-xs font-bold text-[var(--warning)]">🛡️ 测试高危操作人工审批门禁</div>
+              <div class="text-[11px] text-[var(--muted-foreground)]">模拟 AI 请求强推主干分支触发 HITL 拦截卡</div>
+            </div>
+          </div>
+        </div>
+      ` : '';
+
+      const msgHtml = sess.messages.map((m, idx) => {
+        const ctxStateBadge = m.excludedFromCtx
+          ? `<span class="px-1.5 py-0.5 rounded bg-[var(--background)] text-[var(--warning)] font-mono text-[10px]">✂️ 已移出上下文 (0 tok)</span>`
+          : `<span class="px-1.5 py-0.5 rounded bg-[var(--background)] text-[var(--muted-foreground)] font-mono text-[10px]">${m.pinnedInCtx ? '📌 锁定 · ' : ''}${m.tokensK}K tok</span>`;
+
+        const msgActionRow = `
+          <div class="flex flex-wrap items-center justify-between gap-1 pt-1.5 border-t border-[var(--card-border)]/60 text-[10px] font-mono text-[var(--muted-foreground)]">
+            <div class="flex items-center gap-2">
+              <button onclick="toggleMessagePin('${m.id}')" class="hover:text-[var(--primary)]">${m.pinnedInCtx ? '📌取消锁定' : '📌锁定不压缩'}</button>
+              <button onclick="toggleMessageExclude('${m.id}')" class="hover:text-[var(--warning)]">${m.excludedFromCtx ? '↺恢复入上下文' : '✂️移出省Token'}</button>
+            </div>
+            <div class="flex items-center gap-2">
+              <button onclick="forkSessionFromTurn(${idx})" class="hover:text-[var(--primary)]">⑂分叉新会话</button>
+              <button onclick="rewindSessionToTurn(${idx})" class="hover:text-[var(--success)]">↺回滚至此步</button>
+            </div>
+          </div>
+        `;
+
+        if (m.sender === 'user') {
+          return `
+            <div class="space-y-1 pr-1 ${m.excludedFromCtx ? 'opacity-55' : ''}">
+              <div class="flex justify-end items-center gap-1.5">
+                ${ctxStateBadge}
+                <span class="text-[10px] font-mono text-[var(--muted-foreground)]">${m.checkpointLabel || ''}</span>
+              </div>
+              <div class="ml-auto max-w-[90%] p-3 rounded-2xl rounded-tr-sm bg-[var(--card)] border border-[var(--primary)] text-xs leading-relaxed space-y-2">
+                <div>${m.text}</div>
+                ${msgActionRow}
+              </div>
+            </div>
+          `;
+        }
+
+        return `
+          <div class="p-3.5 rounded-2xl bg-[var(--card)] border border-[var(--border)] space-y-2.5 glass-rim ${m.excludedFromCtx ? 'opacity-55' : ''}">
+            <div class="flex items-center justify-between text-xs gap-1">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="px-1.5 py-0.5 rounded bg-[var(--primary)] text-[var(--primary-foreground)] font-mono font-bold">PF</span>
+                <span class="font-bold truncate">${m.modelUsed}</span>
+              </div>
+              <div class="flex items-center gap-1 shrink-0">
+                ${ctxStateBadge}
+                <span class="font-mono text-[10px] text-[var(--muted-foreground)]">∞ ${m.steps}步</span>
+              </div>
+            </div>
+
+            ${m.offloadedLogNote ? `
+              <div onclick="openModal('session_files')" class="cursor-pointer px-2.5 py-1.5 rounded-xl bg-[var(--background)] border border-[var(--card-border)] text-[11px] font-mono text-[var(--muted-foreground)] flex items-center justify-between gap-2">
+                <span class="truncate">📦 防爆窗卸载：${m.offloadedLogNote}</span>
+                <span class="text-[var(--primary)] shrink-0">看文件❯</span>
+              </div>
+            ` : ''}
+
+            ${m.sequencerTracks ? `
+              <div onclick="openModal('sequencer_sheet')" class="cursor-pointer p-2.5 rounded-xl bg-[var(--background)] border border-[var(--success)] hover:border-[var(--primary)] transition space-y-1">
+                <div class="flex items-center justify-between text-xs">
+                  <span class="font-bold text-[var(--success)]">≋ 多轨并行时序谱 (${m.sequencerTracks.length} 子智能体协同)</span>
+                  <span class="text-[var(--muted-foreground)] font-mono text-[11px]">透视 ❯</span>
+                </div>
+                <div class="grid grid-cols-3 gap-1 font-mono text-[10px]">
+                  ${m.sequencerTracks.map(t => `<span class="px-1.5 py-0.5 rounded bg-[var(--card)] truncate">${t.role} ${t.ms}ms</span>`).join('')}
+                </div>
+              </div>
+            ` : ''}
+
+            <div class="text-xs leading-relaxed">${m.markdown}</div>
+
+            ${m.table ? `
+              <div class="rounded-xl overflow-hidden border border-[var(--card-border)] text-xs">
+                ${m.table.map((row, rIdx) => `
+                  <div class="grid grid-cols-3 gap-2 px-2.5 py-1.5 ${rIdx===0?'bg-[var(--sidebar)] font-bold text-[var(--primary)]':'bg-[var(--background)] border-t border-[var(--card-border)]'}">
+                    ${row.map(c => `<span class="truncate">${c}</span>`).join('')}
+                  </div>
+                `).join('')}
+              </div>
+            ` : ''}
+
+            ${m.artifact ? `
+              <div class="p-3 rounded-2xl bg-[var(--sidebar)] border border-[var(--primary)] space-y-2">
+                <div class="flex items-center justify-between text-xs">
+                  <span class="font-mono text-[var(--primary)] font-bold">◆ 正式交付物 · ${m.artifact.verifiedBadge}</span>
+                  <span class="text-[var(--success)] font-mono">受保护资产</span>
+                </div>
+                <div>
+                  <div class="text-sm font-bold">${m.artifact.title}</div>
+                  <div class="text-xs text-[var(--muted-foreground)] font-mono">${m.artifact.meta}</div>
+                </div>
+                <div class="grid grid-cols-3 gap-1.5 pt-0.5 text-xs font-semibold">
+                  <button onclick="openSubScreen('ide')" class="py-1.5 rounded-xl bg-[var(--card)] border border-[var(--border)]">🛠️ 改源码</button>
+                  <button onclick="runVirtualScreenApkVerify()" class="py-1.5 rounded-xl bg-[var(--card)] border border-[var(--success)] text-[var(--success)]">📲 虚拟屏测</button>
+                  <button onclick="openSubScreen('github_detail')" class="py-1.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)]">🚀 发Release</button>
+                </div>
+              </div>
+            ` : ''}
+
+            ${msgActionRow}
+          </div>
+        `;
+      }).join('');
+
+      const visionFallbackWarning = state.pendingImageAttached && !curModel.vision
+        ? `<div class="mb-1.5 px-3 py-1.5 rounded-xl bg-[var(--card)] border border-[var(--warning)] text-[11px] text-[var(--warning)]">
+             ⚠️ 当前 ${curModel.name} 为纯文本模型，发送图片时将无感切换至视觉路由槽位 <strong>${state.roleRouting.virtualGui}</strong>！
+           </div>`
+        : '';
+
+      return `
+        <div class="h-full flex flex-col justify-between p-3">
+          <div class="space-y-2.5 pb-4">
+            <!-- 顶部会话核心态势条：上下文水位压缩台 + 伴生文件/残留清理 + 角色预设 + 虚拟屏/浏览器入口 -->
+            <div class="p-2 rounded-2xl bg-[var(--card)] border border-[var(--border)] space-y-1.5 glass-rim">
+              <div class="flex items-center justify-between gap-1 text-xs">
+                <span class="font-bold truncate">📂 ${sess.title}</span>
+                <button onclick="openModal('persona_sheet')" class="px-2 py-0.5 rounded-lg bg-[var(--background)] border border-[var(--card-border)] text-[11px] font-mono text-[var(--primary)] shrink-0">
+                  🎭 ${persona.name.slice(0, 6)}▾
+                </button>
+              </div>
+              <div class="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px] font-mono">
+                <button onclick="openModal('context_studio')" class="px-2 py-1 rounded-xl bg-[var(--background)] border ${ctxColor} font-bold whitespace-nowrap">
+                  🗜️ 上下文 ${ctx.totalK}K/${ctx.maxK}K (${ctx.pct}%) ⚙
+                </button>
+                <button onclick="openModal('session_files')" class="px-2 py-1 rounded-xl bg-[var(--background)] border ${st.residualMb > 0 ? 'border-[var(--warning)] text-[var(--warning)]' : 'border-[var(--border)] text-[var(--success)]'} font-bold whitespace-nowrap">
+                  📁 文件(${sess.files.length}) · ${st.residualMb > 0 ? '残留 ' + st.residualMb + 'M' : '零残留✓'}
+                </button>
+                <button onclick="openModal('virtual_cockpit')" class="px-2 py-1 rounded-xl bg-[var(--background)] border border-[var(--border)] text-[var(--success)] whitespace-nowrap">
+                  📱 虚拟屏#2↗
+                </button>
+                <button onclick="openBrowserOverlay(false)" class="px-2 py-1 rounded-xl bg-[var(--background)] border border-[var(--border)] text-[var(--primary)] whitespace-nowrap">
+                  🌐 浏览器(3)↗
+                </button>
+                <button onclick="triggerHitlDemo()" class="px-2 py-1 rounded-xl bg-[var(--background)] border border-[var(--border)] text-[var(--muted-foreground)] whitespace-nowrap">
+                  🛡️ 测高危审批
+                </button>
+              </div>
+            </div>
+
+            ${milestoneBanner}
+            ${hitlCard}
+            ${heroEmpty}
+            ${msgHtml}
+          </div>
+
+          <!-- 底部多模态输入与快捷压缩/沙盒栏 -->
+          <div class="pt-1.5 bg-[var(--background)] sticky bottom-0">
+            ${visionFallbackWarning}
+            ${state.pendingImageAttached ? `
+              <div class="mb-1.5 flex items-center gap-2">
+                <span class="px-2.5 py-1 rounded-full bg-[var(--card)] border border-[var(--primary)] text-xs font-mono">🖼️ ui_draft.png (已挂载) <button onclick="state.pendingImageAttached=false; renderAll()" class="ml-1">✕</button></span>
+              </div>
+            ` : ''}
+            <div class="p-2 rounded-2xl bg-[var(--card)] border border-[var(--border)] shadow-lg flex items-center gap-1.5 glass-rim">
+              <button onclick="state.pendingImageAttached=!state.pendingImageAttached; renderAll()" title="挂载多模态附件" class="w-8 h-8 rounded-xl bg-[var(--background)] border border-[var(--card-border)] text-xs flex items-center justify-center shrink-0">📎</button>
+              <input id="chat-input" type="text" placeholder="输入指令 (自动守护上下文水位与沙盒文件)..." class="flex-1 bg-transparent text-xs outline-none text-[var(--foreground)] placeholder-[var(--muted-foreground)] min-w-0" onkeydown="if(event.key==='Enter') submitChatInput()" />
+              <button onclick="compactActiveSessionNow()" title="一键无损压缩当前会话上下文" class="px-2 py-1.5 rounded-xl bg-[var(--background)] border border-[var(--border)] text-[11px] font-mono shrink-0">🗜️</button>
+              <button onclick="submitChatInput()" class="px-3 py-1.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-mono font-bold shrink-0">发送 ∞</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // 消息级上下文管理：锁定、移出省流、任意轮次分叉新会话、检查点连带沙盒回滚
+    window.toggleMessagePin = function(msgId) {
+      const sess = getActiveSession();
+      const m = sess.messages.find(x => x.id === msgId);
+      if (!m) return;
+      m.pinnedInCtx = !m.pinnedInCtx;
+      if (m.pinnedInCtx) m.excludedFromCtx = false;
+      showToast(m.pinnedInCtx ? '📌 已锁定该轮消息：自动压缩时将永久保留原文！' : '已取消该轮消息锁定');
+      renderAll();
+    };
+
+    window.toggleMessageExclude = function(msgId) {
+      const sess = getActiveSession();
+      const m = sess.messages.find(x => x.id === msgId);
+      if (!m) return;
+      m.excludedFromCtx = !m.excludedFromCtx;
+      if (m.excludedFromCtx) m.pinnedInCtx = false;
+      showToast(m.excludedFromCtx ? `✂️ 已将该轮移出活跃上下文，立省 ${m.tokensK}K Token！` : '↺ 已将该轮重新纳入上下文');
+      renderAll();
+    };
+
+    window.forkSessionFromTurn = function(turnIdx) {
+      const sess = getActiveSession();
+      const clonedMsgs = JSON.parse(JSON.stringify(sess.messages.slice(0, turnIdx + 1)));
+      const clonedFiles = JSON.parse(JSON.stringify(sess.files.filter(f => f.kind === 'deliverable')));
+      const forkId = 'sess_fork_' + Date.now().toString().slice(-4);
+      state.sessions.unshift({
+        id: forkId,
+        title: '[分叉] ' + sess.title,
+        group: sess.group,
+        pinned: false,
+        archived: false,
+        personaId: sess.personaId,
+        updatedAt: '刚刚',
+        sysTokensK: sess.sysTokensK,
+        memTokensK: sess.memTokensK,
+        toolSchemaK: sess.toolSchemaK,
+        compactedMilestone: sess.compactedMilestone ? { ...sess.compactedMilestone } : null,
+        hitlPending: false,
+        files: clonedFiles,
+        messages: clonedMsgs
+      });
+      state.activeSessionId = forkId;
+      showToast(`⑂ 已从第 ${turnIdx + 1} 步分叉出独立新会话与克隆沙盒，原会话不受影响！`);
+      renderAll();
+    };
+
+    window.rewindSessionToTurn = function(turnIdx) {
+      const sess = getActiveSession();
+      if (turnIdx >= sess.messages.length - 1) {
+        return showToast('当前已是最新检查点步骤');
+      }
+      const removed = sess.messages.length - (turnIdx + 1);
+      sess.messages = sess.messages.slice(0, turnIdx + 1);
+      // 回滚时同步清理后续轮次产生的临时残留
+      sess.files = sess.files.filter(f => f.kind === 'deliverable');
+      showToast(`↺ 已时光回滚至第 ${turnIdx + 1} 步检查点，移除了后续 ${removed} 轮记录并还原了代码沙盒快照！`);
+      renderAll();
+    };
+
+    window.triggerHitlDemo = function() {
+      const sess = getActiveSession();
+      sess.hitlPending = true;
+      state.activeTab = 'stage';
+      state.subScreen = null;
+      showToast('🛡️ 已触发高危操作人工审批门禁：AI 请求强推主干分支已被安全挂起！');
+      renderAll();
+    };
+
+    window.resolveHitlGate = function(decision) {
+      const sess = getActiveSession();
+      sess.hitlPending = false;
+      state.auditLogs.unshift({
+        time: '15:49:05',
+        tag: 'HITL审批',
+        detail: decision === 'reject' ? '用户驳回强推 main，要求 AI 改建 feat/v1.1 分支' : '用户人工批准 GitHub Release 发布操作',
+        safe: true
+      });
+      showToast(decision === 'reject' ? '✕ 已驳回高危强推，AI 已自动切换为安全新建 PR 分支策略！' : '✓ 审批通过，AI 已继续执行发布任务！');
+      renderAll();
+    };
+
+    // 执行一键/自动上下文里程碑压缩！
+    window.compactActiveSessionNow = function() {
+      const sess = getActiveSession();
+      const before = calcSessionContextBreakdown(sess);
+      let reclaimed = 0;
+
+      sess.messages.forEach((m, i) => {
+        if (!m.pinnedInCtx && !m.excludedFromCtx) {
+          if (state.contextConfig.strategy === 'prune_tools' && m.toolRawTokensK) {
+            reclaimed += m.toolRawTokensK;
+            m.tokensK = +(m.tokensK - m.toolRawTokensK + 0.4).toFixed(1);
+            m.toolRawTokensK = 0.2;
+          } else if (i < sess.messages.length - 1 || sess.messages.length === 1) {
+            const cut = +(m.tokensK * 0.78).toFixed(1);
+            reclaimed += cut;
+            m.tokensK = +(m.tokensK - cut).toFixed(1);
+            if (m.toolRawTokensK) m.toolRawTokensK = 0.3;
+          }
+        }
+      });
+      if (reclaimed < 6) reclaimed = 14.6;
+
+      const prevSaved = sess.compactedMilestone ? sess.compactedMilestone.savedK : 0;
+      sess.compactedMilestone = {
+        savedK: +(prevSaved + reclaimed).toFixed(1),
+        summary: `由专职模型 [${state.roleRouting.compactor}] 按「${state.contextConfig.strategy === 'prune_tools' ? '工具输出裁剪' : '里程碑摘要+L2归档'}」完成压缩：核心架构约束、已签名产物路径与待办节点已无损保留，原始过程日志已写入 L2 混合记忆库。`
+      };
+
+      const after = calcSessionContextBreakdown(sess);
+      showToast(`🗜️ 上下文压缩完成：${before.totalK}K → ${after.totalK}K (释放 ${reclaimed.toFixed(1)}K Token)！`);
+      renderAll();
+    };
+
+    window.simulateContextSurge = function() {
+      const sess = getActiveSession();
+      sess.messages.push({
+        id: 'surge_' + Date.now(),
+        sender: 'agent',
+        modelUsed: state.roleRouting.orchestrator,
+        tokensK: 68.5,
+        toolRawTokensK: 54.0,
+        pinnedInCtx: false,
+        excludedFromCtx: false,
+        checkpointLabel: 'CP#长程多轮巡检',
+        steps: 32,
+        elapsed: '14.2s',
+        offloadedLogNote: '连续 32 步多模块重构与多标签检索产生 68.5K 上下文增量',
+        markdown: '已完成 32 步跨仓库依赖扫描与兼容性回归测试。'
+      });
+
+      const check = calcSessionContextBreakdown(sess);
+      if (state.contextConfig.autoCompactThresholdPct > 0 && check.pct >= state.contextConfig.autoCompactThresholdPct) {
+        compactActiveSessionNow();
+        closeModal();
+        showToast(`⚡ 检测到水位达 ${check.pct}% (超 ${state.contextConfig.autoCompactThresholdPct}% 阈值)，已自动触发后台无损里程碑压缩！`);
+      } else {
+        openModal('context_studio');
+        showToast(`📈 当前上下文已涨至 ${check.totalK}K (${check.pct}%)，可点击立即压缩测试效果`);
+      }
+      renderAll();
+    };
+
+    window.submitChatInput = function() {
+      const inp = document.getElementById('chat-input');
+      const val = inp ? inp.value.trim() : '';
+      if (!val && !state.pendingImageAttached) {
+        return showToast('请输入任务指令，或点击左侧 📎 挂载视觉草图');
+      }
+      sendSimulatedTask('custom', val || '请解析这张 UI 设计图并在端侧编译出签名 APK');
+      state.pendingImageAttached = false;
+    };
+
+    window.sendSimulatedTask = function(type, customText) {
+      const sess = getActiveSession();
+      const curModel = state.models.find(m => m.id === state.activeChatModelId) || state.models[0];
+      const routedModel = (state.pendingImageAttached && !curModel.vision)
+        ? state.models.find(m => m.id === state.roleRouting.virtualGui)?.name || 'Claude Haiku 5.5'
+        : curModel.name;
+
+      sess.messages.push({
+        id: 'u_' + Date.now(),
+        sender: 'user',
+        tokensK: 0.8,
+        pinnedInCtx: false,
+        excludedFromCtx: false,
+        checkpointLabel: 'CP#' + (sess.messages.length + 1),
+        text: customText || '帮我在本地新建一个极简汇率换算器 APK，编译签名后送入后台虚拟副屏压测。'
+      });
+
+      const autoCleanDex = state.gcRules.autoCleanDexAfterSign;
+      sess.files.unshift({
+        id: 'apk_' + Date.now(),
+        name: 'CurrencyPulse-v1.0-signed.apk',
+        path: 'outputs/CurrencyPulse-v1.0-signed.apk',
+        kind: 'deliverable',
+        desc: '新产出的 V3 签名安装包',
+        sizeMb: 2.4
+      });
+      if (!autoCleanDex) {
+        sess.files.push({
+          id: 'res_' + Date.now(),
+          name: 'currency_build_tmp.dex',
+          path: 'build_tmp/currency.dex',
+          kind: 'residual',
+          desc: '编译过程 DEX 缓存',
+          sizeMb: 6.4
+        });
+      }
+
+      sess.messages.push({
+        id: 'a_' + (Date.now() + 1),
+        sender: 'agent',
+        modelUsed: routedModel,
+        tokensK: 8.6,
+        toolRawTokensK: 3.2,
+        pinnedInCtx: false,
+        excludedFromCtx: false,
+        checkpointLabel: 'CP#' + (sess.messages.length + 1) + ' 构建完成',
+        steps: 11,
+        elapsed: '3.9s',
+        offloadedLogNote: autoCleanDex ? '已按 GC 规则在签名完成后自动销毁 .class/.dex 编译中间残留！' : '编译中间体暂存于本会话沙盒',
+        sequencerTracks: [
+          { role: 'ORCHESTRATOR', model: state.roleRouting.orchestrator, summary: '拆解汇率换算器工程结构', ms: 310 },
+          { role: 'APK-BUILDER', model: state.roleRouting.apkCoder, summary: '完成源码编写与 16KB 对齐 V3 签名', ms: 520 },
+          { role: 'VIRTUAL-GUI', model: state.roleRouting.virtualGui, summary: '虚拟副屏#2 静默安装并完成点击核验', ms: 1420 }
+        ],
+        markdown: `已由 **${routedModel}** 闭环执行完成！${autoCleanDex ? '由于开启了 **签名后自动销毁中间体**，本次构建实现了 **0 MB 编译垃圾残留**。' : ''}`,
+        artifact: {
+          type: 'apk',
+          title: 'CurrencyPulse-v1.0-signed.apk',
+          meta: 'com.pocketforge.fx · 36.1 KB · V1/V2/V3 Verified',
+          verifiedBadge: '虚拟屏自测通过'
+        }
+      });
+
+      sess.updatedAt = '刚刚';
+      const ctxCheck = calcSessionContextBreakdown(sess);
+      if (state.contextConfig.autoCompactThresholdPct > 0 && ctxCheck.pct >= state.contextConfig.autoCompactThresholdPct) {
+        compactActiveSessionNow();
+      } else {
+        renderAll();
+      }
+    };
+
+    // ==================== 会话与全局沙盒残留清理动作 ====================
+    window.cleanCurrentSessionResiduals = function() {
+      const sess = getActiveSession();
+      const st = calcSessionStorage(sess);
+      if (st.residualMb <= 0) {
+        return showToast('✨ 当前会话沙盒非常干净，没有可清理的过程残留！');
+      }
+      sess.files = sess.files.filter(f => f.kind === 'deliverable');
+      showToast(`🧹 已清空本会话 ${st.residualCount} 项过程缓存，释放 ${st.residualMb} MB（${st.deliverableCount} 个正式交付产物完好保留）！`);
+      if (!document.getElementById('modal-container').classList.contains('hidden')) {
+        openModal('session_files');
+      }
+      renderAll();
+    };
+
+    window.deleteSingleSandboxFile = function(fileId) {
+      const sess = getActiveSession();
+      sess.files = sess.files.filter(f => f.id !== fileId);
+      openModal('session_files');
+      renderAll();
+    };
+
+    window.purgeAllResidualsGlobal = function() {
+      const before = calcGlobalStorage();
+      if (before.reclaimableMb <= 0) {
+        return showToast('✨ 全局存储已处于零残留最佳状态！');
+      }
+      state.sessions.forEach(s => {
+        s.files = s.files.filter(f => f.kind === 'deliverable');
+      });
+      state.orphanResiduals = [];
+      showToast(`🔥 全局深度清理完成：共粉碎 ${before.reclaimableMb} MB 过程缓存与无主孤儿碎片，所有正式 APK/文档产物安全无损！`);
+      if (state.drawerOpen) renderLeftDrawer();
+      renderAll();
+    };
+
+    // ==================== Tab 2: 造物工作坊（新增「🗂️ 沙盒文件与残留」一级入口与全屏文件管理舱） ====================
+    function renderStudioTab() {
+      const globalSt = calcGlobalStorage();
+      const cats = [
+        ['apk', '📱 APK工程'],
+        ['files', `🗂️ 沙盒与残留(${globalSt.reclaimableMb}M)`],
+        ['github', '🐙 GitHub'],
+        ['docs', '📄 深研文档'],
+        ['media', '🎬 音视频OCR'],
+        ['cron', '⏰ 自动化']
+      ];
+
+      let listHtml = '';
+      if (state.studioCategory === 'apk') {
+        listHtml = `
+          <div onclick="openSubScreen('ide')" class="cursor-pointer p-3.5 rounded-2xl bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] transition space-y-2 glass-rim">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-bold text-sm">⚡ 极光番茄专注钟 (FocusTimerPro)</span>
+              <span class="px-2 py-0.5 rounded-full bg-[var(--background)] border border-[var(--success)] text-[var(--success)] font-mono">538ms · V3</span>
+            </div>
+            <div class="text-xs font-mono text-[var(--muted-foreground)]">绑定会话: 极光番茄专注钟 APK 闭环开发 · CrashProbe 已武装</div>
+            <div class="flex justify-end gap-2 pt-1 text-xs font-semibold">
+              <button onclick="event.stopPropagation(); runVirtualScreenApkVerify()" class="px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--success)] text-[var(--success)]">📲 虚拟屏自测</button>
+              <span class="px-2.5 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)]">全屏 IDE ❯</span>
+            </div>
+          </div>
+        `;
+      } else if (state.studioCategory === 'files') {
+        listHtml = `
+          <div onclick="openSubScreen('file_manager')" class="cursor-pointer p-3.5 rounded-2xl bg-[var(--card)] border border-[var(--warning)] space-y-2.5 glass-rim">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-bold text-sm">🗂️ 全局会话沙盒与残留垃圾治理舱</span>
+              <span class="font-mono text-[var(--warning)] font-bold">可释放 ${globalSt.reclaimableMb} MB</span>
+            </div>
+            <div class="text-xs text-[var(--muted-foreground)]">按会话隔离目录浏览正式产物 vs 编译/截屏/网页临时残留，支持孤儿死目录扫描与自动 TTL 清理策略。</div>
+            <div class="flex justify-between items-center pt-1 text-xs">
+              <button onclick="event.stopPropagation(); purgeAllResidualsGlobal()" class="px-3 py-1 rounded-lg bg-[var(--warning)] text-black font-bold">🧹 一键清全部残留</button>
+              <span class="text-[var(--primary)] font-bold">进入全屏文件管理器 ❯</span>
+            </div>
+          </div>
+        `;
+      } else if (state.studioCategory === 'github') {
+        listHtml = `
+          <div onclick="openSubScreen('github_detail')" class="cursor-pointer p-3.5 rounded-2xl bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] space-y-2 glass-rim">
+            <div class="flex justify-between text-xs"><span class="font-bold text-sm">🐙 pocketforge/focus-timer-pro</span><span class="font-mono text-[var(--primary)]">🌿 main (+64 -4)</span></div>
+            <div class="text-xs text-[var(--muted-foreground)]">端侧 JGit 已托管 · 已挂载签名 APK 待发 Release</div>
+            <div class="text-right text-xs text-[var(--primary)] font-bold">进入 Diff 审查与 Release 舱 ❯</div>
+          </div>
+        `;
+      } else if (state.studioCategory === 'docs') {
+        listHtml = `
+          <div onclick="openSubScreen('doc_reader')" class="cursor-pointer p-3.5 rounded-2xl bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] space-y-2 glass-rim">
+            <div class="flex justify-between text-xs"><span class="font-bold text-sm">📑 2026 移动端 Agent 记忆与虚拟屏白皮书</span><span class="font-mono text-[var(--success)]">溯源 6 网页</span></div>
+            <div class="text-xs text-[var(--muted-foreground)]">一键导出 PDF / Word (.docx) / Excel (.xlsx)</div>
+            <div class="text-right text-xs text-[var(--primary)] font-bold">打开沉浸阅读与导出台 ❯</div>
+          </div>
+        `;
+      } else if (state.studioCategory === 'media') {
+        listHtml = `
+          <div onclick="openSubScreen('media_editor')" class="cursor-pointer p-3.5 rounded-2xl bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] space-y-2 glass-rim">
+            <div class="flex justify-between text-xs"><span class="font-bold text-sm">🎬 虚拟屏演示成片 & 票据离线 OCR</span><span class="font-mono text-[var(--warning)]">Media3 GPU</span></div>
+            <div class="text-xs text-[var(--muted-foreground)]">1080P 硬件裁剪 + 字幕烧录 + ML Kit 离线中英文识字</div>
+            <div class="text-right text-xs text-[var(--primary)] font-bold">进入硬件音视频与 OCR 剪辑室 ❯</div>
+          </div>
+        `;
+      } else {
+        listHtml = `
+          <div onclick="openSubScreen('automation')" class="cursor-pointer p-3.5 rounded-2xl bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] space-y-2 glass-rim">
+            <div class="flex justify-between text-xs"><span class="font-bold text-sm">⏰ 定时与沙盒自动维护中心</span><span class="font-mono text-[var(--success)]">${state.cronJobs.filter(c=>c.enabled).length} 项运行中</span></div>
+            <div class="text-xs text-[var(--muted-foreground)]">含每日浏览器早报抓取与每周日自动沙盒 GC 清理</div>
+            <div class="text-right text-xs text-[var(--primary)] font-bold">配置定时自动化任务 ❯</div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="p-3.5 space-y-3">
+          <div class="flex items-center justify-between">
+            <div>
+              <div class="text-sm font-bold">造物工作坊与沙盒资产库</div>
+              <div class="text-xs text-[var(--muted-foreground)]">交付产物与临时过程缓存严格分仓治理</div>
+            </div>
+            <button onclick="openSubScreen('file_manager')" class="px-2.5 py-1.5 rounded-xl bg-[var(--card)] border border-[var(--warning)] text-[var(--warning)] text-xs font-bold">🧹 沙盒GC</button>
+          </div>
+
+          <div class="flex gap-1.5 overflow-x-auto pb-1 text-xs">
+            ${cats.map(([k, lb]) => `
+              <button onclick="state.studioCategory='${k}'; renderAll()" class="px-3 py-1.5 rounded-xl whitespace-nowrap transition ${state.studioCategory===k?'bg-[var(--primary)] text-[var(--primary-foreground)] font-bold':'bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)]'}">
+                ${lb}
+              </button>
+            `).join('')}
+          </div>
+
+          <div class="space-y-2.5">${listHtml}</div>
+        </div>
+      `;
+    }
+
+    // ==================== 二级全屏专业舱集（含新增全屏「沙盒文件与孤儿残留管理器」） ====================
+    function renderSubScreen() {
+      if (state.subScreen === 'file_manager') {
+        const gs = calcGlobalStorage();
+        const pctDeliv = Math.max(4, Math.round((gs.deliverableMb / gs.totalMb) * 100));
+        const pctResid = Math.round((gs.sessionResidualMb / gs.totalMb) * 100);
+        const pctOrphan = Math.round((gs.orphanMb / gs.totalMb) * 100);
+
+        return `
+          <div class="h-full flex flex-col justify-between p-3.5 space-y-3 text-xs">
+            <div class="flex items-center justify-between pb-2 border-b border-[var(--card-border)]">
+              <button onclick="openSubScreen(null)" class="px-2.5 py-1 rounded-lg bg-[var(--card)] border border-[var(--border)]">← 返回</button>
+              <span class="font-bold text-sm">🗂️ 沙盒文件与残留治理中心</span>
+              <button onclick="purgeAllResidualsGlobal()" class="px-2.5 py-1 rounded-lg bg-[var(--warning)] text-black font-bold">一键清残留</button>
+            </div>
+
+            <div class="space-y-3 flex-1 overflow-y-auto thin-scroll pr-0.5">
+              <!-- 存储构成环形比例条 -->
+              <div class="p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] space-y-2 glass-rim">
+                <div class="flex justify-between items-center">
+                  <span class="font-bold">总沙盒占用: ${gs.totalMb} MB</span>
+                  <span class="font-mono ${gs.reclaimableMb>0?'text-[var(--warning)]':'text-[var(--success)]'}">可安全释放: ${gs.reclaimableMb} MB</span>
+                </div>
+                <div class="h-2.5 rounded-full bg-[var(--background)] overflow-hidden flex">
+                  <div class="bg-[var(--success)] h-full" style="width:${pctDeliv}%" title="正式产物"></div>
+                  <div class="bg-[var(--warning)] h-full" style="width:${pctResid}%" title="会话过程残留"></div>
+                  <div class="bg-[var(--error)] h-full" style="width:${pctOrphan}%" title="无主孤儿碎片"></div>
+                  <div class="bg-[var(--primary)] h-full flex-1" title="向量与记忆库"></div>
+                </div>
+                <div class="grid grid-cols-2 gap-1 font-mono text-[10px] text-[var(--muted-foreground)]">
+                  <span>🟢 正式受保护产物: ${gs.deliverableMb} MB</span>
+                  <span>🟡 会话过程缓存: ${gs.sessionResidualMb} MB</span>
+                  <span>🔴 无主孤儿死目录: ${gs.orphanMb} MB</span>
+                  <span>🟣 向量与记忆数据库: ${gs.memDbMb} MB</span>
+                </div>
+              </div>
+
+              <!-- 过滤标签（新增按文档表格 / 图片画廊 / 视频成片直接查看！） -->
+              <div class="flex gap-1.5 overflow-x-auto">
+                ${[['all','全部'],['docs','📄文档表格'],['images','🖼️图片画廊'],['videos','🎬视频成片'],['deliverable','🟢正式产物'],['residual','🟡过程残留'],['orphan','🔴孤儿碎片']].map(([k,lb]) => `
+                  <button onclick="state.fileFilter='${k}'; renderAll()" class="px-2.5 py-1 rounded-xl border whitespace-nowrap ${state.fileFilter===k?'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-bold':'bg-[var(--card)] border-[var(--border)] text-[var(--muted-foreground)]'}">${lb}</button>
+                `).join('')}
+              </div>
+
+              <!-- 无主孤儿碎片扫描区 -->
+              ${(state.fileFilter === 'all' || state.fileFilter === 'orphan') ? `
+                <div class="space-y-1.5">
+                  <div class="font-mono text-[11px] text-[var(--error)] font-bold">🔴 孤儿残留扫描器 (${state.orphanResiduals.length} 项无主残留)</div>
+                  ${state.orphanResiduals.length === 0 ? `<div class="p-2.5 rounded-xl bg-[var(--card)] border border-[var(--card-border)] text-[var(--success)]">✓ 未检测到任何孤儿碎片或死目录</div>` : state.orphanResiduals.map((o, idx) => `
+                    <div class="p-2.5 rounded-xl bg-[var(--card)] border border-[var(--error)]/60 flex items-center justify-between gap-2">
+                      <div class="min-w-0">
+                        <div class="font-mono font-bold truncate">${o.path}</div>
+                        <div class="text-[11px] text-[var(--muted-foreground)]">${o.reason} · ${o.sizeMb} MB</div>
+                      </div>
+                      <button onclick="state.orphanResiduals.splice(${idx},1); showToast('已粉碎孤儿目录 ' + '${o.path}'); renderAll()" class="px-2 py-1 rounded-lg bg-[var(--error)] text-white font-bold shrink-0">粉碎</button>
+                    </div>
+                  `).join('')}
+                </div>
+              ` : ''}
+
+              <!-- 按会话目录树分组展示文件 -->
+              ${state.fileFilter !== 'orphan' ? state.sessions.map(s => {
+                const files = s.files.filter(f => {
+                  const ext = (f.name.split('.').pop() || '').toLowerCase();
+                  if (state.fileFilter === 'docs') return ['pdf','docx','xlsx','md','txt'].includes(ext);
+                  if (state.fileFilter === 'images') return ['png','jpg','jpeg','webp'].includes(ext);
+                  if (state.fileFilter === 'videos') return ['mp4','mkv','mov'].includes(ext);
+                  return state.fileFilter === 'all' || f.kind === state.fileFilter;
+                });
+                if (!files.length) return '';
+                return `
+                  <div class="p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] space-y-2">
+                    <div class="flex items-center justify-between">
+                      <span class="font-bold truncate">📂 ${s.title}</span>
+                      <span class="font-mono text-[10px] text-[var(--muted-foreground)]">/workspaces/${s.id}/</span>
+                    </div>
+                    <div class="space-y-1.5">
+                      ${files.map(f => {
+                        const isVid = f.name.endsWith('.mp4');
+                        return `
+                        <div onclick="openUniversalFileViewer('${f.name}')" class="cursor-pointer p-2 rounded-xl bg-[var(--background)] border border-[var(--card-border)] hover:border-[var(--primary)] flex items-center justify-between gap-2 transition">
+                          <div class="min-w-0">
+                            <div class="font-mono truncate">
+                              <span class="${f.kind==='deliverable'?'text-[var(--success)]':'text-[var(--warning)]'}">${getFileTypeEmoji(f.name)}</span>
+                              ${f.name}
+                            </div>
+                            <div class="text-[10px] text-[var(--muted-foreground)]">点击直接预览 · ${f.desc} · ${f.sizeMb} MB</div>
+                          </div>
+                          <div class="flex gap-1 shrink-0" onclick="event.stopPropagation()">
+                            <button onclick="openUniversalFileViewer('${f.name}')" class="px-2 py-1 rounded bg-[var(--primary)] text-[var(--primary-foreground)] font-bold">${isVid ? '▶播放' : '👁️查看'}</button>
+                            ${f.kind === 'deliverable' ? `<button onclick="showToast('💾 已保存至手机相册/Download: ' + '${f.name}')" class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--border)]">💾</button>` : ''}
+                            <button onclick="removeFileFromSession('${s.id}', '${f.id}')" class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--border)] text-[var(--error)]">删</button>
+                          </div>
+                        </div>
+                      `}).join('')}
+                    </div>
+                  </div>
+                `;
+              }).join('') : ''}
+
+              <!-- 自动生命周期 GC 开关 -->
+              <div class="p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] space-y-2">
+                <div class="font-bold">⚙️ 自动化文件生命周期清理策略 (Auto-GC TTL)</div>
+                ${[
+                  ['autoCleanDexAfterSign', 'APK V3 签名验收后自动销毁 .class/.dex 中间体'],
+                  ['cleanResidualOnSessionDelete', '删除会话时默认同步清理伴生过程缓存'],
+                  ['ringBufferVirtualFrames50M', '虚拟副屏截屏序列帧限制 50MB 环形覆盖'],
+                  ['archivePurgeAfter7Days', '归档满 7 天的会话自动清空超长工具转存日志']
+                ].map(([k, lb]) => `
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[11px] text-[var(--muted-foreground)]">${lb}</span>
+                    <button onclick="state.gcRules['${k}']=!state.gcRules['${k}']; renderAll()" class="px-2 py-0.5 rounded font-mono font-bold ${state.gcRules[k]?'bg-[var(--success)] text-black':'bg-[var(--background)] border border-[var(--border)]'}">${state.gcRules[k]?'ON':'OFF'}</button>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      if (state.subScreen === 'ide') {
+        const code = state.ideFiles[state.ideActiveFile] || '';
+        const lines = code.split('\n');
+        return `
+          <div class="h-full flex flex-col justify-between bg-[var(--background)]">
+            <div class="px-3 py-2 bg-[var(--sidebar)] border-b border-[var(--card-border)] flex items-center justify-between gap-1.5 text-xs">
+              <button onclick="openSubScreen(null)" class="px-2 py-1 rounded-lg bg-[var(--card)] border border-[var(--border)]">← 返回</button>
+              <div class="flex gap-1 overflow-x-auto">
+                ${Object.keys(state.ideFiles).map(fn => `
+                  <button onclick="state.ideActiveFile='${fn}'; renderAll()" class="px-2 py-1 rounded-lg font-mono text-xs whitespace-nowrap ${state.ideActiveFile===fn?'bg-[var(--primary)] text-[var(--primary-foreground)] font-bold':'bg-[var(--card)] text-[var(--muted-foreground)]'}">${fn}</button>
+                `).join('')}
+              </div>
+              <button onclick="compileInIde()" class="px-2.5 py-1 rounded-lg bg-[var(--success)] text-black font-bold shrink-0">▶ 编译</button>
+            </div>
+
+            ${state.ideHasDiagnosticError ? `
+              <div class="mx-3 mt-2 p-2.5 rounded-xl bg-[var(--card)] border-2 border-[var(--error)] flex items-center justify-between text-xs">
+                <span class="font-mono text-[var(--error)]">L11: error: ';' expected</span>
+                <button onclick="aiFixIdeError()" class="px-2.5 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-bold">🤖 AI局部修复</button>
+              </div>
+            ` : ''}
+
+            <div class="flex-1 flex overflow-y-auto p-3 font-mono text-xs leading-relaxed bg-[var(--sidebar)]/50">
+              <div class="pr-3 text-right text-[var(--muted-foreground)] select-none border-r border-[var(--card-border)]">
+                ${lines.map((_, i) => `<div>${i + 1}</div>`).join('')}
+              </div>
+              <textarea id="ide-textarea" oninput="state.ideFiles[state.ideActiveFile]=this.value" class="flex-1 pl-3 bg-transparent outline-none resize-none font-mono text-xs leading-relaxed text-[var(--foreground)]">${code}</textarea>
+            </div>
+
+            <div class="px-2 py-1.5 bg-[var(--sidebar)] border-t border-[var(--card-border)] grid grid-cols-9 gap-1 text-center font-mono text-xs">
+              ${['  ', '{', '}', '(', ')', ';', '=', '"', '@'].map(sym => `
+                <button onclick="insertCodeSymbol('${sym}')" class="py-1 rounded-lg bg-[var(--card)] border border-[var(--border)] active:bg-[var(--primary)]">${sym === '  ' ? 'Tab' : sym}</button>
+              `).join('')}
+            </div>
+
+            <div class="p-2.5 bg-[var(--card)] border-t border-[var(--border)] flex items-center justify-between gap-2 text-xs">
+              <div class="truncate">
+                <div class="font-mono text-[var(--success)] font-bold truncate">✓ ${state.ideBuildStatus}</div>
+                <div class="text-[11px] text-[var(--muted-foreground)]">中间体自动GC: ${state.gcRules.autoCleanDexAfterSign?'开启':'关闭'} · <button onclick="injectIdeBug()" class="underline text-[var(--warning)]">模拟报错</button></div>
+              </div>
+              <button onclick="runVirtualScreenApkVerify()" class="px-3 py-1.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] font-bold shrink-0">📲 送虚拟屏压测</button>
+            </div>
+          </div>
+        `;
+      }
+
+      if (state.subScreen === 'github_detail') {
+        return `
+          <div class="h-full flex flex-col justify-between p-3.5 space-y-3 text-xs">
+            <div class="flex items-center justify-between pb-2 border-b border-[var(--card-border)]">
+              <button onclick="openSubScreen(null)" class="px-2.5 py-1 rounded-lg bg-[var(--card)] border border-[var(--border)]">← 返回</button>
+              <span class="font-mono font-bold">🌿 main · JGit Diff & Release</span>
+              <span class="text-[var(--success)] font-mono">+64 -4</span>
+            </div>
+            <div class="space-y-2.5 flex-1 overflow-y-auto">
+              <div class="rounded-2xl bg-[var(--card)] border border-[var(--border)] overflow-hidden font-mono">
+                <div class="px-3 py-1.5 bg-[var(--sidebar)] border-b border-[var(--card-border)] flex justify-between">
+                  <span>M  src/MainActivity.java</span><span class="text-[var(--success)]">+12 -2</span>
+                </div>
+                <div class="p-2.5 space-y-1">
+                  <div class="text-[var(--error)]">- setContentView(new LegacyView(this));</div>
+                  <div class="text-[var(--success)]">+ PocketForgeCrashProbe.install(this, "com.pocketforge.focus");</div>
+                  <div class="text-[var(--success)]">+ setContentView(new FocusRingView(this));</div>
+                </div>
+              </div>
+              <div class="p-3 rounded-2xl bg-[var(--card)] border border-[var(--success)] space-y-1">
+                <div class="font-bold text-[var(--success)]">📦 已自动挂载本会话正式交付资产 (自动过滤编译残留)：</div>
+                <div class="font-mono text-[var(--muted-foreground)]">1. FocusTimerPro-v1.0-signed.apk (V1/V2/V3)</div>
+                <div class="font-mono text-[var(--muted-foreground)]">2. release_notes_v1.0.md</div>
+              </div>
+            </div>
+            <div class="grid grid-cols-2 gap-2 font-bold">
+              <button onclick="showToast('✓ 已通过端侧 JGit 完成 Commit 并推送至 origin/main！')" class="py-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)]">JGit Commit & Push</button>
+              <button onclick="showToast('🚀 已创建 GitHub Release v1.0.0 并上传签名 APK！')" class="py-2.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)]">🚀 发布 Release</button>
+            </div>
+          </div>
+        `;
+      }
+
+      if (state.subScreen === 'doc_reader') {
+        return `
+          <div class="h-full flex flex-col justify-between p-3.5 space-y-3 text-xs">
+            <div class="flex items-center justify-between pb-2 border-b border-[var(--card-border)]">
+              <button onclick="openSubScreen(null)" class="px-2.5 py-1 rounded-lg bg-[var(--card)] border border-[var(--border)]">← 返回</button>
+              <span class="font-bold truncate">📑 2026 移动端智能体深研报告</span>
+              <button onclick="openBrowserOverlay(false)" class="text-[var(--primary)] font-semibold">原网页↗</button>
+            </div>
+            <div class="space-y-3 flex-1 overflow-y-auto leading-relaxed">
+              <div class="p-3.5 rounded-2xl bg-[var(--card)] border border-[var(--border)] space-y-2">
+                <div class="text-sm font-bold">一、离屏 VirtualDisplay 零抢屏操控机制</div>
+                <p class="text-[var(--muted-foreground)]">通过独立离屏渲染配合口令态自动断流接管，彻底解决无障碍脚本抢占用户物理主屏的行业痛点。</p>
+                <div class="text-sm font-bold pt-1">二、长程会话无损压缩与沙盒自动 GC</div>
+                <p class="text-[var(--muted-foreground)]">超 8KB 工具输出自动落盘隔离，配合里程碑摘要归档 L2 记忆库，支持数百步连续开发零溢出。</p>
+              </div>
+            </div>
+            <div class="grid grid-cols-3 gap-2 font-bold">
+              <button onclick="showToast('📄 已导出 PDF 至当前会话正式产物仓')" class="py-2 rounded-xl bg-[var(--card)] border border-[var(--border)]">导出 PDF</button>
+              <button onclick="showToast('📘 已导出 Word (.docx) 至当前会话正式产物仓')" class="py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)]">导出 Word</button>
+              <button onclick="showToast('📊 已导出 Excel (.xlsx) 至当前会话正式产物仓')" class="py-2 rounded-xl bg-[var(--card)] border border-[var(--success)] text-[var(--success)]">导出 Excel</button>
+            </div>
+          </div>
+        `;
+      }
+
+      if (state.subScreen === 'media_editor') {
+        return `
+          <div class="h-full flex flex-col justify-between p-3.5 space-y-3 text-xs">
+            <div class="flex items-center justify-between pb-2 border-b border-[var(--card-border)]">
+              <button onclick="openSubScreen(null)" class="px-2.5 py-1 rounded-lg bg-[var(--card)] border border-[var(--border)]">← 返回</button>
+              <span class="font-bold">🎬 Media3 硬件剪辑 & 离线中英 OCR</span>
+              <span class="font-mono text-[var(--success)]">GPU 加速</span>
+            </div>
+            <div class="h-44 rounded-2xl bg-[var(--sidebar)] border border-[var(--border)] p-3 flex flex-col justify-between">
+              <div class="font-mono text-[var(--muted-foreground)]">点击绿色 OCR 识别框可直接复制文字：</div>
+              <div onclick="showToast('✓ 已复制 OCR 文本：发票代码 044002600111 · ¥1,280.00')" class="cursor-pointer p-2 rounded-xl bg-[var(--card)] border-2 border-[var(--success)] font-mono text-[var(--success)]">
+                [OCR #1] 发票代码 044002600111 · ¥1,280.00 (点此复制)
+              </div>
+              <div class="text-center font-bold px-2 py-1 rounded bg-black/50 text-white mx-auto">烧录动态字幕：PocketForge 端侧智造</div>
+            </div>
+            <div class="grid grid-cols-2 gap-2 font-bold">
+              <button onclick="showToast('🔍 全文 OCR 结果已写入当前会话与记忆库')" class="py-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)]">全文 OCR 入库</button>
+              <button onclick="showToast('⚡ Media3 硬件导出完成，临时解码帧已自动清理！')" class="py-2.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)]">硬件渲染导出</button>
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="h-full flex flex-col justify-between p-3.5 space-y-3 text-xs">
+          <div class="flex items-center justify-between pb-2 border-b border-[var(--card-border)]">
+            <button onclick="openSubScreen(null)" class="px-2.5 py-1 rounded-lg bg-[var(--card)] border border-[var(--border)]">← 返回</button>
+            <span class="font-bold">⏰ 定时任务与沙盒自动维护</span>
+            <button onclick="addSampleCron()" class="text-[var(--primary)] font-bold">＋ 新建</button>
+          </div>
+          <div class="space-y-2.5 flex-1 overflow-y-auto">
+            ${state.cronJobs.map((cj, i) => `
+              <div class="p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] flex items-center justify-between gap-2">
+                <div class="space-y-1">
+                  <div class="font-bold">${cj.title}</div>
+                  <div class="font-mono text-[var(--muted-foreground)]">${cj.cron}</div>
+                </div>
+                <button onclick="state.cronJobs[${i}].enabled=!state.cronJobs[${i}].enabled; renderAll()" class="px-2.5 py-1 rounded-lg font-mono font-bold ${cj.enabled?'bg-[var(--success)] text-black':'bg-[var(--background)] border border-[var(--border)]'}">${cj.enabled?'ON':'OFF'}</button>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    window.removeFileFromSession = function(sessId, fileId) {
+      const s = state.sessions.find(x => x.id === sessId);
+      if (!s) return;
+      s.files = s.files.filter(f => f.id !== fileId);
+      renderAll();
+    };
+
+    window.insertCodeSymbol = function(sym) {
+      const ta = document.getElementById('ide-textarea');
+      if (!ta) return;
+      const start = ta.selectionStart || ta.value.length;
+      ta.value = ta.value.slice(0, start) + sym + ta.value.slice(start);
+      state.ideFiles[state.ideActiveFile] = ta.value;
+      ta.focus();
+    };
+    window.injectIdeBug = function() { state.ideHasDiagnosticError = true; state.ideBuildStatus = 'ECJ 拦截：1 处语法错误'; renderAll(); };
+    window.aiFixIdeError = function() { state.ideHasDiagnosticError = false; state.ideBuildStatus = 'AI 修复完成 · 512ms 重编通过'; showToast('🤖 已由 Kimi K3.1 Pro 修复语法报错并重签名！'); renderAll(); };
+    window.compileInIde = function() {
+      state.ideHasDiagnosticError = false;
+      state.ideBuildStatus = state.gcRules.autoCleanDexAfterSign
+        ? '526ms 构建通过 · 中间缓存已自动销毁(0残留)'
+        : '526ms 构建通过 · V1/V2/V3 签名就绪';
+      showToast('⚡ 端侧构建完成！' + (state.gcRules.autoCleanDexAfterSign ? '已自动清除临时 .class/.dex 残留' : ''));
+      renderAll();
+    };
+    window.runVirtualScreenApkVerify = function() {
+      state.virtualTargetApp = 'FocusTimerPro · 自测验收';
+      state.virtualStepText = '自动点击 [#2] 开始专注 → 0异常';
+      state.virtualScreenStatus = 'running';
+      openModal('virtual_cockpit');
+      showToast('📲 新 APK 已装入后台虚拟副屏 #2 启动压测！');
+    };
+    window.addSampleCron = function() {
+      state.cronJobs.push({ id: Date.now(), title: '每日 23:00 自动增量备份记忆库至加密 WebDAV', cron: '每天 23:00 · 静默同步', enabled: true });
+      renderAll();
+    };
+
+    // ==================== Tab 3: 四层混合记忆大脑 + SKILL 与 MCP 外部工具生态 ====================
+    function renderMemoryTab() {
+      const filteredFacts = state.knowledgeFacts.filter(f =>
+        !state.memoryQuery || (f.s + f.p + f.o).toLowerCase().includes(state.memoryQuery.toLowerCase())
+      );
+
+      return `
+        <div class="p-3.5 space-y-3 text-xs">
+          <div class="flex items-center justify-between">
+            <div>
+              <div class="text-sm font-bold">四层记忆大脑与技能/MCP生态</div>
+              <div class="text-[var(--muted-foreground)]">向量+FTS RRF 融合 · 压缩里程碑归档池</div>
+            </div>
+            <button onclick="showToast('🌙 睡眠巩固完成：合并 2 条冗余记忆切片，提炼 1 项新 SKILL.md！')" class="px-2.5 py-1.5 rounded-xl bg-[var(--card)] border border-[var(--border)] font-semibold">🌙 睡眠巩固</button>
+          </div>
+
+          <input type="text" value="${state.memoryQuery}" oninput="state.memoryQuery=this.value; renderAll()" placeholder="🔍 检索 L2 长期事实、已归档会话里程碑或 SKILL..." class="w-full px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--border)] outline-none" />
+
+          <div class="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--card)] border border-[var(--border)] text-center">
+            <button onclick="state.memoryView='graph'; renderAll()" class="py-1 rounded-lg ${state.memoryView==='graph'?'bg-[var(--primary)] text-[var(--primary-foreground)] font-bold':'text-[var(--muted-foreground)]'}">🌌 引力星图</button>
+            <button onclick="state.memoryView='timeline'; renderAll()" class="py-1 rounded-lg ${state.memoryView==='timeline'?'bg-[var(--primary)] text-[var(--primary-foreground)] font-bold':'text-[var(--muted-foreground)]'}">📜 时序事实</button>
+            <button onclick="state.memoryView='skills_mcp'; renderAll()" class="py-1 rounded-lg ${state.memoryView==='skills_mcp'?'bg-[var(--primary)] text-[var(--primary-foreground)] font-bold':'text-[var(--muted-foreground)]'}">🧩 SKILL与MCP</button>
+          </div>
+
+          ${state.memoryView === 'graph' ? `
+            <div class="rounded-2xl bg-[var(--card)] border border-[var(--border)] overflow-hidden relative">
+              <canvas id="memoryCanvas" width="360" height="220" class="w-full block cursor-pointer"></canvas>
+              <div class="px-3 py-2 bg-[var(--sidebar)] border-t border-[var(--card-border)] flex justify-between font-mono text-[11px] text-[var(--muted-foreground)]">
+                <span>点击星图节点可将记忆直接注入当前会话</span>
+                <span class="text-[var(--success)]">RRF 1.3ms</span>
+              </div>
+            </div>
+          ` : state.memoryView === 'timeline' ? `
+            <div class="space-y-2">
+              ${filteredFacts.map(f => `
+                <div class="p-2.5 rounded-xl bg-[var(--card)] border ${f.active?'border-[var(--border)]':'border-[var(--card-border)] opacity-60'} space-y-1">
+                  <div class="flex justify-between font-mono text-[10px]">
+                    <span class="${f.active?'text-[var(--success)] font-bold':'text-[var(--muted-foreground)]'}">${f.active ? '🟢 生效中 (ACTIVE)' : '⚪ 已退役 (invalid_at)'}</span>
+                    <span class="text-[var(--muted-foreground)]">${f.time}</span>
+                  </div>
+                  <div class="${f.active?'':'line-through'}"><strong>${f.s}</strong> —[${f.p}]→ <strong>${f.o}</strong></div>
+                </div>
+              `).join('')}
+            </div>
+          ` : `
+            <div class="space-y-3">
+              <div class="space-y-1.5">
+                <div class="flex justify-between items-center font-bold">
+                  <span>🔌 MCP 外部工具协议网关 (${state.mcpServers.length})</span>
+                  <button onclick="addSampleMcp()" class="text-[var(--primary)]">＋ 接入 MCP</button>
+                </div>
+                ${state.mcpServers.map((ms, i) => `
+                  <div class="p-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)] flex items-center justify-between">
+                    <div>
+                      <div class="font-bold">${ms.name}</div>
+                      <div class="font-mono text-[10px] text-[var(--muted-foreground)]">${ms.transport} · 已挂载 ${ms.tools} 个工具</div>
+                    </div>
+                    <button onclick="state.mcpServers[${i}].enabled=!state.mcpServers[${i}].enabled; renderAll()" class="px-2 py-1 rounded font-mono font-bold ${ms.enabled?'bg-[var(--success)] text-black':'bg-[var(--background)]'}">${ms.enabled?'ON':'OFF'}</button>
+                  </div>
+                `).join('')}
+              </div>
+
+              <div class="space-y-1.5">
+                <div class="font-bold">🧩 程序性技能包 SKILL.md (${state.skills.length})</div>
+                ${state.skills.map(sk => `
+                  <div class="p-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)] space-y-1">
+                    <div class="flex justify-between"><span class="font-bold text-[var(--primary)]">${sk.name}</span><span class="font-mono text-[10px] text-[var(--muted-foreground)]">复用 ${sk.runs} 次</span></div>
+                    <div class="font-mono text-[10px] text-[var(--muted-foreground)]">触发词: ${sk.triggers}</div>
+                  </div>
+                `).join('')}
+                <button onclick="recordNewSkillFromVirtual()" class="w-full py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] font-bold">💎 将虚拟屏成功轨迹提炼为新 SKILL.md</button>
+              </div>
+            </div>
+          `}
+        </div>
+      `;
+    }
+
+    window.addSampleMcp = function() {
+      state.mcpServers.push({ id: 'mcp_' + Date.now(), name: 'Notion Workspace SSE MCP', transport: 'SSE Remote', tools: 9, enabled: true });
+      showToast('🔌 已接入 Notion SSE MCP 并自动完成工具 Schema 懒加载挂载！');
+      renderAll();
+    };
+
+    window.recordNewSkillFromVirtual = function() {
+      state.skills.unshift({ id: 'sop_' + Date.now(), name: '虚拟副屏自动点击验收新 SOP', triggers: '自测, 压测', runs: 1 });
+      showToast('💎 已从虚拟副屏操作轨迹自动提炼生成新 SKILL.md！');
+      renderAll();
+    };
+
+    // ==================== Tab 4: 商业全量总控中心（6大模块：厂商、模型矩阵、6角色路由、熔断与账单、存储与备份、特权与审计） ====================
+    function renderVaultTab() {
+      const tabs = [
+        ['providers', '厂商接入'],
+        ['catalog', '模型矩阵'],
+        ['router', '6角色路由'],
+        ['guardrails', '熔断/账单'],
+        ['storage', '存储/备份'],
+        ['security', '特权/审计']
+      ];
+      const subNav = `
+        <div class="flex gap-1 overflow-x-auto pb-1 text-xs">
+          ${tabs.map(([k, lb]) => `
+            <button onclick="setVaultSub('${k}')" class="px-2.5 py-1.5 rounded-xl whitespace-nowrap border transition ${state.vaultSub===k?'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-bold':'bg-[var(--card)] border-[var(--border)] text-[var(--muted-foreground)]'}">${lb}</button>
+          `).join('')}
+        </div>
+      `;
+
+      if (state.vaultSub === 'providers') {
+        return `
+          <div class="p-3.5 space-y-3 text-xs">
+            ${subNav}
+            <div class="flex items-center justify-between">
+              <span class="font-bold text-sm">模型服务商与 /models 动态拉取</span>
+              <button onclick="openModal('add_provider')" class="px-2.5 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-bold">＋ 新增厂商</button>
+            </div>
+            <div class="space-y-2.5">
+              ${state.providers.map(p => `
+                <div class="p-3 rounded-2xl bg-[var(--card)] border ${p.status==='connected'?'border-[var(--primary)]':'border-[var(--border)]'} space-y-2 glass-rim">
+                  <div class="flex items-center justify-between">
+                    <span class="font-bold text-sm">${p.name}</span>
+                    <span class="font-mono ${p.status==='connected'?'text-[var(--success)]':'text-[var(--muted-foreground)]'}">${p.status==='connected' ? '● ' + p.ttft : '○ 未连接'}</span>
+                  </div>
+                  <div class="font-mono text-[11px] text-[var(--muted-foreground)] truncate">${p.url}</div>
+                  <div class="flex items-center justify-between pt-0.5">
+                    <span class="font-mono text-[11px] text-[var(--muted-foreground)]">密钥: ${p.keyMask}</span>
+                    <button onclick="syncProviderModels('${p.name}')" class="px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--primary)] text-[var(--primary)] font-bold">↻ 拉取 /models</button>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        `;
+      }
+
+      if (state.vaultSub === 'catalog') {
+        const filters = [['all', '全部(' + state.models.length + ')'], ['enabled', '已启用'], ['vision', '👁️视觉'], ['reasoning', '🧠推理']];
+        const list = state.models.filter(m => {
+          if (state.modelFilter === 'enabled' && !m.enabled) return false;
+          if (state.modelFilter === 'vision' && !m.vision) return false;
+          if (state.modelFilter === 'reasoning' && !m.reasoning) return false;
+          if (state.modelSearch && !(m.name + m.id).toLowerCase().includes(state.modelSearch.toLowerCase())) return false;
+          return true;
+        });
+        return `
+          <div class="p-3.5 space-y-2.5 text-xs">
+            ${subNav}
+            <input type="text" value="${state.modelSearch}" oninput="state.modelSearch=this.value; renderAll()" placeholder="🔍 搜索已同步的模型名或 ID..." class="w-full px-3 py-1.5 rounded-xl bg-[var(--card)] border border-[var(--border)] outline-none" />
+            <div class="flex gap-1.5 overflow-x-auto">
+              ${filters.map(([k, lb]) => `<button onclick="state.modelFilter='${k}'; renderAll()" class="px-2.5 py-1 rounded-full border whitespace-nowrap ${state.modelFilter===k?'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-bold':'bg-[var(--card)] border-[var(--border)] text-[var(--muted-foreground)]'}">${lb}</button>`).join('')}
+            </div>
+            <div class="space-y-2">
+              ${list.map(m => {
+                const idx = state.models.indexOf(m);
+                return `
+                  <div class="p-2.5 rounded-2xl bg-[var(--card)] border border-[var(--border)] flex items-center justify-between gap-2">
+                    <div onclick="openModelTuneModal(${idx})" class="cursor-pointer space-y-1 min-w-0 flex-1">
+                      <div class="font-bold truncate">
+                        <span onclick="event.stopPropagation(); state.models[${idx}].starred=!state.models[${idx}].starred; renderAll()">${m.starred ? '⭐' : '☆'}</span>
+                        ${m.name}
+                      </div>
+                      <div class="flex flex-wrap gap-1 font-mono text-[10px]">
+                        <span class="px-1.5 py-0.5 rounded bg-[var(--background)]">${m.ctx}</span>
+                        ${m.vision ? '<span class="px-1.5 py-0.5 rounded bg-[var(--background)] text-[var(--success)]">👁️视觉</span>' : ''}
+                        ${m.reasoning ? '<span class="px-1.5 py-0.5 rounded bg-[var(--background)] text-[var(--primary)]">🧠' + m.effort + '</span>' : ''}
+                        <span class="px-1.5 py-0.5 rounded bg-[var(--background)] text-[var(--muted-foreground)]">${m.rate} · 微调⚙</span>
+                      </div>
+                    </div>
+                    <button onclick="state.models[${idx}].enabled=!state.models[${idx}].enabled; renderAll()" class="px-2.5 py-1 rounded-lg font-mono font-bold ${m.enabled?'bg-[var(--success)] text-black':'bg-[var(--background)] border border-[var(--border)] text-[var(--muted-foreground)]'}">${m.enabled ? '启用' : '停用'}</button>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        `;
+      }
+
+      if (state.vaultSub === 'router') {
+        const slots = [
+          ['orchestrator', '🧠 主控规划大脑 (Orchestrator)', '复杂任务拆解与验收决策', false],
+          ['apkCoder', '⚡ 端侧工程编码 (APK Builder)', '源码编写与编译报错局部修复', false],
+          ['virtualGui', '👁️ 虚拟屏视觉领航 (GUI Agent)', '限定带 [👁️视觉] 的低延迟模型', true],
+          ['webResearch', '🌐 多标签深研抽取 (Researcher)', '百万窗口跨网页信源合成', false],
+          ['compactor', '🗜️ 上下文压缩专职槽 (Compactor)', '后台低倍率极速生成里程碑摘要，省主模型配额', false],
+          ['embedding', '📐 混合记忆向量 (Embedding)', 'L2 语义检索与睡眠巩固聚类', false]
+        ];
+        return `
+          <div class="p-3.5 space-y-2.5 text-xs">
+            ${subNav}
+            <div class="text-[var(--muted-foreground)]">点击任意角色槽切换绑定模型（含专职低成本 **上下文压缩摘要模型**）：</div>
+            <div class="space-y-2">
+              ${slots.map(([key, title, desc, mustVision]) => `
+                <div onclick="cycleRoleSlot('${key}', ${mustVision})" class="cursor-pointer p-2.5 rounded-2xl bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] flex items-center justify-between gap-2">
+                  <div>
+                    <div class="font-bold">${title}</div>
+                    <div class="text-[10px] text-[var(--muted-foreground)]">${desc}</div>
+                  </div>
+                  <span class="font-mono font-bold text-[var(--primary)] shrink-0">${state.roleRouting[key]} ↻</span>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        `;
+      }
+
+      if (state.vaultSub === 'guardrails') {
+        const g = state.loopGuardrails;
+        return `
+          <div class="p-3.5 space-y-3 text-xs">
+            ${subNav}
+            <!-- 无界 Loop 防失控熔断看门狗 -->
+            <div class="p-3 rounded-2xl bg-[var(--card)] border border-[var(--primary)] space-y-2.5 glass-rim">
+              <div class="font-bold text-sm">🛡️ 无界 Loop 防死循环与预算熔断护栏</div>
+              <div class="text-[11px] text-[var(--muted-foreground)]">取消死板步数上限的同时，防止异常死循环空转消耗 API 额度与电量：</div>
+
+              <div class="space-y-1">
+                <div class="flex justify-between"><span>单任务 Token 预算熔断暂停线</span><span class="font-mono font-bold text-[var(--primary)]">${g.maxTaskBudgetK}K Tokens</span></div>
+                <div class="grid grid-cols-3 gap-1.5 font-mono">
+                  ${[100, 300, 1000].map(v => `<button onclick="state.loopGuardrails.maxTaskBudgetK=${v}; renderAll()" class="py-1 rounded-lg border ${g.maxTaskBudgetK===v?'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-bold':'bg-[var(--background)] border-[var(--border)]'}">${v}K</button>`).join('')}
+                </div>
+              </div>
+
+              <div class="space-y-1">
+                <div class="flex justify-between"><span>同一报错连续自愈重试上限</span><span class="font-mono font-bold text-[var(--warning)]">${g.maxSameErrorRetries} 次未果挂起请示</span></div>
+                <div class="grid grid-cols-3 gap-1.5 font-mono">
+                  ${[3, 4, 6].map(v => `<button onclick="state.loopGuardrails.maxSameErrorRetries=${v}; renderAll()" class="py-1 rounded-lg border ${g.maxSameErrorRetries===v?'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-bold':'bg-[var(--background)] border-[var(--border)]'}">${v} 次</button>`).join('')}
+                </div>
+              </div>
+
+              <div class="flex items-center justify-between pt-1">
+                <span>电池 &lt;15% 或机身 &gt;43°C 自动降频保护</span>
+                <button onclick="g.thermalThrottle43C=!g.thermalThrottle43C; renderAll()" class="px-2.5 py-0.5 rounded font-mono font-bold ${g.thermalThrottle43C?'bg-[var(--success)] text-black':'bg-[var(--background)] border border-[var(--border)]'}">${g.thermalThrottle43C?'ON':'OFF'}</button>
+              </div>
+            </div>
+
+            <!-- 算力与 Prompt Cache 命中省流账单 -->
+            <div class="p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] space-y-2">
+              <div class="flex justify-between items-center">
+                <span class="font-bold text-sm">📊 今日 Token 计量与缓存省钱账单</span>
+                <span class="font-mono text-[var(--success)] font-bold">已省 ${g.estimatedSavedCost}</span>
+              </div>
+              <div class="grid grid-cols-3 gap-2 text-center font-mono">
+                <div class="p-2 rounded-xl bg-[var(--background)]"><div class="text-[10px] text-[var(--muted-foreground)]">输入 Prompt</div><div class="font-bold">${g.todayPromptK}K</div></div>
+                <div class="p-2 rounded-xl bg-[var(--background)] border border-[var(--success)]/50"><div class="text-[10px] text-[var(--success)]">Cache 命中率</div><div class="font-bold text-[var(--success)]">${g.todayCachedHitPct}%</div></div>
+                <div class="p-2 rounded-xl bg-[var(--background)]"><div class="text-[10px] text-[var(--muted-foreground)]">输出生成</div><div class="font-bold">${g.todayCompletionK}K</div></div>
+              </div>
+              <button onclick="openModal('context_studio')" class="w-full py-2 rounded-xl bg-[var(--background)] border border-[var(--primary)] text-[var(--primary)] font-bold">🗜️ 打开全局上下文与压缩策略工作台 ❯</button>
+            </div>
+          </div>
+        `;
+      }
+
+      if (state.vaultSub === 'storage') {
+        const gs = calcGlobalStorage();
+        return `
+          <div class="p-3.5 space-y-3 text-xs">
+            ${subNav}
+            <div class="p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] space-y-2 glass-rim">
+              <div class="flex justify-between items-center">
+                <span class="font-bold text-sm">🧹 沙盒存储健康与孤儿垃圾回收</span>
+                <span class="font-mono text-[var(--warning)] font-bold">可清 ${gs.reclaimableMb} MB</span>
+              </div>
+              <div class="text-[11px] text-[var(--muted-foreground)]">正式产物 ${gs.deliverableMb}M · 会话过程残留 ${gs.sessionResidualMb}M · 孤儿碎片 ${gs.orphanMb}M</div>
+              <div class="grid grid-cols-2 gap-2 pt-1 font-bold">
+                <button onclick="openSubScreen('file_manager')" class="py-2 rounded-xl bg-[var(--background)] border border-[var(--border)]">🗂️ 浏览目录与规则</button>
+                <button onclick="purgeAllResidualsGlobal()" class="py-2 rounded-xl bg-[var(--warning)] text-black">🔥 一键清空全部残留</button>
+              </div>
+            </div>
+
+            <!-- 全量加密备份与 WebDAV 迁移 -->
+            <div class="p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] space-y-2">
+              <div class="font-bold text-sm">☁️ AES-256 端到端加密备份与换机迁移</div>
+              <div class="text-[11px] text-[var(--muted-foreground)]">一键打包导出厂商配置、6 角色路由、四层记忆库、SKILL.md 与活跃会话（不含无用临时缓存）：</div>
+              <div class="grid grid-cols-2 gap-2 font-bold">
+                <button onclick="showToast('📦 已导出加密离线备份包：PocketForge_20261128.pfbackup (26.4 MB)')" class="py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)]">导出 .pfbackup</button>
+                <button onclick="showToast('☁️ 已通过 WebDAV 完成增量加密同步 (最近备份: 刚刚)')" class="py-2 rounded-xl bg-[var(--background)] border border-[var(--border)]">WebDAV 立即同步</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      // 特权体检、高危 HITL 审批门禁策略、Cookie 保险箱与隐私审计黑匣子
+      return `
+        <div class="p-3.5 space-y-3 text-xs">
+          ${subNav}
+          <div class="p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] space-y-1.5">
+            <div class="font-bold text-sm">🩺 系统保活与零抢屏特权体检</div>
+            <div class="flex justify-between"><span>📱 离屏 VirtualDisplay #2 渲染沙盒</span><span class="text-[var(--success)] font-mono font-bold">● 绿灯正常</span></div>
+            <div class="flex justify-between"><span>🔋 省电白名单与前台常驻防杀服务</span><span class="text-[var(--success)] font-mono font-bold">● 已豁免</span></div>
+            <div class="flex justify-between"><span>👁️ 无障碍 Set-of-Mark 与贴边悬浮窗</span><span class="text-[var(--success)] font-mono font-bold">● 已授权</span></div>
+          </div>
+
+          <div class="p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] space-y-2">
+            <div class="font-bold text-sm">🛡️ 高危工具人工审批门禁矩阵 (HITL)</div>
+            ${state.hitlPolicies.map((hp, i) => `
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[11px] truncate">${hp.action}</span>
+                <button onclick="cycleHitlMode(${i})" class="px-2 py-0.5 rounded font-mono text-[10px] font-bold shrink-0 ${hp.mode==='ask'?'bg-[var(--warning)] text-black':hp.mode==='auto'?'bg-[var(--success)] text-black':'bg-[var(--error)] text-white'}">
+                  ${hp.mode === 'ask' ? '弹窗审批' : hp.mode === 'auto' ? '静默放行' : '严禁调用'}
+                </button>
+              </div>
+            `).join('')}
+          </div>
+
+          <div class="p-3 rounded-2xl bg-[var(--card)] border border-[var(--border)] space-y-1.5">
+            <div class="font-bold text-sm">🔍 敏感权限与隐私安全审计黑匣子</div>
+            ${state.auditLogs.slice(0, 3).map(al => `
+              <div class="p-2 rounded-xl bg-[var(--background)] border border-[var(--card-border)] space-y-0.5">
+                <div class="flex justify-between font-mono text-[10px]"><span class="text-[var(--primary)] font-bold">[${al.tag}]</span><span class="text-[var(--muted-foreground)]">${al.time}</span></div>
+                <div class="text-[11px] text-[var(--muted-foreground)]">${al.detail}</div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    window.cycleHitlMode = function(idx) {
+      const order = ['ask', 'auto', 'block'];
+      const cur = state.hitlPolicies[idx].mode;
+      state.hitlPolicies[idx].mode = order[(order.indexOf(cur) + 1) % order.length];
+      renderAll();
+    };
+
+    window.syncProviderModels = function(providerName) {
+      state.vaultSub = 'catalog';
+      showToast(`⚡ 已从 ${providerName} 实时拉取 ${state.models.length} 款模型并自动解析能力徽标！`);
+      renderAll();
+    };
+
+    window.cycleRoleSlot = function(key, mustVision) {
+      const pool = state.models.filter(m => m.enabled && (!mustVision || m.vision)).map(m => m.id);
+      if (!pool.length) return;
+      const idx = pool.indexOf(state.roleRouting[key]);
+      state.roleRouting[key] = pool[(idx + 1) % pool.length];
+      renderAll();
+    };
+
+    // ==================== 模态抽屉集（新增：精细化上下文与压缩工作台 / 当前会话文件与残留抽屉 / 会话删除联动决策 / 角色预设） ====================
+    window.closeModal = function() {
+      document.getElementById('modal-container').classList.add('hidden');
+    };
+
+    window.openModal = function(type) {
+      const box = document.getElementById('modal-container');
+      box.classList.remove('hidden');
+
+      // 新增核心 1：精细化上下文透视镜与自动压缩设置台 (Context Inspector & Compaction Studio)
+      if (type === 'context_studio') {
+        const sess = getActiveSession();
+        const ctx = calcSessionContextBreakdown(sess);
+        const cfg = state.contextConfig;
+        const pSys = Math.max(4, Math.round((ctx.sysK / ctx.maxK) * 100));
+        const pMem = Math.max(4, Math.round((ctx.memK / ctx.maxK) * 100));
+        const pSch = Math.max(4, Math.round((ctx.schemaK / ctx.maxK) * 100));
+        const pChat = Math.max(5, Math.round((ctx.chatK / ctx.maxK) * 100));
+        const pTool = Math.round((ctx.toolOutK / ctx.maxK) * 100);
+
+        box.innerHTML = `
+          <div class="bg-[var(--card)] border-t-2 border-[var(--primary)] rounded-t-3xl p-4 space-y-3 max-h-[88%] overflow-y-auto thin-scroll text-xs">
+            <div class="flex items-center justify-between">
+              <div>
+                <div class="text-sm font-bold">🗜️ 会话上下文透视镜与压缩工作台</div>
+                <div class="font-mono text-[11px] text-[var(--muted-foreground)]">当前会话: ${sess.title}</div>
+              </div>
+              <button onclick="closeModal()" class="px-2.5 py-1 rounded-lg bg-[var(--background)]">✕</button>
+            </div>
+
+            <!-- 分段上下文构成透视条 -->
+            <div class="p-3 rounded-2xl bg-[var(--background)] border border-[var(--card-border)] space-y-2">
+              <div class="flex justify-between font-mono font-bold">
+                <span>实时水位: ${ctx.totalK}K / ${ctx.maxK}K (${ctx.pct}%)</span>
+                <span class="text-[var(--primary)]">自动压缩线: ${cfg.autoCompactThresholdPct || '手动'}%</span>
+              </div>
+              <div class="h-3 rounded-full bg-[var(--card)] overflow-hidden flex">
+                <div class="bg-[var(--primary)] h-full" style="width:${pSys}%"></div>
+                <div class="bg-[var(--success)] h-full" style="width:${pMem}%"></div>
+                <div class="bg-[var(--muted-foreground)] h-full" style="width:${pSch}%"></div>
+                <div class="bg-[var(--foreground)] h-full" style="width:${pChat}%"></div>
+                <div class="bg-[var(--warning)] h-full" style="width:${pTool}%"></div>
+              </div>
+              <div class="grid grid-cols-2 gap-1 font-mono text-[10px] text-[var(--muted-foreground)]">
+                <span>🟣 System与角色: ${ctx.sysK}K</span>
+                <span>🟢 L0-L3记忆召回: ${ctx.memK}K</span>
+                <span>⚪ 工具/MCP Schema: ${ctx.schemaK}K</span>
+                <span>⬜ 对话与推理链: ${ctx.chatK}K</span>
+                <span class="col-span-2 text-[var(--warning)]">🟡 工具原始返回与日志占用: ${ctx.toolOutK}K (支持裁剪与转存沙盒)</span>
+              </div>
+            </div>
+
+            <!-- 最大窗口与自动压缩触发阈值 -->
+            <div class="space-y-1.5">
+              <div class="font-semibold">1. 会话最大上下文窗口上限 (Max Context Window)</div>
+              <div class="grid grid-cols-5 gap-1 font-mono">
+                ${[32, 64, 128, 256, 1000].map(w => `
+                  <button onclick="state.contextConfig.maxWindowK=${w}; openModal('context_studio'); renderAll()" class="py-1.5 rounded-xl border ${cfg.maxWindowK===w?'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-bold':'bg-[var(--background)] border-[var(--border)]'}">${w===1000?'1M':w+'K'}</button>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="space-y-1.5">
+              <div class="font-semibold">2. 自动无感压缩触发水位线</div>
+              <div class="grid grid-cols-4 gap-1.5 font-mono">
+                ${[[65,'65%'], [75,'75%(推荐)'], [85,'85%'], [0,'仅手动']].map(([v, lb]) => `
+                  <button onclick="state.contextConfig.autoCompactThresholdPct=${v}; openModal('context_studio'); renderAll()" class="py-1.5 rounded-xl border ${cfg.autoCompactThresholdPct===v?'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-bold':'bg-[var(--background)] border-[var(--border)]'}">${lb}</button>
+                `).join('')}
+              </div>
+            </div>
+
+            <!-- 三种压缩策略 -->
+            <div class="space-y-1.5">
+              <div class="font-semibold">3. 压缩算法策略 & 绑定低成本专职压缩模型 (<span class="font-mono text-[var(--success)]">${state.roleRouting.compactor}</span>)</div>
+              <div class="space-y-1.5">
+                ${[
+                  ['milestone_l2', '🏆 里程碑结构化摘要 + 原文自动归档 L2 记忆库 (零信息丢失)'],
+                  ['prune_tools', '✂️ 仅折叠历史工具巨型返回与编译日志，保留全部用户原话'],
+                  ['sliding_window', '⏩ 成对滑动窗口极速截断 (保留最近 ' + cfg.keepRecentTurns + ' 轮)']
+                ].map(([k, lb]) => `
+                  <div onclick="state.contextConfig.strategy='${k}'; openModal('context_studio')" class="cursor-pointer p-2.5 rounded-xl border ${cfg.strategy===k?'bg-[var(--background)] border-[var(--primary)] font-bold':'bg-[var(--background)]/60 border-[var(--card-border)] text-[var(--muted-foreground)]'}">${lb}</div>
+                `).join('')}
+              </div>
+            </div>
+
+            <!-- 防爆窗自动转存与保留轮数 -->
+            <div class="p-2.5 rounded-xl bg-[var(--background)] border border-[var(--card-border)] flex items-center justify-between">
+              <div>
+                <div class="font-bold">📦 工具巨型输出自动转存沙盒防爆窗</div>
+                <div class="text-[10px] text-[var(--muted-foreground)]">单步日志/网页超出 ${cfg.offloadLargeToolKb}KB 自动落盘文件，仅注入摘要引用</div>
+              </div>
+              <button onclick="cfg.offloadLargeToolKb = (cfg.offloadLargeToolKb===8?16:8); openModal('context_studio')" class="px-2 py-1 rounded bg-[var(--card)] border border-[var(--primary)] font-mono font-bold">&gt;${cfg.offloadLargeToolKb}KB</button>
+            </div>
+
+            <!-- 立即实测按钮组 -->
+            <div class="grid grid-cols-2 gap-2 pt-1 font-bold">
+              <button onclick="simulateContextSurge()" class="py-2.5 rounded-xl bg-[var(--background)] border border-[var(--warning)] text-[var(--warning)]">📈 模拟暴涨触发自动压缩</button>
+              <button onclick="compactActiveSessionNow(); closeModal()" class="py-2.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)]">🗜️ 立即压缩当前会话</button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      // 新增核心 2：当前会话伴生沙盒文件与过程残留抽屉 (Session Sandbox & Residual Cleaner)
+      if (type === 'session_files') {
+        const sess = getActiveSession();
+        const st = calcSessionStorage(sess);
+        const delivs = sess.files.filter(f => f.kind === 'deliverable');
+        const resids = sess.files.filter(f => f.kind === 'residual');
+
+        box.innerHTML = `
+          <div class="bg-[var(--card)] border-t-2 border-[var(--warning)] rounded-t-3xl p-4 space-y-3 max-h-[86%] overflow-y-auto thin-scroll text-xs">
+            <div class="flex items-center justify-between">
+              <div>
+                <div class="text-sm font-bold">📁 当前会话伴生沙盒与过程残留管理</div>
+                <div class="font-mono text-[10px] text-[var(--muted-foreground)]">/workspaces/${sess.id}/ · 共 ${st.totalMb} MB</div>
+              </div>
+              <button onclick="closeModal()" class="px-2.5 py-1 rounded-lg bg-[var(--background)]">✕</button>
+            </div>
+
+            <!-- 正式交付产物区（点击任意文档/图片/视频直接在应用内原生预览或播放！） -->
+            <div class="space-y-1.5">
+              <div class="font-bold text-[var(--success)]">🟢 正式交付产物 (${delivs.length} 项 · 点击直接在应用内查看/播放)</div>
+              ${delivs.length === 0 ? `<div class="p-2.5 rounded-xl bg-[var(--background)] text-[var(--muted-foreground)]">暂无正式产物</div>` : delivs.map(f => `
+                <div onclick="openUniversalFileViewer('${f.name}')" class="cursor-pointer p-2.5 rounded-xl bg-[var(--background)] border border-[var(--success)]/50 hover:border-[var(--primary)] flex items-center justify-between gap-2 transition">
+                  <div class="min-w-0">
+                    <div class="font-mono font-bold truncate">${getFileTypeEmoji(f.name)} ${f.name}</div>
+                    <div class="text-[10px] text-[var(--muted-foreground)]">${f.desc} · ${f.sizeMb} MB</div>
+                  </div>
+                  <div class="flex gap-1 shrink-0" onclick="event.stopPropagation()">
+                    <button onclick="openUniversalFileViewer('${f.name}')" class="px-2.5 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-bold">${f.name.endsWith('.mp4') ? '▶播放' : '👁️查看'}</button>
+                    <button onclick="showToast('💾 已存至系统相册/Download：' + '${f.name}')" class="px-2 py-1 rounded-lg bg-[var(--card)] border border-[var(--border)]">💾</button>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+
+            <!-- 过程残留与中间缓存区 -->
+            <div class="space-y-1.5">
+              <div class="font-bold text-[var(--warning)]">🟡 过程残留与编译/截屏临时缓存 (${resids.length} 项 · ${st.residualMb} MB)</div>
+              ${resids.length === 0 ? `<div class="p-3 rounded-xl bg-[var(--background)] border border-[var(--card-border)] text-[var(--success)] font-semibold">✨ 本会话过程残留已全部清空 (0.0 MB)！</div>` : resids.map(f => `
+                <div class="p-2.5 rounded-xl bg-[var(--background)] border border-[var(--card-border)] flex items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="font-mono truncate">${f.name}</div>
+                    <div class="text-[10px] text-[var(--muted-foreground)]">${f.desc} · ${f.sizeMb} MB</div>
+                  </div>
+                  <button onclick="deleteSingleSandboxFile('${f.id}')" class="px-2 py-1 rounded-lg bg-[var(--card)] text-[var(--error)] shrink-0">删除</button>
+                </div>
+              `).join('')}
+            </div>
+
+            <div class="grid grid-cols-2 gap-2 pt-1 font-bold">
+              <button onclick="closeModal(); openSubScreen('file_manager')" class="py-2.5 rounded-xl bg-[var(--background)] border border-[var(--border)]">🗂️ 打开全局沙盒管理</button>
+              <button onclick="cleanCurrentSessionResiduals()" class="py-2.5 rounded-xl bg-[var(--warning)] text-black">🧹 一键清本会话残留(${st.residualMb}M)</button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      // 新增核心 3：删除会话时的「伴生文件与残留三选一联动决策弹窗」
+      if (type === 'delete_session_confirm') {
+        const target = state.sessions.find(s => s.id === state.pendingDeleteSessionId) || getActiveSession();
+        const st = calcSessionStorage(target);
+        box.innerHTML = `
+          <div class="bg-[var(--card)] border-t-2 border-[var(--error)] rounded-t-3xl p-4 space-y-3 text-xs">
+            <div class="flex justify-between items-center">
+              <span class="text-sm font-bold text-[var(--error)]">🗑️ 删除会话与伴生沙盒文件联动确认</span>
+              <button onclick="closeModal()" class="px-2 py-1 rounded bg-[var(--background)]">✕</button>
+            </div>
+            <div class="text-[var(--muted-foreground)] leading-relaxed">
+              即将删除会话 <strong>「${target.title}」</strong>。该会话沙盒包含 <strong>${st.deliverableCount} 个正式产物 (${st.deliverableMb} MB)</strong> 与 <strong>${st.residualCount} 项过程残留 (${st.residualMb} MB)</strong>，请选择文件处理方式：
+            </div>
+            <div class="space-y-2 font-semibold">
+              <button onclick="executeDeleteSession('smart_clean')" class="w-full text-left p-3 rounded-2xl bg-[var(--background)] border-2 border-[var(--success)] space-y-0.5">
+                <div class="text-[var(--success)]">✅ 智能清理（推荐）· 释放 ${st.residualMb} MB 残留</div>
+                <div class="text-[11px] font-normal text-[var(--muted-foreground)]">销毁编译/截屏过程缓存，将已签名的正式 APK 与文档安全保留至归档仓</div>
+              </button>
+              <button onclick="executeDeleteSession('shred_all')" class="w-full text-left p-3 rounded-2xl bg-[var(--background)] border border-[var(--error)] space-y-0.5">
+                <div class="text-[var(--error)]">🔥 连带彻底粉碎整个会话沙盒 · 释放全部 ${st.totalMb} MB</div>
+                <div class="text-[11px] font-normal text-[var(--muted-foreground)]">连同对话记录、过程残留及全部产物一并从磁盘不可逆粉碎</div>
+              </button>
+              <button onclick="executeDeleteSession('keep_all_files')" class="w-full text-left p-2.5 rounded-2xl bg-[var(--background)] border border-[var(--border)]">
+                <div>仅删除对话记录（原目录文件全部保留，后续可在孤儿扫描器清理）</div>
+              </button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      // 新增核心 4：会话专属角色预设与 System Prompt 覆盖抽屉
+      if (type === 'persona_sheet') {
+        const sess = getActiveSession();
+        box.innerHTML = `
+          <div class="bg-[var(--card)] border-t-2 border-[var(--primary)] rounded-t-3xl p-4 space-y-3 text-xs">
+            <div class="flex justify-between items-center"><span class="text-sm font-bold">🎭 切换本会话专属角色预设与 System 指令</span><button onclick="closeModal()">✕</button></div>
+            <div class="space-y-2">
+              ${state.personas.map(p => `
+                <div onclick="getActiveSession().personaId='${p.id}'; closeModal(); showToast('🎭 本会话角色已切换为：' + '${p.name}'); renderAll()" class="cursor-pointer p-3 rounded-2xl border space-y-1 ${sess.personaId===p.id?'bg-[var(--background)] border-[var(--primary)]':'bg-[var(--background)]/60 border-[var(--card-border)]'}">
+                  <div class="font-bold flex justify-between"><span>${p.name}</span><span class="font-mono text-[var(--success)]">${sess.personaId===p.id?'● 当前生效':'选用'}</span></div>
+                  <div class="text-[11px] text-[var(--muted-foreground)] leading-relaxed">${p.prompt}</div>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (type === 'quick_model_picker') {
+        const pinned = state.models.filter(m => m.enabled);
+        box.innerHTML = `
+          <div class="bg-[var(--card)] border-t-2 border-[var(--primary)] rounded-t-3xl p-4 space-y-3 max-h-[78%] overflow-y-auto text-xs">
+            <div class="flex justify-between items-center"><span class="text-sm font-bold">切换当前会话主模型</span><button onclick="closeModal()" class="px-2 py-1 rounded bg-[var(--background)]">✕</button></div>
+            <div class="space-y-2">
+              ${pinned.map(m => `
+                <div onclick="state.activeChatModelId='${m.id}'; closeModal(); renderAll()" class="cursor-pointer p-3 rounded-2xl border flex items-center justify-between ${state.activeChatModelId===m.id?'bg-[var(--background)] border-[var(--primary)]':'bg-[var(--background)]/60 border-[var(--card-border)]'}">
+                  <div>
+                    <div class="font-bold">${m.starred ? '⭐ ' : ''}${m.name}</div>
+                    <div class="font-mono text-[11px] text-[var(--muted-foreground)]">${m.provider} · ${m.ctx} · 倍率${m.rate} ${m.vision?'· 👁️视觉':''}</div>
+                  </div>
+                  <span class="font-mono text-[var(--success)]">${state.activeChatModelId===m.id ? '● 当前' : '切换'}</span>
+                </div>
+              `).join('')}
+            </div>
+            <button onclick="closeModal(); navigateTab('vault'); setVaultSub('router')" class="w-full py-2.5 rounded-xl bg-[var(--sidebar)] border border-[var(--border)] font-bold text-[var(--primary)]">
+              ⚙️ 配置 6 角色路由 (含压缩专职低成本模型) ❯
+            </button>
+          </div>
+        `;
+        return;
+      }
+
+      if (type === 'virtual_cockpit') {
+        const isIntercept = state.virtualScreenStatus === 'password_intercept';
+        box.innerHTML = `
+          <div class="bg-[var(--card)] border-t-2 ${isIntercept?'border-[var(--warning)]':'border-[var(--success)]'} rounded-t-3xl p-4 space-y-3 h-[88%] flex flex-col justify-between text-xs">
+            <div class="flex items-center justify-between">
+              <div>
+                <div class="font-bold text-sm ${isIntercept?'text-[var(--warning)]':'text-[var(--success)]'}">
+                  ${isIntercept ? '🔐 虚拟副屏 #2 · 等待您本人输入验证口令' : '📲 幻影后台虚拟副屏 #2 全屏控制台'}
+                </div>
+                <div class="font-mono text-[11px] text-[var(--muted-foreground)]">1080×2400 离屏渲染 · 帧缓冲上限 50MB 环形覆盖</div>
+              </div>
+              <button onclick="closeModal()" class="px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--border)]">缩回小窗↙</button>
+            </div>
+
+            <div class="flex-1 rounded-2xl bg-[var(--sidebar)] border border-[var(--card-border)] p-4 flex flex-col justify-between">
+              ${isIntercept ? `
+                <div class="p-2.5 rounded-xl bg-[var(--background)] border border-[var(--warning)] text-[var(--warning)] font-semibold">
+                  🛡️ 隐私保护已激活：人工输入口令期间 AI 视觉截屏流已硬件级切断，绝不留存任何口令截屏残留！
+                </div>
+                <div class="text-center space-y-3 my-auto">
+                  <div class="font-bold text-sm">请输入 6 位账单导出安全码 (${state.pinEntered}/6)</div>
+                  <div class="grid grid-cols-6 gap-2 max-w-[240px] mx-auto font-mono text-sm font-bold">
+                    ${[0,1,2,3,4,5].map(i => `<span class="py-2 rounded-xl bg-[var(--card)] border ${i<state.pinEntered?'border-[var(--primary)] text-[var(--primary)]':'border-[var(--border)]'}">${i<state.pinEntered?'●':'·'}</span>`).join('')}
+                  </div>
+                  <div class="grid grid-cols-3 gap-2 max-w-[220px] mx-auto pt-2 font-mono text-sm">
+                    ${[1,2,3,4,5,6,7,8,9].map(n => `<button onclick="tapVirtualPin()" class="py-2 rounded-xl bg-[var(--card)] border border-[var(--border)] active:bg-[var(--primary)] font-bold">${n}</button>`).join('')}
+                  </div>
+                </div>
+                <button onclick="finishPinAndReturnToAi()" class="w-full py-2.5 rounded-xl bg-[var(--success)] text-black font-bold">▶ 验证完成，交还 AI 在后台继续执行</button>
+              ` : `
+                <div class="flex justify-between font-mono text-[11px] text-[var(--muted-foreground)]">
+                  <span>目标窗口: ${state.virtualTargetApp}</span>
+                  <span class="text-[var(--success)]">CrashProbe: 0 异常</span>
+                </div>
+                <div class="space-y-2 my-auto">
+                  <div class="p-2.5 rounded-xl bg-[var(--card)] border border-[var(--success)] flex justify-between"><span>[#1] 账单周期：2026年10月</span><span class="text-[var(--success)] font-mono">✓</span></div>
+                  <div class="p-2.5 rounded-xl bg-[var(--card)] border border-[var(--success)] flex justify-between"><span>[#4] 格式：Excel 明细表 (.xlsx)</span><span class="text-[var(--success)] font-mono">✓</span></div>
+                  <div class="p-3 rounded-xl bg-[var(--card)] border-2 border-[var(--warning)] flex justify-between items-center font-bold text-[var(--warning)]">
+                    <span>◉ AI 正在点击 [#7] 下一步导出</span>
+                    <span class="w-2.5 h-2.5 rounded-full bg-[var(--warning)] relative ripple-dot"></span>
+                  </div>
+                </div>
+                <div class="grid grid-cols-3 gap-2 font-semibold">
+                  <button onclick="triggerPasswordIntercept()" class="py-2 rounded-xl bg-[var(--warning)] text-black font-bold">模拟遇密码框</button>
+                  <button onclick="recordNewSkillFromVirtual(); closeModal()" class="py-2 rounded-xl bg-[var(--card)] border border-[var(--border)]">💎 录为SKILL</button>
+                  <button onclick="closeModal(); triggerDesktopSimulation()" class="py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)]">切桌面看悬浮</button>
+                </div>
+              `}
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (type === 'task_queue') {
+        box.innerHTML = `
+          <div class="bg-[var(--card)] border-t-2 border-[var(--primary)] rounded-t-3xl p-4 space-y-3 text-xs">
+            <div class="flex justify-between items-center"><span class="text-sm font-bold">⚡ 全局后台并发队列与熔断监控 (3)</span><button onclick="closeModal()" class="px-2 py-1 rounded bg-[var(--background)]">✕</button></div>
+            <div class="space-y-2">
+              <div onclick="closeModal(); openModal('virtual_cockpit')" class="cursor-pointer p-3 rounded-2xl bg-[var(--background)] border border-[var(--success)] flex justify-between items-center">
+                <div><div class="font-bold">📱 [虚拟副屏 #2] 微信账单自动化导出</div><div class="font-mono text-[10px] text-[var(--muted-foreground)]">模型: ${state.roleRouting.virtualGui} · 预算护栏 1.2K/${state.loopGuardrails.maxTaskBudgetK}K</div></div>
+                <span class="text-[var(--success)] font-mono font-bold">透视 ❯</span>
+              </div>
+              <div onclick="closeModal(); openBrowserOverlay(false)" class="cursor-pointer p-3 rounded-2xl bg-[var(--background)] border border-[var(--primary)] flex justify-between items-center">
+                <div><div class="font-bold">🌐 [内置AI浏览器] 3 标签页并发抓取</div><div class="font-mono text-[10px] text-[var(--muted-foreground)]">模型: ${state.roleRouting.webResearch} · Cache 命中 68%</div></div>
+                <span class="text-[var(--primary)] font-mono font-bold">查看 ❯</span>
+              </div>
+              <div onclick="closeModal(); openModal('session_files')" class="cursor-pointer p-3 rounded-2xl bg-[var(--background)] border border-[var(--card-border)] flex justify-between items-center">
+                <div><div class="font-bold">🧹 [沙盒生命周期守护] 自动卸载与残留监控</div><div class="font-mono text-[10px] text-[var(--muted-foreground)]">&gt;${state.contextConfig.offloadLargeToolKb}KB 自动落盘已激活</div></div>
+                <span class="text-[var(--warning)] font-mono font-bold">沙盒 ❯</span>
+              </div>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (type === 'sequencer_sheet') {
+        box.innerHTML = `
+          <div class="bg-[var(--card)] border-t-2 border-[var(--primary)] rounded-t-3xl p-4 space-y-3 max-h-[82%] overflow-y-auto text-xs">
+            <div class="flex justify-between items-center">
+              <div>
+                <div class="text-sm font-bold">≋ 多智能体并行时序透视镜</div>
+                <div class="font-mono text-[11px] text-[var(--muted-foreground)]">无死板步数上限 · 预算熔断护栏 ${state.loopGuardrails.maxTaskBudgetK}K 守护中</div>
+              </div>
+              <button onclick="closeModal()" class="px-2.5 py-1 rounded-lg bg-[var(--background)]">收起</button>
+            </div>
+            <div class="space-y-2 font-mono">
+              <div class="p-3 rounded-2xl bg-[var(--background)] border border-[var(--card-border)]"><div class="flex justify-between text-[var(--primary)] font-bold"><span>TRK.01 // ORCHESTRATOR (${state.roleRouting.orchestrator})</span><span>420ms ✓</span></div><div class="text-[var(--muted-foreground)] mt-1">拆解任务 DAG 并检索 L2 架构规范记忆。</div></div>
+              <div class="p-3 rounded-2xl bg-[var(--background)] border border-[var(--success)]"><div class="flex justify-between text-[var(--success)] font-bold"><span>TRK.02 // APK-BUILDER (${state.roleRouting.apkCoder})</span><span>538ms ✓</span></div><div class="text-[var(--muted-foreground)] mt-1">AXML 编码 → 探针注入 → ECJ → D8 → 16KB 对齐 V3 签名。</div></div>
+              <div class="p-3 rounded-2xl bg-[var(--background)] border border-[var(--warning)]"><div class="flex justify-between text-[var(--warning)] font-bold"><span>TRK.03 // VIRTUAL-GUI (${state.roleRouting.virtualGui})</span><span>2150ms ✓</span></div><div class="text-[var(--muted-foreground)] mt-1">虚拟屏#2静默装机 → SoM 识别连续点击验收 → 0 崩溃。</div></div>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (type === 'add_provider') {
+        box.innerHTML = `
+          <div class="bg-[var(--card)] border-t-2 border-[var(--primary)] rounded-t-3xl p-4 space-y-3 text-xs">
+            <div class="flex justify-between items-center"><span class="text-sm font-bold">＋ 添加自定义模型服务商</span><button onclick="closeModal()">✕</button></div>
+            <input id="new-prov-name" placeholder="服务商名称 (如 SiliconFlow / vLLM)" class="w-full p-2.5 rounded-xl bg-[var(--background)] border border-[var(--border)] outline-none" />
+            <input id="new-prov-url" placeholder="Base URL (如 https://api.siliconflow.cn/v1)" class="w-full p-2.5 rounded-xl bg-[var(--background)] border border-[var(--border)] font-mono outline-none" />
+            <input id="new-prov-key" type="password" placeholder="API Key (Android Keystore 硬件加密存储)" class="w-full p-2.5 rounded-xl bg-[var(--background)] border border-[var(--border)] font-mono outline-none" />
+            <button onclick="saveCustomProvider()" class="w-full py-2.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] font-bold">⚡ 验证连通性并拉取 /models</button>
+          </div>
+        `;
+        return;
+      }
+
+      if (type === 'onboarding') {
+        box.innerHTML = `
+          <div class="bg-[var(--card)] border-t-2 border-[var(--primary)] rounded-t-3xl p-5 space-y-3.5 h-[86%] flex flex-col justify-between text-xs">
+            <div class="space-y-2.5">
+              <div class="font-mono text-[var(--primary)] font-bold">ONBOARDING // V4.0 商业全生命周期就绪向导</div>
+              <div class="text-base font-bold">掌上智造 PocketForge 已全面就绪</div>
+              <div class="p-2.5 rounded-2xl bg-[var(--background)] border border-[var(--success)]"><div class="font-bold text-[var(--success)]">1 · 模型 /models 动态拉取与 6 角色路由</div><div class="text-[var(--muted-foreground)]">主控、编码、视觉、深研、压缩摘要、向量各自绑定最优模型。</div></div>
+              <div class="p-2.5 rounded-2xl bg-[var(--background)] border border-[var(--success)]"><div class="font-bold text-[var(--success)]">2 · 零抢屏虚拟副屏 & 多标签协同浏览器</div><div class="text-[var(--muted-foreground)]">后台离屏静默运行，遇密码/登录墙安全断流无缝交由人工接管。</div></div>
+              <div class="p-2.5 rounded-2xl bg-[var(--background)] border border-[var(--primary)]"><div class="font-bold text-[var(--primary)]">3 · 上下文无损压缩 & 会话沙盒残留自动 GC</div><div class="text-[var(--muted-foreground)]">实时水位监控、超长日志自动落盘、会话删除三选一沙盒联动清理。</div></div>
+            </div>
+            <button onclick="closeModal()" class="w-full py-3 rounded-2xl bg-[var(--primary)] text-[var(--primary-foreground)] font-bold text-sm">开始智造 ✦</button>
+          </div>
+        `;
+      }
+    };
+
+    window.openModelTuneModal = function(idx) {
+      const m = state.models[idx];
+      const box = document.getElementById('modal-container');
+      box.classList.remove('hidden');
+      box.innerHTML = `
+        <div class="bg-[var(--card)] border-t-2 border-[var(--primary)] rounded-t-3xl p-4 space-y-3 text-xs">
+          <div class="flex justify-between items-center"><span class="text-sm font-bold">⚙️ 单模型参数：${m.name}</span><button onclick="closeModal()">✕</button></div>
+          <div class="font-mono text-[var(--muted-foreground)]">ID: ${m.id} · 最大上下文: ${m.ctx} · 计费倍率: ${m.rate}</div>
+          <div class="grid grid-cols-3 gap-2">
+            ${['low', 'high', 'max'].map(ef => `<button onclick="state.models[${idx}].effort='${ef}'; openModelTuneModal(${idx}); renderAll()" class="py-1.5 rounded-xl font-mono border ${m.effort===ef?'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-bold':'bg-[var(--background)] border-[var(--border)]'}">思考:${ef.toUpperCase()}</button>`).join('')}
+          </div>
+          <button onclick="state.activeChatModelId='${m.id}'; state.models[${idx}].enabled=true; closeModal(); showToast('✓ 已将 ' + '${m.name}' + ' 设为当前主模型'); renderAll()" class="w-full py-2.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] font-bold">设为当前活跃模型</button>
+        </div>
+      `;
+    };
+
+    window.saveCustomProvider = function() {
+      const name = document.getElementById('new-prov-name')?.value.trim() || 'SiliconFlow 硅基流动';
+      const url = document.getElementById('new-prov-url')?.value.trim() || 'https://api.siliconflow.cn/v1';
+      state.providers.unshift({ id: 'custom_' + Date.now(), name, url, status: 'connected', ttft: '195ms', keyMask: 'sk_live_••••••89A', count: 4 });
+      closeModal();
+      showToast(`✓ 已接入 ${name} 并同步可用模型列表！`);
+      renderAll();
+    };
+
+    window.tapVirtualPin = function() {
+      state.pinEntered = Math.min(6, state.pinEntered + 1);
+      if (state.pinEntered === 6) finishPinAndReturnToAi();
+      else openModal('virtual_cockpit');
+    };
+
+    window.finishPinAndReturnToAi = function() {
+      state.virtualScreenStatus = 'running';
+      state.virtualStepText = '口令通过 · 正在保存账单.xlsx';
+      closeModal();
+      showToast('✓ 口令已在虚拟副屏安全验证，AI 已恢复后台导出！');
+      renderAll();
+    };
+
+    window.getFileTypeEmoji = function(name) {
+      const ext = (name.split('.').pop() || '').toLowerCase();
+      if (ext === 'pdf') return '📕[PDF]';
+      if (ext === 'docx' || ext === 'doc') return '📘[Word]';
+      if (ext === 'xlsx' || ext === 'csv') return '📗[Excel]';
+      if (['png','jpg','jpeg','webp'].includes(ext)) return '🖼️[图片]';
+      if (['mp4','mkv','mov'].includes(ext)) return '🎬[视频]';
+      if (ext === 'apk') return '📱[APK]';
+      return '📝[文本]';
+    };
+
+    state.viewerState = { fileName: '', pdfPage: 1, zoom: 1, playing: true, ocrShown: false };
+
+    window.openUniversalFileViewer = function(fileName) {
+      state.viewerState = { fileName, pdfPage: 1, zoom: 1, playing: true, ocrShown: false };
+      renderUniversalViewerModal();
+    };
+
+    window.renderUniversalViewerModal = function() {
+      const v = state.viewerState;
+      const fn = v.fileName || 'PocketForge_Architecture_2026.pdf';
+      const ext = (fn.split('.').pop() || '').toLowerCase();
+      const box = document.getElementById('modal-container');
+      box.classList.remove('hidden');
+
+      let bodyHtml = '';
+      if (ext === 'pdf') {
+        bodyHtml = `
+          <div class="flex items-center justify-between font-mono text-[11px]">
+            <button onclick="state.viewerState.pdfPage=Math.max(1,state.viewerState.pdfPage-1); renderUniversalViewerModal()" class="px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--border)]">◀ 上一页</button>
+            <span class="text-[var(--primary)] font-bold">PdfRenderer 原生渲染 · 第 ${v.pdfPage} / 2 页 (${v.zoom}x)</span>
+            <button onclick="state.viewerState.pdfPage=Math.min(2,state.viewerState.pdfPage+1); renderUniversalViewerModal()" class="px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--border)]">下一页 ▶</button>
+          </div>
+          <div class="flex-1 rounded-2xl bg-[var(--sidebar)] border border-[var(--card-border)] p-4 overflow-auto flex items-center justify-center">
+            <div style="transform: scale(${v.zoom}); transform-origin: top center;" class="w-full p-4 rounded-xl bg-[var(--card)] border border-[var(--border)] space-y-2.5 transition">
+              <div class="text-sm font-bold text-[var(--primary)]">${v.pdfPage === 1 ? '掌上智造 V4 · 纯端侧智能体架构白皮书 (P.1)' : '二、双级沙盒 GC 与无损上下文压缩基准 (P.2)'}</div>
+              <p class="text-[var(--muted-foreground)] leading-relaxed">${v.pdfPage === 1 ? '1. 离屏 VirtualDisplay #2 零抢屏手机操控机制，口令态硬件级断流防窥。\n2. 实时 /models 拉取能力解析与 6 角色专职模型路由。' : '3. 超 8KB 工具输出自动落盘隔离，里程碑摘要归档 L2 混合记忆库。\n4. 正式产物与过程编译缓存物理分仓管理。'}</p>
+              <div class="pt-2 border-t border-[var(--card-border)] flex justify-between font-mono text-[10px] text-[var(--muted-foreground)]"><span>ANDROID NATIVE PDFRENDERER</span><span>PAGE ${v.pdfPage}/2</span></div>
+            </div>
+          </div>
+          <div class="flex justify-center gap-2 font-mono">
+            ${[1, 1.25, 1.5].map(z => `<button onclick="state.viewerState.zoom=${z}; renderUniversalViewerModal()" class="px-2.5 py-1 rounded-lg border ${v.zoom===z?'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]':'bg-[var(--background)] border-[var(--border)]'}">${z}x 缩放</button>`).join('')}
+          </div>
+        `;
+      } else if (ext === 'xlsx' || ext === 'csv') {
+        const rows = [
+          ['#', '专职角色槽', '绑定模型', '上下文窗口', '倍率', 'TTFT延迟'],
+          ['1', '主控规划大脑', 'DeepSeek V4.1 Flash', '1000K', '1.0x', '238ms'],
+          ['2', '端侧工程编码', 'Kimi K3.1 Pro', '256K', '1.5x', '310ms'],
+          ['3', '虚拟屏视觉领航', 'Claude Haiku 5.5', '200K', '0.5x', '190ms'],
+          ['4', '上下文压缩专员', 'GLM-5.3 Flash', '256K', '0.2x', '145ms']
+        ];
+        bodyHtml = `
+          <div class="font-mono text-[11px] text-[var(--success)] font-bold">📗 原生冻结表头电子表格查看器 (支持横向/纵向双向滚动)：</div>
+          <div class="flex-1 rounded-2xl bg-[var(--sidebar)] border border-[var(--success)]/50 overflow-auto">
+            <div class="min-w-[520px]">
+              ${rows.map((r, rIdx) => `
+                <div class="grid grid-cols-6 gap-2 px-3 py-2 border-b border-[var(--card-border)] ${rIdx===0?'bg-[var(--card)] font-bold text-[var(--success)] sticky top-0':'text-[var(--foreground)]'}">
+                  ${r.map(c => `<span class="truncate font-mono text-[11px]">${c}</span>`).join('')}
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        `;
+      } else if (['png','jpg','jpeg','webp'].includes(ext)) {
+        bodyHtml = `
+          <div class="flex items-center justify-between">
+            <span class="font-mono text-[11px] text-[var(--muted-foreground)]">960×540 px · 双指无极缩放灯箱 (${v.zoom}x)</span>
+            <button onclick="state.viewerState.ocrShown=true; renderUniversalViewerModal()" class="px-2.5 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-bold">🔍 离线提取图中文字</button>
+          </div>
+          <div class="flex-1 rounded-2xl bg-[var(--sidebar)] border border-[var(--card-border)] p-4 overflow-auto flex items-center justify-center">
+            <div style="transform: scale(${v.zoom})" class="p-5 rounded-2xl bg-[var(--card)] border-2 border-[var(--primary)] text-center space-y-2 transition">
+              <div class="font-mono text-sm font-bold text-[var(--primary)]">POCKETFORGE STUDIO POSTER</div>
+              <div class="text-xs text-[var(--success)]">On-Device APK · VirtualDisplay · Multi-Format Viewer</div>
+              <div class="font-mono text-[11px] text-[var(--muted-foreground)]">电子凭证号：PF-2026-88901</div>
+            </div>
+          </div>
+          ${v.ocrShown ? `<div class="p-2.5 rounded-xl bg-[var(--background)] border border-[var(--success)] font-mono text-[11px] text-[var(--success)]">🔍 ML Kit 离线 OCR 识别结果：POCKETFORGE STUDIO POSTER · 电子凭证号 PF-2026-88901</div>` : ''}
+          <div class="flex justify-center gap-2 font-mono">
+            ${[1, 1.5, 2].map(z => `<button onclick="state.viewerState.zoom=${z}; renderUniversalViewerModal()" class="px-2.5 py-1 rounded-lg border ${v.zoom===z?'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]':'bg-[var(--background)] border-[var(--border)]'}">${z}x</button>`).join('')}
+          </div>
+        `;
+      } else if (['mp4','mkv','mov'].includes(ext)) {
+        bodyHtml = `
+          <div class="flex items-center justify-between font-mono text-[11px]">
+            <span class="text-[var(--success)]">🎬 Media3 硬件解码播放器 · 1080P 60fps</span>
+            <button onclick="state.viewerState.playing=!state.viewerState.playing; renderUniversalViewerModal()" class="px-2.5 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-bold">${v.playing ? '⏸ 暂停' : '▶ 播放'}</button>
+          </div>
+          <div class="flex-1 rounded-2xl bg-[var(--sidebar)] border-2 border-[var(--primary)] p-4 flex flex-col justify-between relative overflow-hidden">
+            ${v.playing ? '<div class="ai-scan-line"></div>' : ''}
+            <div class="font-mono text-[11px] text-[var(--muted-foreground)]">REC ● VirtualScreen_Highlight_Demo.mp4</div>
+            <div class="my-auto text-center space-y-2">
+              <div class="text-base font-bold">${v.playing ? '▶ 正在播放后台虚拟副屏自动化实况成片' : '⏸ 视频已暂停 (可逐帧查看)'}</div>
+              <div class="inline-block px-3 py-1 rounded bg-[var(--card)] border border-[var(--success)] font-mono text-xs text-[var(--success)]">烧录字幕：PocketForge 零抢屏闭环验收通过</div>
+            </div>
+            <div class="space-y-1">
+              <div class="h-1.5 rounded-full bg-[var(--card)] overflow-hidden"><div class="h-full bg-[var(--primary)] w-2/3"></div></div>
+              <div class="flex justify-between font-mono text-[10px] text-[var(--muted-foreground)]"><span>00:08.4</span><span>00:12.5</span></div>
+            </div>
+          </div>
+        `;
+      } else {
+        bodyHtml = `
+          <div class="flex-1 rounded-2xl bg-[var(--sidebar)] border border-[var(--card-border)] p-4 overflow-y-auto space-y-2 leading-relaxed">
+            <div class="text-sm font-bold text-[var(--primary)]">📘 原生富文本 / 代码排版预览：${fn}</div>
+            <p class="text-[var(--muted-foreground)]">支持在应用内直接解析 Word (.docx)、Markdown、发版说明与超长编译日志，无需跳转第三方软件即可全文阅读与复制。</p>
+          </div>
+        `;
+      }
+
+      const quickSamples = ['PocketForge_Architecture_2026.pdf', 'Agent_Model_Benchmark_2026.xlsx', 'PocketForge_Studio_Poster.png', 'VirtualScreen_Highlight_Demo.mp4', 'agent_architecture_2026.docx'];
+      box.innerHTML = `
+        <div class="bg-[var(--card)] border-t-2 border-[var(--primary)] rounded-t-3xl p-4 space-y-2.5 h-[90%] flex flex-col justify-between text-xs">
+          <div class="flex items-center justify-between gap-2">
+            <button onclick="closeModal()" class="px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--border)] shrink-0">← 关闭</button>
+            <span class="font-mono font-bold truncate">${getFileTypeEmoji(fn)} ${fn}</span>
+            <button onclick="showToast('↗ 已通过 FileProvider 调起系统外部应用打开 ' + '${fn}')" class="px-2 py-1 rounded-lg bg-[var(--background)] border border-[var(--border)] shrink-0">↗外部打开</button>
+          </div>
+
+          <!-- 顶部一键切换不同文件类型体验原生查看器 -->
+          <div class="flex gap-1 overflow-x-auto pb-0.5 font-mono text-[10px]">
+            ${quickSamples.map(s => `<button onclick="openUniversalFileViewer('${s}')" class="px-2 py-1 rounded-lg border whitespace-nowrap ${s===fn?'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-bold':'bg-[var(--background)] border-[var(--border)] text-[var(--muted-foreground)]'}">${getFileTypeEmoji(s)}</button>`).join('')}
+          </div>
+
+          ${bodyHtml}
+
+          <div class="grid grid-cols-2 gap-2 font-bold">
+            <button onclick="showToast('📤 已拉起系统分享面板：' + '${fn}')" class="py-2.5 rounded-xl bg-[var(--background)] border border-[var(--border)]">📤 系统分享</button>
+            <button onclick="showToast('💾 已通过 MediaStore 存至系统相册/Download：' + '${fn}')" class="py-2.5 rounded-xl bg-[var(--success)] text-black">💾 存至相册 / Download</button>
+          </div>
+        </div>
+      `;
+    };
+
+    // ==================== 内置多标签 AI 协同浏览器 ====================
+    window.openBrowserOverlay = function(jumpToLoginTab) {
+      if (jumpToLoginTab) state.browserActiveTab = 0;
+      const box = document.getElementById('modal-container');
+      box.classList.remove('hidden');
+      const cur = state.browserTabs[state.browserActiveTab];
+      box.innerHTML = `
+        <div class="bg-[var(--card)] border-t-2 border-[var(--primary)] rounded-t-3xl p-3.5 space-y-2.5 h-[90%] flex flex-col justify-between text-xs">
+          <div class="flex items-center justify-between">
+            <span class="font-bold text-sm">🌐 内置多标签 AI 协同浏览器</span>
+            <button onclick="closeModal()" class="px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--border)]">缩回后台↙</button>
+          </div>
+          <div class="flex gap-1.5 overflow-x-auto pb-1">
+            ${state.browserTabs.map((t, idx) => `
+              <button onclick="state.browserActiveTab=${idx}; openBrowserOverlay(false)" class="px-2.5 py-1.5 rounded-xl border truncate max-w-[145px] ${idx===state.browserActiveTab?'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-bold':'bg-[var(--background)] border-[var(--border)] text-[var(--muted-foreground)]'}">${t.title}</button>
+            `).join('')}
+          </div>
+          <div class="px-3 py-1.5 rounded-xl bg-[var(--background)] border border-[var(--card-border)] flex items-center justify-between font-mono text-[11px]">
+            <span class="truncate">🔒 https://${cur.domain}</span>
+            <span class="${cur.needLogin?'text-[var(--warning)]':'text-[var(--success)]'}">${cur.needLogin ? '需人工接管登录' : '● AI DOM抽取中'}</span>
+          </div>
+          <div class="flex-1 rounded-2xl bg-[var(--sidebar)] border-2 ${cur.needLogin?'border-[var(--warning)]':'border-[var(--primary)]'} p-3.5 relative overflow-hidden flex flex-col justify-between">
+            ${cur.needLogin ? '' : '<div class="ai-scan-line"></div>'}
+            ${cur.needLogin ? `
+              <div class="my-auto text-center space-y-3">
+                <div class="text-sm font-bold text-[var(--warning)]">🔑 访问私有仓库遇到 GitHub 登录墙</div>
+                <p class="text-[var(--muted-foreground)] leading-relaxed">无需向大模型暴露密码！点击下方直接在内置浏览器亲自完成一次登录（支持 Passkey / 2FA），加密 Cookie 将存入保险箱供后续免密复用。</p>
+                <button onclick="completeGitHubBrowserLogin()" class="w-full py-2.5 rounded-xl bg-[var(--warning)] text-black font-bold">✋ 接管浏览器登录并持久化 Cookie</button>
+              </div>
+            ` : `
+              <div class="space-y-2">
+                <div class="font-mono text-[11px] text-[var(--primary)] font-bold">🟣 AI 视觉光标正在定位并净化提取正文（自动跳过原始冗余 DOM 防占上下文）：</div>
+                <div class="p-3 rounded-xl bg-[var(--card)] border border-[var(--primary)] space-y-1.5">
+                  <div class="font-bold">${cur.title}</div>
+                  <div class="text-[var(--muted-foreground)] leading-relaxed">${cur.snippet}</div>
+                </div>
+              </div>
+              <div class="font-mono text-[11px] text-[var(--success)]">✓ 原始网页缓存已受沙盒 GC 管控</div>
+            `}
+          </div>
+          <div class="grid grid-cols-3 gap-1.5 font-bold">
+            <button onclick="closeModal(); openSubScreen('doc_reader'); showToast('✨ 已送入深研阅读与导出台！')" class="py-2 rounded-xl bg-[var(--background)] border border-[var(--border)]">📑 汇总写Word</button>
+            <button onclick="state.knowledgeFacts.unshift({s:'浏览器抽取', p:'核心规范', o: '${cur.title}', active:true, time:'刚刚'}); closeModal(); navigateTab('memory'); showToast('🧠 已写入 L2 时序知识图谱！')" class="py-2 rounded-xl bg-[var(--background)] border border-[var(--border)]">🧠 存入记忆</button>
+            <button onclick="recordNewSkillFromVirtual(); closeModal()" class="py-2 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)]">💎 录为SOP</button>
+          </div>
+        </div>
+      `;
+    };
+
+    window.completeGitHubBrowserLogin = function() {
+      state.browserTabs[0].needLogin = false;
+      state.browserTabs[0].title = '🟢 私有仓 PR #48';
+      if (!state.savedCookies.includes('github.com')) state.savedCookies.unshift('github.com');
+      openBrowserOverlay(false);
+      showToast('✓ github.com 登录态已加密持久化，AI 已自动继续抓取私有 PR！');
+    };
+
+    // ==================== 记忆引力星图 Canvas 渲染（完全读取主题 CSS 变量，零硬编码色值） ====================
+    function drawMemoryConstellation() {
+      const c = document.getElementById('memoryCanvas');
+      if (!c) return;
+      const ctx = c.getContext('2d');
+      const cs = getComputedStyle(document.documentElement);
+      const bg = cs.getPropertyValue('--sidebar').trim() || '#0b0f19';
+      const fg = cs.getPropertyValue('--foreground').trim() || '#f8fafc';
+      const pri = cs.getPropertyValue('--primary').trim() || '#6366f1';
+      const suc = cs.getPropertyValue('--success').trim() || '#10b981';
+      const warn = cs.getPropertyValue('--warning').trim() || '#f59e0b';
+      const borderCol = cs.getPropertyValue('--border').trim() || '#334155';
+
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, c.width, c.height);
+
+      const cx = c.width / 2, cy = c.height / 2;
+      const nodes = [
+        { x: cx, y: cy, r: 17, label: 'USER L0', col: pri, inject: '结合我的核心开发与清理规范' },
+        { x: cx - 108, y: cy - 52, r: 12, label: '6角色路由', col: suc, inject: '使用 6 角色路由与低成本压缩槽' },
+        { x: cx + 110, y: cy - 48, r: 12, label: '虚拟屏零抢屏', col: pri, inject: '放入后台虚拟副屏静默执行' },
+        { x: cx - 100, y: cy + 56, r: 12, label: '里程碑归档池', col: warn, inject: '调取已归档的会话压缩里程碑记忆' },
+        { x: cx + 102, y: cy + 54, r: 12, label: '沙盒自动GC', col: suc, inject: '签名完成后自动清理编译中间残留' }
+      ];
+
+      nodes.slice(1).forEach(n => {
+        ctx.strokeStyle = borderCol;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(n.x, n.y);
+        ctx.stroke();
+      });
+
+      nodes.forEach(n => {
+        ctx.fillStyle = n.col;
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = fg;
+        ctx.font = 'bold 10px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(n.label, n.x, n.y + n.r + 13);
+      });
+
+      c.onclick = (ev) => {
+        const rect = c.getBoundingClientRect();
+        const mx = (ev.clientX - rect.left) * (c.width / rect.width);
+        const my = (ev.clientY - rect.top) * (c.height / rect.height);
+        const hit = nodes.find(n => Math.hypot(mx - n.x, my - n.y) < n.r + 14);
+        if (hit) {
+          state.activeTab = 'stage';
+          state.subScreen = null;
+          renderAll();
+          const inp = document.getElementById('chat-input');
+          if (inp) inp.value = `[注入记忆: ${hit.label}] ${hit.inject}：`;
+          showToast(`✨ 已将记忆节点「${hit.label}」注入当前会话输入框！`);
+        }
+      };
+    }
+
+    // ==================== 全局主渲染调度器 ====================
+    function renderAll() {
+      document.getElementById('vp-phone').className = state.viewport === 'phone'
+        ? 'px-2.5 py-1 rounded-lg text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]'
+        : 'px-2.5 py-1 rounded-lg text-xs bg-[var(--background)] border border-[var(--border)] text-[var(--muted-foreground)]';
+      document.getElementById('vp-tablet').className = state.viewport === 'tablet'
+        ? 'px-2.5 py-1 rounded-lg text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]'
+        : 'px-2.5 py-1 rounded-lg text-xs bg-[var(--background)] border border-[var(--border)] text-[var(--muted-foreground)]';
+
+      document.getElementById('header-session-count').textContent = state.sessions.filter(s => !s.archived).length;
+      const curModel = state.models.find(m => m.id === state.activeChatModelId) || state.models[0];
+      document.getElementById('header-active-model').textContent = curModel.name;
+      document.getElementById('header-model-caps').textContent = (curModel.vision ? '👁️' : '') + (curModel.reasoning ? '🧠' : '');
+
+      const isFullscreenSub = state.subScreen !== null;
+      document.getElementById('app-global-header').classList.toggle('hidden', isFullscreenSub);
+      document.getElementById('app-bottom-nav').classList.toggle('hidden', isFullscreenSub);
+
+      const navDefs = [
+        ['stage', '✦', '智造舞台'],
+        ['studio', '⌘', '造物与沙盒'],
+        ['memory', '◈', '记忆与MCP'],
+        ['vault', '⚙', '总控中心']
+      ];
+      navDefs.forEach(([k, ic, lb]) => {
+        const el = document.getElementById('nav-' + k);
+        const active = state.activeTab === k;
+        el.className = active
+          ? 'py-1.5 rounded-xl text-xs flex flex-col items-center gap-0.5 bg-[var(--card)] border border-[var(--primary)] text-[var(--primary)] font-bold transition glass-rim'
+          : 'py-1.5 rounded-xl text-xs flex flex-col items-center gap-0.5 text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition';
+        el.innerHTML = `<span class="font-mono text-sm leading-none">${ic}</span><span>${lb}</span>`;
+      });
+
+      const main = document.getElementById('main-router-view');
+      if (state.subScreen !== null) {
+        main.innerHTML = renderSubScreen();
+      } else if (state.activeTab === 'stage') {
+        main.innerHTML = renderStageTab();
+      } else if (state.activeTab === 'studio') {
+        main.innerHTML = renderStudioTab();
+      } else if (state.activeTab === 'memory') {
+        main.innerHTML = renderMemoryTab();
+        setTimeout(drawMemoryConstellation, 20);
+      } else {
+        main.innerHTML = renderVaultTab();
+      }
+
+      renderInAppVirtualPiP();
+      if (state.drawerOpen) renderLeftDrawer();
+    }
+
+    window.addEventListener('themechange', () => { if (state.activeTab === 'memory') drawMemoryConstellation(); });
+    renderAll();
+  </script>
+</body>
+</html>
+

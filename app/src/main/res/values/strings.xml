@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">掌上智造 PocketForge</string>
+    <string name="accessibility_service_label">掌上智造 GUI 视觉领航服务</string>
+</resources>

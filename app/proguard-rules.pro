@@ -1,0 +1,8 @@
+-keep class org.eclipse.jdt.** { *; }
+-keep class com.android.tools.r8.** { *; }
+-keep class com.android.apksig.** { *; }
+-keep class org.bouncycastle.** { *; }
+-dontwarn java.lang.management.**
+-dontwarn javax.lang.model.**
+-dontwarn javax.tools.**
+-dontwarn org.osgi.**

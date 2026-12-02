@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+    <application
+        android:name=".PocketForgeApplication"
+        android:allowBackup="true"
+        android:icon="@drawable/ic_launcher_pocketforge"
+        android:roundIcon="@drawable/ic_launcher_pocketforge"
+        android:label="@string/app_name"
+        android:largeHeap="true"
+        android:supportsRtl="true"
+        android:usesCleartextTraffic="true"
+        android:theme="@style/Theme.PocketForge">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Foreground Agent Execution Service -->
+        <service
+            android:name=".service.AgentForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Autonomous mobile software engineering, on-device APK compilation, and cross-app GUI assistance" />
+        </service>
+
+        <!-- Global Floating Overlay Capsule -->
+        <service
+            android:name="com.pocketforge.capabilities.guiautomator.FloatingCapsuleService"
+            android:exported="false" />
+
+        <!-- System Accessibility GUI Agent Service -->
+        <service
+            android:name="com.pocketforge.capabilities.guiautomator.PocketAccessibilityService"
+            android:exported="true"
+            android:label="@string/accessibility_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/pocket_accessibility_config" />
+        </service>
+
+        <!-- Closed-Loop Crash & Install Telemetry Receiver -->
+        <receiver
+            android:name=".service.TargetTelemetryReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.pocketforge.agent.ACTION_TARGET_CRASH" />
+                <action android:name="com.pocketforge.agent.ACTION_INSTALL_STATUS" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Wireless Debugging Notification Shade 6-Digit Pairing Receiver -->
+        <receiver
+            android:name="com.pocketforge.capabilities.guiautomator.WirelessAdbPairingReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.pocketforge.agent.ACTION_WIRELESS_ADB_PAIR" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Secure FileProvider for Opening & Sharing Generated Docs, Images, Videos & APKs -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <!-- Shizuku Binder Provider -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+    </application>
+
+</manifest>

@@ -1,0 +1,1223 @@
+package com.pocketforge.capabilities.guiautomator
+
+import android.annotation.SuppressLint
+import android.app.ActivityOptions
+import android.app.Presentation
+import android.content.ComponentCallbacks
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Base64
+import android.util.Log
+import android.view.ContextThemeWrapper
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import com.pocketforge.core.common.WorkspaceManager
+import com.pocketforge.core.llmgateway.ImageInlinePayload
+import dalvik.system.DexClassLoader
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+
+enum class VirtualPipMode {
+    MINI_WINDOW,
+    DOCKED_EDGE,
+    HIDDEN
+}
+
+/**
+ * Orientation policy for the off-screen VirtualDisplay.
+ * AUTO follows the target Activity's `android:screenOrientation`; PORTRAIT/LANDSCAPE are explicit overrides
+ * (useful for wide-designed apps that never declare an orientation, e.g. LumenForge).
+ */
+enum class VirtualScreenOrientation {
+    AUTO,
+    PORTRAIT,
+    LANDSCAPE
+}
+
+data class VirtualSomNode(
+    val markId: Int,
+    val typeName: String,
+    val text: String,
+    val clickable: Boolean,
+    val editable: Boolean,
+    val bounds: Rect
+)
+
+data class PhantomVirtualScreenState(
+    val displayId: Int = -1,
+    val isReady: Boolean = false,
+    val width: Int = 720,
+    val height: Int = 1440,
+    val orientationMode: VirtualScreenOrientation = VirtualScreenOrientation.AUTO,
+    val targetAppTitle: String = "离屏虚拟屏就绪",
+    val targetPackage: String = "",
+    val stepSubtitle: String = "点击下方按钮可在虚拟屏内直接运行端侧应用或网页",
+    val passwordPrivacyIntercepted: Boolean = false,
+    val enteredPinCount: Int = 0,
+    val pipMode: VirtualPipMode = VirtualPipMode.DOCKED_EDGE,
+    val activeSomMarks: List<String> = emptyList(),
+    val somNodes: List<VirtualSomNode> = emptyList(),
+    val actionHistory: List<String> = emptyList()
+)
+
+/**
+ * Real Off-Screen VirtualDisplay & Presentation Runtime Engine:
+ * - Creates a genuine Android `VirtualDisplay` (`VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY`, zero signature perm needed!)
+ * - Mounts a real off-screen `android.app.Presentation` window (720×1440) onto that `VirtualDisplay`
+ * - Executes newly compiled workspace APKs (`DexClassLoader` + `PocketForgeVirtualPreview`) AND off-screen `WebView`s
+ *   100% live off-screen WITHOUT requiring Root or hijacking physical Display #0!
+ * - Dispatches real `MotionEvent` taps/swipes and extracts live Set-of-Mark (`[#1]..[#N]`) coordinates.
+ */
+class PhantomVirtualDisplayEngine(
+    private val appContext: Context,
+    private val workspace: WorkspaceManager
+) {
+    private val handlerThread = HandlerThread("PocketForgePhantomVD").apply { start() }
+    private val bgHandler = Handler(handlerThread.looper)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var imageReader: ImageReader? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var presentation: Presentation? = null
+    private var rootStage: FrameLayout? = null
+    private var activeWebView: WebView? = null
+
+    @Volatile
+    private var externalActivityMode: Boolean = false
+
+    @Volatile
+    private var lastTargetApk: File? = null
+
+    @Volatile
+    private var hostLandscape: Boolean =
+        appContext.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    private val hostConfigCallbacks = object : ComponentCallbacks {
+        override fun onConfigurationChanged(newConfig: Configuration) {
+            hostLandscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+            Log.d("PhantomVD", "host config changed orientation=${newConfig.orientation} landscape=$hostLandscape")
+            if (_stateFlow.value.orientationMode == VirtualScreenOrientation.AUTO && virtualDisplay != null) {
+                applyAutoOrientation()
+            }
+        }
+
+        override fun onLowMemory() {}
+    }
+
+    private val displayWidth: Int get() = _stateFlow.value.width
+    private val displayHeight: Int get() = _stateFlow.value.height
+
+    companion object {
+        const val PORTRAIT_WIDTH = 720
+        const val PORTRAIT_HEIGHT = 1440
+        const val LANDSCAPE_WIDTH = 1440
+        const val LANDSCAPE_HEIGHT = 720
+        const val VIRTUAL_DISPLAY_DPI = 280
+    }
+
+    /**
+     * Optional hook wired by AppContainer so unbuilt workspace projects (e.g. FocusTimerPro)
+     * can be auto-compiled on demand when launched into the VirtualDisplay!
+     */
+    var onDemandProjectCompiler: (suspend (File) -> File?)? = null
+
+    private val _stateFlow = MutableStateFlow(PhantomVirtualScreenState())
+    val stateFlow: StateFlow<PhantomVirtualScreenState> = _stateFlow.asStateFlow()
+
+    private val _latestFrameFlow = MutableStateFlow<Bitmap?>(null)
+    val latestFrameFlow: StateFlow<Bitmap?> = _latestFrameFlow.asStateFlow()
+
+    init {
+        if (_stateFlow.value.orientationMode == VirtualScreenOrientation.AUTO && hostLandscape) {
+            _stateFlow.update { it.copy(width = LANDSCAPE_WIDTH, height = LANDSCAPE_HEIGHT) }
+        }
+        ensureVirtualDisplayInitialized()
+        runCatching { appContext.registerComponentCallbacks(hostConfigCallbacks) }
+    }
+
+    @Synchronized
+    fun ensureVirtualDisplayInitialized(): Int {
+        virtualDisplay?.display?.displayId?.let { if (it > 0) return it }
+        return runCatching {
+            val w = displayWidth
+            val h = displayHeight
+            Log.d(
+                "PhantomVD",
+                "ensureVirtualDisplay w=$w h=$h hostLandscape=$hostLandscape cfgOrientation=${appContext.resources.configuration.orientation}"
+            )
+            val reader = createImageReader(w, h)
+
+            val dm = appContext.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+            // IMPORTANT: Never use VIRTUAL_DISPLAY_FLAG_PUBLIC (requires signature permission CAPTURE_VIDEO_OUTPUT)!
+            val vd = runCatching {
+                dm.createVirtualDisplay(
+                    "PocketForgePhantomScreen",
+                    w,
+                    h,
+                    VIRTUAL_DISPLAY_DPI,
+                    reader.surface,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                )
+            }.recoverCatching {
+                dm.createVirtualDisplay("PocketForgePhantomScreen", w, h, VIRTUAL_DISPLAY_DPI, reader.surface, 0)
+            }.getOrNull()
+
+            imageReader = reader
+            virtualDisplay = vd
+            val id = vd?.display?.displayId ?: -1
+            _stateFlow.update {
+                it.copy(
+                    displayId = id,
+                    isReady = id > 0,
+                    width = w,
+                    height = h,
+                    stepSubtitle = if (id > 0) "真实离屏通道 #$id 已挂载 ($w×$h)" else "虚拟显示通道创建受限"
+                )
+            }
+            if (vd != null && id > 0) {
+                mountPresentationOnMainThread(vd)
+            }
+            id
+        }.getOrElse { e ->
+            _stateFlow.update { s ->
+                s.copy(displayId = -1, isReady = false, stepSubtitle = "虚拟屏初始化失败: ${e.message}")
+            }
+            -1
+        }
+    }
+
+    private fun createImageReader(w: Int, h: Int): ImageReader {
+        val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
+        reader.setOnImageAvailableListener({ ir ->
+            val img = runCatching { ir.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+            try {
+                if (!_stateFlow.value.passwordPrivacyIntercepted) {
+                    val plane = img.planes.firstOrNull()
+                    if (plane != null) {
+                        val buf = plane.buffer
+                        buf.rewind()
+                        val pixelStride = plane.pixelStride
+                        val rowStride = plane.rowStride
+                        val rowPadding = rowStride - pixelStride * w
+                        val bmp = Bitmap.createBitmap(
+                            w + rowPadding / pixelStride,
+                            h,
+                            Bitmap.Config.ARGB_8888
+                        )
+                        bmp.copyPixelsFromBuffer(buf)
+                        val cropped = if (bmp.width != w) {
+                            Bitmap.createBitmap(bmp, 0, 0, w, h).also { bmp.recycle() }
+                        } else bmp
+                        _latestFrameFlow.value = cropped
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                img.close()
+            }
+        }, bgHandler)
+        return reader
+    }
+
+    private fun mountPresentationOnMainThread(vd: VirtualDisplay) {
+        mainHandler.post {
+            ensurePresentationMountedSync(vd)
+        }
+    }
+
+    private fun ensurePresentationMountedSync(vd: VirtualDisplay): FrameLayout? {
+        return runCatching {
+            externalActivityMode = false
+            if (presentation?.isShowing == true && rootStage != null) {
+                return@runCatching rootStage
+            }
+            val displayCtx = ContextThemeWrapper(
+                appContext.createDisplayContext(vd.display),
+                android.R.style.Theme_DeviceDefault
+            )
+            val stage = FrameLayout(displayCtx).apply {
+                layoutParams = FrameLayout.LayoutParams(displayWidth, displayHeight)
+                setBackgroundColor(Color.parseColor("#FAF8F5"))
+            }
+            stage.addView(buildStandbyWelcomeView(displayCtx, vd.display.displayId, displayWidth, displayHeight))
+
+            val pres = object : Presentation(displayCtx, vd.display) {
+                override fun onCreate(savedInstanceState: Bundle?) {
+                    super.onCreate(savedInstanceState)
+                    setContentView(stage)
+                }
+            }
+            pres.show()
+            presentation = pres
+            rootStage = stage
+            mainHandler.postDelayed({ if (!externalActivityMode) refreshStageSnapshotAndSom() }, 120L)
+            stage
+        }.getOrNull()
+    }
+
+    /**
+     * Resizes the live VirtualDisplay (and its ImageReader / Presentation stage) to the requested buffer size.
+     * Virtual displays created with `VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY` are fixed-to-user-rotation, so the
+     * buffer size itself is the authoritative orientation: 720×1440 = portrait, 1440×720 = landscape.
+     */
+    @Synchronized
+    private fun resizeVirtualDisplayTo(targetW: Int, targetH: Int): Boolean {
+        val vd = virtualDisplay
+        val current = _stateFlow.value
+        if (vd == null) {
+            _stateFlow.update { it.copy(width = targetW, height = targetH) }
+            return false
+        }
+        if (current.width == targetW && current.height == targetH) return true
+
+        return runCatching {
+            val newReader = createImageReader(targetW, targetH)
+            vd.resize(targetW, targetH, VIRTUAL_DISPLAY_DPI)
+            vd.surface = newReader.surface
+            val oldReader = imageReader
+            imageReader = newReader
+            _latestFrameFlow.value = null
+            _stateFlow.update {
+                it.copy(
+                    width = targetW,
+                    height = targetH,
+                    stepSubtitle = "离屏虚拟屏已调整为 ${targetW}×${targetH}（${if (targetW > targetH) "横屏" else "竖屏"}）"
+                )
+            }
+            mainHandler.post {
+                val stage = rootStage
+                if (stage != null) {
+                    stage.layoutParams = FrameLayout.LayoutParams(targetW, targetH)
+                    forceMeasureAndLayout(stage, targetW, targetH)
+                }
+                runCatching { presentation?.window?.setLayout(targetW, targetH) }
+                if (!externalActivityMode) refreshStageSnapshotAndSom()
+            }
+            if (oldReader != null && oldReader !== newReader) {
+                bgHandler.postDelayed({ runCatching { oldReader.close() } }, 800L)
+            }
+            true
+        }.getOrElse { e ->
+            _stateFlow.update { it.copy(stepSubtitle = "虚拟屏方向切换失败: ${e.message}") }
+            false
+        }
+    }
+
+    /**
+     * Sets the orientation policy: AUTO follows the target Activity's manifest `screenOrientation`,
+     * PORTRAIT/LANDSCAPE force 720×1440 / 1440×720 immediately (works even while an app is running).
+     */
+    fun setOrientationMode(mode: VirtualScreenOrientation): String {
+        _stateFlow.update { it.copy(orientationMode = mode) }
+        val landscape = when (mode) {
+            VirtualScreenOrientation.LANDSCAPE -> true
+            VirtualScreenOrientation.PORTRAIT -> false
+            VirtualScreenOrientation.AUTO -> detectAutoLandscape()
+        }
+        val w = if (landscape) LANDSCAPE_WIDTH else PORTRAIT_WIDTH
+        val h = if (landscape) LANDSCAPE_HEIGHT else PORTRAIT_HEIGHT
+        resizeVirtualDisplayTo(w, h)
+        val label = when (mode) {
+            VirtualScreenOrientation.AUTO -> "自动"
+            VirtualScreenOrientation.PORTRAIT -> "竖屏"
+            VirtualScreenOrientation.LANDSCAPE -> "横屏"
+        }
+        val detail = "虚拟屏方向「$label」已应用：${w}×${h}"
+        _stateFlow.update { it.copy(stepSubtitle = detail) }
+        return detail
+    }
+
+    private fun applyAutoOrientation() {
+        if (detectAutoLandscape()) {
+            resizeVirtualDisplayTo(LANDSCAPE_WIDTH, LANDSCAPE_HEIGHT)
+        } else {
+            resizeVirtualDisplayTo(PORTRAIT_WIDTH, PORTRAIT_HEIGHT)
+        }
+    }
+
+    private fun detectAutoLandscape(): Boolean {
+        val state = _stateFlow.value
+        val fromApk = lastTargetApk?.let { detectApkLandscape(it) }
+        if (fromApk != null) return fromApk
+        val pkg = state.targetPackage
+        if (pkg.isNotBlank() && !pkg.startsWith("http")) {
+            detectInstalledPackageLandscape(pkg)?.let { return it }
+        }
+        // Unknown/unspecified target: follow the host PocketForge window orientation (MuMu host rotation).
+        return hostLandscape
+    }
+
+    private fun applyOrientationPolicyFor(packageName: String, apk: File?) {
+        when (_stateFlow.value.orientationMode) {
+            VirtualScreenOrientation.PORTRAIT ->
+                resizeVirtualDisplayTo(PORTRAIT_WIDTH, PORTRAIT_HEIGHT)
+            VirtualScreenOrientation.LANDSCAPE ->
+                resizeVirtualDisplayTo(LANDSCAPE_WIDTH, LANDSCAPE_HEIGHT)
+            VirtualScreenOrientation.AUTO -> {
+                val landscape = apk?.let { detectApkLandscape(it) }
+                    ?: detectInstalledPackageLandscape(packageName)
+                    ?: hostLandscape
+                if (landscape) {
+                    resizeVirtualDisplayTo(LANDSCAPE_WIDTH, LANDSCAPE_HEIGHT)
+                } else {
+                    resizeVirtualDisplayTo(PORTRAIT_WIDTH, PORTRAIT_HEIGHT)
+                }
+            }
+        }
+    }
+
+    private fun detectApkLandscape(apk: File): Boolean? = runCatching {
+        val info = appContext.packageManager.getPackageArchiveInfo(
+            apk.absolutePath,
+            PackageManager.GET_ACTIVITIES
+        ) ?: return@runCatching null
+        val activities = info.activities.orEmpty()
+        val main = activities.firstOrNull { it.name.contains("MainActivity", ignoreCase = true) }
+            ?: activities.firstOrNull()
+        main?.let { orientationToLandscape(it.screenOrientation) }
+    }.getOrNull()
+
+    private fun detectInstalledPackageLandscape(pkg: String): Boolean? = runCatching {
+        val pm = appContext.packageManager
+        val launch = pm.getLaunchIntentForPackage(pkg)
+        val info = launch?.component?.let { pm.getActivityInfo(it, 0) }
+            ?: pm.getPackageInfo(pkg, PackageManager.GET_ACTIVITIES).activities?.firstOrNull()
+        info?.let { orientationToLandscape(it.screenOrientation) }
+    }.getOrNull()
+
+    private fun orientationToLandscape(screenOrientation: Int): Boolean? = when (screenOrientation) {
+        ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
+        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+        ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE,
+        ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE -> true
+        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+        ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT,
+        ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT,
+        ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT -> false
+        else -> null
+    }
+
+    /**
+     * Dismisses the `TYPE_PRIVATE_PRESENTATION` host overlay window so external third-party/system
+     * `BASE_APPLICATION` Activities launched via `am start --display <id>` are 100% unobscured (`mObscured=false`)
+     * and rendered directly into `imageReader.surface` by SurfaceFlinger!
+     */
+    private fun dismissPresentationForExternalAppSync() {
+        externalActivityMode = true
+        runCatching { activeWebView?.destroy() }
+        activeWebView = null
+        runCatching { presentation?.dismiss() }
+        presentation = null
+        rootStage = null
+    }
+
+    private fun buildStandbyWelcomeView(ctx: Context, displayId: Int, width: Int, height: Int): View {
+        return LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#161513"))
+            setPadding(56, 96, 56, 96)
+
+            addView(TextView(ctx).apply {
+                text = "MUSE OFF-SCREEN DISPLAY #$displayId"
+                textSize = 13f
+                setTextColor(Color.parseColor("#E87756"))
+                gravity = Gravity.CENTER
+            })
+            addView(TextView(ctx).apply {
+                text = "独立离屏虚拟屏幕已就绪"
+                textSize = 24f
+                setTextColor(Color.parseColor("#F3F0EA"))
+                gravity = Gravity.CENTER
+                setPadding(0, 24, 0, 16)
+            })
+            addView(TextView(ctx).apply {
+                text = "$width × $height 真实渲染表面\n点击下方「运行应用」或「打开网页」即可在此屏幕内实时交互，全程不抢占手机主屏幕。"
+                textSize = 14f
+                setTextColor(Color.parseColor("#A8A39A"))
+                gravity = Gravity.CENTER
+            })
+        }
+    }
+
+    fun setPipMode(mode: VirtualPipMode) {
+        _stateFlow.update { it.copy(pipMode = mode) }
+    }
+
+    /**
+     * Launches a compiled workspace APK (via DexClassLoader off-screen host) OR external package (if Shizuku active).
+     */
+    suspend fun launchPackageInVirtualDisplay(
+        packageName: String,
+        displayLabel: String = packageName,
+        explicitApkFile: File? = null
+    ): String {
+        val displayId = ensureVirtualDisplayInitialized()
+        if (displayId <= 0) {
+            return "本设备系统不支持创建离屏 VirtualDisplay。"
+        }
+
+        // 1. Check if this matches a PocketForge workspace project / compiled APK!
+        val candidateApk = resolveWorkspaceApk(packageName, displayLabel, explicitApkFile)
+        if (candidateApk != null && candidateApk.exists()) {
+            lastTargetApk = candidateApk
+            applyOrientationPolicyFor(packageName, candidateApk)
+            val loadedOk = mountCompiledApkOffscreen(candidateApk, packageName, displayLabel)
+            if (loadedOk) {
+                delay(180)
+                val somSummary = withContext(Dispatchers.Main) { refreshStageSnapshotAndSom() }
+                val traceLine = "已在离屏虚拟屏 #$displayId 挂载运行 ${candidateApk.name}"
+                _stateFlow.update {
+                    it.copy(
+                        targetAppTitle = displayLabel,
+                        targetPackage = packageName,
+                        passwordPrivacyIntercepted = false,
+                        pipMode = VirtualPipMode.MINI_WINDOW,
+                        stepSubtitle = "运行中 · 识别到 ${it.somNodes.size} 个可交互控件",
+                        actionHistory = (it.actionHistory + traceLine).takeLast(20)
+                    )
+                }
+                saveRingBufferSnapshotNote(traceLine)
+                return buildString {
+                    appendLine("已在独立离屏虚拟屏 #$displayId 真实启动 `${candidateApk.name}` ($packageName)，物理主屏零打扰！")
+                    if (somSummary.isNotBlank()) {
+                        appendLine(somSummary)
+                    }
+                }
+            }
+        }
+
+        // 2. External third-party / system app: dismiss host Presentation window FIRST so it never obscures BASE_APPLICATION!
+        val launchIntent = appContext.packageManager.getLaunchIntentForPackage(packageName)
+            ?: Intent(Intent.ACTION_MAIN).setPackage(packageName).let { probe ->
+                val resolved = appContext.packageManager.queryIntentActivities(probe, 0).firstOrNull()
+                resolved?.activityInfo?.let { ai ->
+                    Intent(Intent.ACTION_MAIN).setClassName(ai.packageName, ai.name)
+                }
+            }
+
+        if (launchIntent != null && ShizukuPrivilegeBridge.isAvailableAndGranted()) {
+            val comp = launchIntent.component?.flattenToShortString().orEmpty()
+            if (comp.isNotBlank()) {
+                _latestFrameFlow.value = null
+                lastTargetApk = null
+                applyOrientationPolicyFor(packageName, null)
+                withContext(Dispatchers.Main) { dismissPresentationForExternalAppSync() }
+                delay(50)
+                // Break Android ActivityTaskManager cross-display Task reuse (if target app already had a Task on
+                // Display #0 or another virtual display, `am start --display` would reuse that other display's Task
+                // and leave our displayId black with mHasContent=false!)
+                if (packageName != appContext.packageName && packageName != "com.android.systemui") {
+                    ShizukuPrivilegeBridge.executePrivilegedShell("am force-stop $packageName")
+                    delay(80)
+                }
+                val (code, out) = ShizukuPrivilegeBridge.executePrivilegedShell(
+                    "am start --display $displayId -W -n $comp"
+                )
+                if (code == 0 && !out.contains("SecurityException", ignoreCase = true) && !out.contains("Error: Activity not started", ignoreCase = true)) {
+                    // Wait up to 1.2s until ImageReader receives the real non-empty SurfaceFlinger frame on displayId
+                    repeat(12) {
+                        if (_latestFrameFlow.value != null) return@repeat
+                        delay(100)
+                    }
+                    delay(180)
+                    val somSummary = refreshExternalDisplaySom(displayId)
+                    val traceLine = "已在离屏虚拟屏 #$displayId 真实启动外部应用 $packageName"
+                    _stateFlow.update {
+                        it.copy(
+                            targetAppTitle = displayLabel,
+                            targetPackage = packageName,
+                            passwordPrivacyIntercepted = false,
+                            pipMode = VirtualPipMode.MINI_WINDOW,
+                            stepSubtitle = "外部应用运行中 · 识别到 ${it.somNodes.size} 个交互控件",
+                            actionHistory = (it.actionHistory + traceLine).takeLast(20)
+                        )
+                    }
+                    saveRingBufferSnapshotNote(traceLine)
+                    return buildString {
+                        appendLine("已在独立离屏虚拟屏 #$displayId 真实启动 `$packageName`（已自动阻断跨屏实例复用并卸载遮罩窗，`mHasContent=true` 画面已就绪）！")
+                        if (somSummary.isNotBlank()) appendLine(somSummary)
+                    }
+                }
+            }
+            return "特权通道已调用 `am start --display $displayId`，但目标组件无法在该屏幕启动 (`$packageName`)。可改用 `gui_launch_app` 在主屏打开。"
+        }
+
+        // 3. Honest reporting when unprivileged
+        val msg = if (launchIntent == null) {
+            "未找到包名为 `$packageName` 的本地编译产物或已安装应用。如果是本地工程，请先编译生成 APK。"
+        } else {
+            "当前尚未开启无线调试/Shizuku 特权，且 Android 15 安全沙箱禁止将跨 UID 外部第三方应用 (`$packageName`) 投放到私有虚拟屏（本机编译的 APK 与网页可直接免特权在虚拟屏内运行）。"
+        }
+        _stateFlow.update { it.copy(stepSubtitle = "外部第三方应用需 Shizuku 跨屏授权") }
+        return msg
+    }
+
+    private suspend fun resolveWorkspaceApk(
+        packageName: String,
+        label: String,
+        explicitApk: File?
+    ): File? = withContext(Dispatchers.IO) {
+        if (explicitApk != null && explicitApk.exists() && apkContainsVirtualPreview(explicitApk)) {
+            return@withContext explicitApk
+        }
+
+        // Search existing signed APKs across workspace
+        val allApks = workspace.rootDir.walkTopDown()
+            .filter { it.isFile && it.extension.equals("apk", ignoreCase = true) }
+            .sortedByDescending { it.lastModified() }
+            .toList()
+
+        val keyTokens = listOf(packageName.substringAfterLast('.'), label)
+            .map { it.lowercase().trim() }
+            .filter { it.length >= 3 }
+
+        val matchedApk = allApks.firstOrNull { apk ->
+            keyTokens.any { tok -> apk.name.lowercase().contains(tok) || apk.path.lowercase().contains(tok) }
+        }
+
+        if (matchedApk != null && apkContainsVirtualPreview(matchedApk)) {
+            return@withContext matchedApk
+        }
+
+        // Find matching PocketForge workspace project and auto-compile with VirtualPreview shim if needed
+        val projectDirs = workspace.projectsDir.listFiles()?.filter { it.isDirectory }.orEmpty()
+        val matchingProj = projectDirs.firstOrNull { dir ->
+            val mf = File(dir, "src/main/AndroidManifest.xml")
+            val mfText = if (mf.exists()) mf.readText() else ""
+            (packageName.isNotBlank() && mfText.contains(packageName)) ||
+                dir.name.equals(label, ignoreCase = true) ||
+                keyTokens.any { tok -> dir.name.lowercase().contains(tok) }
+        }
+
+        if (matchingProj != null && onDemandProjectCompiler != null) {
+            val freshApk = onDemandProjectCompiler?.invoke(matchingProj)
+            if (freshApk != null && freshApk.exists()) return@withContext freshApk
+        }
+
+        explicitApk ?: matchedApk
+    }
+
+    private fun apkContainsVirtualPreview(apkFile: File): Boolean {
+        return runCatching {
+            java.util.zip.ZipFile(apkFile).use { zip ->
+                val dexEntry = zip.getEntry("classes.dex") ?: return@use false
+                val bytes = zip.getInputStream(dexEntry).use { it.readBytes() }
+                String(bytes, Charsets.ISO_8859_1).contains("PocketForgeVirtualPreview")
+            }
+        }.getOrDefault(false)
+    }
+
+    private suspend fun mountCompiledApkOffscreen(
+        apkFile: File,
+        packageName: String,
+        label: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        // Android 14+ (API 34/35) requires DexClassLoader target files to be read-only!
+        val safeCopy = File(appContext.codeCacheDir, "vd_sandbox_${packageName.replace('.', '_')}.apk")
+        runCatching {
+            if (safeCopy.exists()) {
+                safeCopy.setWritable(true)
+                safeCopy.delete()
+            }
+            apkFile.copyTo(safeCopy, overwrite = true)
+            safeCopy.setReadOnly()
+        }.onFailure { return@withContext false }
+
+        val resolvedPkg = detectPackageForPreviewClass(safeCopy, packageName)
+
+        withContext(Dispatchers.Main) {
+            val vd = virtualDisplay ?: return@withContext false
+            val stage = ensurePresentationMountedSync(vd) ?: return@withContext false
+            runCatching {
+                activeWebView?.destroy()
+                activeWebView = null
+
+                val loader = DexClassLoader(
+                    safeCopy.absolutePath,
+                    appContext.codeCacheDir.absolutePath,
+                    null,
+                    appContext.classLoader
+                )
+                val previewClass = loader.loadClass("$resolvedPkg.PocketForgeVirtualPreview")
+                val ctor = previewClass.getConstructor(Context::class.java)
+                val instance = ctor.newInstance(stage.context)
+
+                val onCreateMethod = previewClass.getDeclaredMethod("onCreate", Bundle::class.java).apply {
+                    isAccessible = true
+                }
+                onCreateMethod.invoke(instance, Bundle())
+
+                val rootField = previewClass.superclass?.getField("pocketForgeCapturedRoot")
+                val capturedView = rootField?.get(instance) as? View ?: return@withContext false
+
+                stage.removeAllViews()
+                stage.addView(
+                    capturedView,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+                forceMeasureAndLayout(stage)
+                true
+            }.getOrElse { false }
+        }
+    }
+
+    private fun detectPackageForPreviewClass(roApk: File, fallbackPkg: String): String {
+        return runCatching {
+            val pmInfo = appContext.packageManager.getPackageArchiveInfo(roApk.absolutePath, 0)
+            pmInfo?.packageName?.takeIf { it.isNotBlank() } ?: fallbackPkg
+        }.getOrDefault(fallbackPkg)
+    }
+
+    /**
+     * Mounts a real live 720×1440 WebView inside the off-screen VirtualDisplay!
+     */
+    @SuppressLint("SetJavaScriptEnabled")
+    suspend fun launchWebUrlInVirtualDisplay(url: String, title: String = "离屏网页沙盒"): String {
+        val displayId = ensureVirtualDisplayInitialized()
+        if (displayId <= 0) return "虚拟屏未就绪"
+        val normalizedUrl = if (url.startsWith("http://") || url.startsWith("https://")) url else "https://$url"
+
+        lastTargetApk = null
+        if (_stateFlow.value.orientationMode == VirtualScreenOrientation.LANDSCAPE) {
+            resizeVirtualDisplayTo(LANDSCAPE_WIDTH, LANDSCAPE_HEIGHT)
+        } else {
+            resizeVirtualDisplayTo(PORTRAIT_WIDTH, PORTRAIT_HEIGHT)
+        }
+
+        withContext(Dispatchers.Main) {
+            val vd = virtualDisplay ?: return@withContext
+            val stage = ensurePresentationMountedSync(vd) ?: return@withContext
+            activeWebView?.destroy()
+            val wv = WebView(stage.context).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.loadWithOverviewMode = true
+                settings.useWideViewPort = true
+                webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                        super.onPageFinished(view, loadedUrl)
+                        mainHandler.postDelayed({ refreshStageSnapshotAndSom() }, 250L)
+                    }
+                }
+                loadUrl(normalizedUrl)
+            }
+            activeWebView = wv
+            stage.removeAllViews()
+            stage.addView(
+                wv,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+            forceMeasureAndLayout(stage)
+        }
+
+        delay(450)
+        withContext(Dispatchers.Main) { refreshStageSnapshotAndSom() }
+        val note = "已在虚拟屏 #$displayId 打开网页: $normalizedUrl"
+        _stateFlow.update {
+            it.copy(
+                targetAppTitle = title,
+                targetPackage = normalizedUrl,
+                passwordPrivacyIntercepted = false,
+                pipMode = VirtualPipMode.MINI_WINDOW,
+                stepSubtitle = normalizedUrl,
+                actionHistory = (it.actionHistory + note).takeLast(20)
+            )
+        }
+        return note
+    }
+
+    /**
+     * Dispatches a REAL MotionEvent (ACTION_DOWN + ACTION_UP) directly to the off-screen VirtualDisplay Window!
+     * Never touches the user's physical Display #0!
+     */
+    suspend fun injectTapInVirtualDisplay(
+        x: Int,
+        y: Int,
+        actionNote: String = "点击 ($x, $y)"
+    ): String {
+        val displayId = ensureVirtualDisplayInitialized()
+        val maxX = (displayWidth - 1).coerceAtLeast(1)
+        val maxY = (displayHeight - 1).coerceAtLeast(1)
+        val safeX = x.coerceIn(1, maxX).toFloat()
+        val safeY = y.coerceIn(1, maxY).toFloat()
+
+        val somSummary = if (externalActivityMode || presentation == null) {
+            ShizukuPrivilegeBridge.executePrivilegedShell("input -d $displayId tap ${safeX.toInt()} ${safeY.toInt()}")
+            delay(320)
+            refreshExternalDisplaySom(displayId)
+        } else {
+            withContext(Dispatchers.Main) {
+                val decor = presentation?.window?.decorView
+                if (decor != null) {
+                    val downTime = SystemClock.uptimeMillis()
+                    val evDown = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, safeX, safeY, 0)
+                    val evUp = MotionEvent.obtain(downTime, downTime + 55L, MotionEvent.ACTION_UP, safeX, safeY, 0)
+                    decor.dispatchTouchEvent(evDown)
+                    decor.dispatchTouchEvent(evUp)
+                    evDown.recycle()
+                    evUp.recycle()
+                }
+            }
+            delay(120)
+            withContext(Dispatchers.Main) { refreshStageSnapshotAndSom() }
+        }
+
+        _stateFlow.update {
+            it.copy(
+                stepSubtitle = "已执行: $actionNote",
+                actionHistory = (it.actionHistory + actionNote).takeLast(20)
+            )
+        }
+        saveRingBufferSnapshotNote(actionNote)
+        return buildString {
+            appendLine("离屏虚拟屏 #$displayId 已真实触发点击 ($x, $y) — $actionNote")
+            if (somSummary.isNotBlank()) appendLine(somSummary)
+        }
+    }
+
+    /**
+     * Dispatches a smooth multi-step swipe gesture directly inside the off-screen VirtualDisplay!
+     */
+    suspend fun injectSwipeInVirtualDisplay(
+        startX: Int,
+        startY: Int,
+        endX: Int,
+        endY: Int,
+        durationMs: Long = 240L
+    ): String {
+        val displayId = ensureVirtualDisplayInitialized()
+        val maxX = (displayWidth - 1).coerceAtLeast(1)
+        val maxY = (displayHeight - 1).coerceAtLeast(1)
+        val sx = startX.coerceIn(1, maxX)
+        val sy = startY.coerceIn(1, maxY)
+        val ex = endX.coerceIn(1, maxX)
+        val ey = endY.coerceIn(1, maxY)
+        val somSummary = if (externalActivityMode || presentation == null) {
+            ShizukuPrivilegeBridge.executePrivilegedShell(
+                "input -d $displayId swipe $sx $sy $ex $ey $durationMs"
+            )
+            delay(360)
+            refreshExternalDisplaySom(displayId)
+        } else {
+            withContext(Dispatchers.Main) {
+                val decor = presentation?.window?.decorView ?: return@withContext
+                val downTime = SystemClock.uptimeMillis()
+                val steps = 8
+                val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, sx.toFloat(), sy.toFloat(), 0)
+                decor.dispatchTouchEvent(down)
+                down.recycle()
+
+                for (i in 1..steps) {
+                    val frac = i.toFloat() / steps
+                    val cx = sx + (ex - sx) * frac
+                    val cy = sy + (ey - sy) * frac
+                    val evTime = downTime + (durationMs * frac).toLong()
+                    val move = MotionEvent.obtain(downTime, evTime, MotionEvent.ACTION_MOVE, cx, cy, 0)
+                    decor.dispatchTouchEvent(move)
+                    move.recycle()
+                }
+                val up = MotionEvent.obtain(downTime, downTime + durationMs, MotionEvent.ACTION_UP, ex.toFloat(), ey.toFloat(), 0)
+                decor.dispatchTouchEvent(up)
+                up.recycle()
+            }
+            delay(150)
+            withContext(Dispatchers.Main) { refreshStageSnapshotAndSom() }
+        }
+        val note = "滑动 ($sx,$sy)->($ex,$ey)"
+        _stateFlow.update {
+            it.copy(
+                stepSubtitle = note,
+                actionHistory = (it.actionHistory + note).takeLast(20)
+            )
+        }
+        return "离屏虚拟屏 #$displayId 已完成滑动。\n$somSummary"
+    }
+
+    /**
+     * Sends a clean BACK navigation event specifically to the off-screen VirtualDisplay (never Display #0!).
+     */
+    suspend fun pressBackInVirtualDisplay(): String {
+        val displayId = ensureVirtualDisplayInitialized()
+        val somSummary = if (externalActivityMode || presentation == null) {
+            ShizukuPrivilegeBridge.executePrivilegedShell("input -d $displayId keyevent 4")
+            delay(320)
+            refreshExternalDisplaySom(displayId)
+        } else {
+            withContext(Dispatchers.Main) {
+                if (activeWebView?.canGoBack() == true) {
+                    activeWebView?.goBack()
+                }
+            }
+            delay(220)
+            withContext(Dispatchers.Main) { refreshStageSnapshotAndSom() }
+        }
+        val note = "虚拟屏返回上一级 (BACK)"
+        _stateFlow.update {
+            it.copy(stepSubtitle = note, actionHistory = (it.actionHistory + note).takeLast(20))
+        }
+        return "离屏虚拟屏 #$displayId 已执行返回键。\n$somSummary"
+    }
+
+    /**
+     * Fills text into the active or first visible EditText inside the off-screen VirtualDisplay!
+     */
+    suspend fun injectTextInVirtualDisplay(text: String): String {
+        val displayId = ensureVirtualDisplayInitialized()
+        if (externalActivityMode || presentation == null) {
+            var filledViaA11y = false
+            val svc = PocketAccessibilityService.instanceFlow.value
+            if (svc != null) {
+                runCatching {
+                    val windows = svc.windowsOnAllDisplays.get(displayId).orEmpty()
+                    val edits = mutableListOf<AccessibilityNodeInfo>()
+                    fun walkA11y(n: AccessibilityNodeInfo?) {
+                        if (n == null) return
+                        if (n.isEditable && n.isVisibleToUser) edits += n
+                        for (i in 0 until n.childCount) walkA11y(n.getChild(i))
+                    }
+                    windows.forEach { walkA11y(it.root) }
+                    val target = edits.firstOrNull { it.isFocused } ?: edits.firstOrNull()
+                    if (target != null) {
+                        val args = Bundle().apply {
+                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                        }
+                        filledViaA11y = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    }
+                }
+            }
+            if (!filledViaA11y && ShizukuPrivilegeBridge.isAvailableAndGranted()) {
+                val safeAscii = text.replace("'", "").replace(" ", "%s")
+                ShizukuPrivilegeBridge.executePrivilegedShell("input -d $displayId text '$safeAscii'")
+                filledViaA11y = true
+            }
+            delay(260)
+            val somSummary = refreshExternalDisplaySom(displayId)
+            val msg = if (filledViaA11y) "已向虚拟屏外部应用填入「$text」" else "当前虚拟屏未找到可编辑输入框"
+            _stateFlow.update {
+                it.copy(stepSubtitle = msg, actionHistory = (it.actionHistory + msg).takeLast(20))
+            }
+            return "$msg\n$somSummary"
+        }
+
+        val filled = withContext(Dispatchers.Main) {
+            val stage = rootStage ?: return@withContext false
+            val editTexts = mutableListOf<EditText>()
+            fun findEdits(v: View?) {
+                if (v == null || v.visibility != View.VISIBLE) return
+                if (v is EditText) editTexts += v
+                if (v is ViewGroup) {
+                    for (i in 0 until v.childCount) findEdits(v.getChildAt(i))
+                }
+            }
+            findEdits(stage)
+            val target = editTexts.firstOrNull { it.isFocused } ?: editTexts.firstOrNull()
+            if (target != null) {
+                target.setText(text)
+                target.setSelection(text.length)
+                true
+            } else false
+        }
+        delay(80)
+        val somSummary = withContext(Dispatchers.Main) { refreshStageSnapshotAndSom() }
+        val msg = if (filled) "已向虚拟屏输入框填入「$text」" else "当前虚拟屏界面未找到可编辑输入框"
+        _stateFlow.update {
+            it.copy(
+                stepSubtitle = msg,
+                actionHistory = (it.actionHistory + msg).takeLast(20)
+            )
+        }
+        return "$msg\n$somSummary"
+    }
+
+    /**
+     * Extracts real Set-of-Mark (`[#1]..[#N]`) interactive elements from an external Activity
+     * running on `displayId` via Android 11+ `AccessibilityService.getWindowsOnAllDisplays()`,
+     * WITHOUT overwriting `ImageReader`'s live SurfaceFlinger hardware frame!
+     */
+    private fun refreshExternalDisplaySom(displayId: Int): String {
+        val nodes = mutableListOf<VirtualSomNode>()
+        var counter = 1
+        val w = displayWidth
+        val h = displayHeight
+        val svc = PocketAccessibilityService.instanceFlow.value
+        if (svc != null) {
+            runCatching {
+                val windows = svc.windowsOnAllDisplays.get(displayId).orEmpty()
+                fun walkNode(n: AccessibilityNodeInfo?) {
+                    if (n == null || !n.isVisibleToUser || counter > 50) return
+                    val rect = Rect()
+                    n.getBoundsInScreen(rect)
+                    if (rect.width() >= 8 && rect.height() >= 8) {
+                        val isEdit = n.isEditable
+                        val isClick = n.isClickable || isEdit
+                        val label = listOfNotNull(
+                            n.text?.toString(),
+                            n.contentDescription?.toString()
+                        ).map { it.trim() }.firstOrNull { it.isNotBlank() }.orEmpty()
+
+                        if (isClick || label.isNotBlank()) {
+                            val bounded = Rect(
+                                rect.left.coerceIn(0, w),
+                                rect.top.coerceIn(0, h),
+                                rect.right.coerceIn(0, w),
+                                rect.bottom.coerceIn(0, h)
+                            )
+                            nodes += VirtualSomNode(
+                                markId = counter++,
+                                typeName = n.className?.toString()?.substringAfterLast('.') ?: "Node",
+                                text = label,
+                                clickable = isClick,
+                                editable = isEdit,
+                                bounds = bounded
+                            )
+                        }
+                    }
+                    for (i in 0 until n.childCount) walkNode(n.getChild(i))
+                }
+                windows.forEach { walkNode(it.root) }
+            }
+        }
+
+        val marks = nodes.filter { it.clickable || it.editable }.take(8).map { n ->
+            "[#${n.markId}] ${n.text.ifBlank { n.typeName }.take(14)} @(${n.bounds.centerX()},${n.bounds.centerY()})"
+        }
+        _stateFlow.update {
+            it.copy(
+                somNodes = nodes,
+                activeSomMarks = marks
+            )
+        }
+
+        return if (nodes.isEmpty()) {
+            "（提示：虚拟屏 #$displayId 实时画面已附带在截图中，可直接根据画面坐标调用 `phantom_virtual_tap`；若开启无障碍服务可额外提取结构化控件树）"
+        } else {
+            buildString {
+                appendLine("#### 离屏虚拟屏 #$displayId 实时控件树 (${w}×${h}，共 ${nodes.size} 项)：")
+                nodes.take(28).forEach { n ->
+                    val roleTag = when {
+                        n.editable -> "INPUT"
+                        n.clickable -> "CLICK"
+                        else -> "TEXT"
+                    }
+                    appendLine("[#${n.markId}] (${n.typeName} | $roleTag) center=(${n.bounds.centerX()}, ${n.bounds.centerY()}) -> ${n.text}")
+                }
+            }
+        }
+    }
+
+    private fun forceMeasureAndLayout(
+        stage: FrameLayout,
+        width: Int = displayWidth,
+        height: Int = displayHeight
+    ) {
+        val wSpec = View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY)
+        val hSpec = View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY)
+        stage.measure(wSpec, hSpec)
+        stage.layout(0, 0, width, height)
+        stage.invalidate()
+    }
+
+    /**
+     * Synchronously captures a guaranteed pixel-accurate 720×1440 frame from the live Presentation stage
+     * AND extracts real Set-of-Mark (`[#1]..[#N]`) View bounds & text!
+     */
+    fun refreshStageSnapshotAndSom(): String {
+        if (externalActivityMode) {
+            return refreshExternalDisplaySom(virtualDisplay?.display?.displayId ?: -1)
+        }
+        val stage = rootStage ?: return ""
+        val w = displayWidth
+        val h = displayHeight
+        if (stage.width <= 0 || stage.height <= 0) {
+            forceMeasureAndLayout(stage, w, h)
+        }
+        if (!_stateFlow.value.passwordPrivacyIntercepted) {
+            runCatching {
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bmp)
+                stage.draw(canvas)
+                _latestFrameFlow.value = bmp
+            }
+        }
+
+        val stageLoc = IntArray(2)
+        stage.getLocationOnScreen(stageLoc)
+        val nodes = mutableListOf<VirtualSomNode>()
+        var counter = 1
+
+        fun walk(v: View?) {
+            if (v == null || v.visibility != View.VISIBLE || v.width < 8 || v.height < 8 || counter > 50) return
+            val loc = IntArray(2)
+            v.getLocationOnScreen(loc)
+            val left = (loc[0] - stageLoc[0]).coerceIn(0, w)
+            val top = (loc[1] - stageLoc[1]).coerceIn(0, h)
+            val rect = Rect(left, top, (left + v.width).coerceAtMost(w), (top + v.height).coerceAtMost(h))
+
+            val isEdit = v is EditText
+            val isClick = v.isClickable || isEdit
+            val txt = when (v) {
+                is EditText -> v.text?.toString()?.takeIf { it.isNotBlank() } ?: v.hint?.toString().orEmpty()
+                is TextView -> v.text?.toString().orEmpty()
+                is WebView -> v.title ?: v.url.orEmpty()
+                else -> v.contentDescription?.toString().orEmpty()
+            }.trim()
+
+            if (isClick || txt.isNotBlank() || v is WebView) {
+                nodes += VirtualSomNode(
+                    markId = counter++,
+                    typeName = v.javaClass.simpleName.ifBlank { "View" },
+                    text = txt,
+                    clickable = isClick,
+                    editable = isEdit,
+                    bounds = rect
+                )
+            }
+            if (v is ViewGroup && v !is WebView) {
+                for (i in 0 until v.childCount) walk(v.getChildAt(i))
+            }
+        }
+        walk(stage)
+
+        val marks = nodes.filter { it.clickable || it.editable }.take(8).map { n ->
+            "[#${n.markId}] ${n.text.ifBlank { n.typeName }.take(14)} @(${n.bounds.centerX()},${n.bounds.centerY()})"
+        }
+        _stateFlow.update {
+            it.copy(
+                somNodes = nodes,
+                activeSomMarks = marks
+            )
+        }
+
+        return buildString {
+            appendLine("#### 离屏虚拟屏实时元素树 (${w}×${h}，共 ${nodes.size} 项)：")
+            nodes.take(25).forEach { n ->
+                val roleTag = when {
+                    n.editable -> "INPUT"
+                    n.clickable -> "CLICK"
+                    else -> "TEXT"
+                }
+                appendLine("[#${n.markId}] (${n.typeName} | $roleTag) center=(${n.bounds.centerX()}, ${n.bounds.centerY()}) -> ${n.text}")
+            }
+        }
+    }
+
+    fun triggerPasswordPrivacyIntercept(reason: String = "检测到安全口令/验证码输入框") {
+        _stateFlow.update {
+            it.copy(
+                passwordPrivacyIntercepted = true,
+                enteredPinCount = 0,
+                pipMode = VirtualPipMode.MINI_WINDOW,
+                stepSubtitle = "$reason · AI 视觉截屏已硬件切断"
+            )
+        }
+    }
+
+    fun inputHumanTakeoverPinDigit() {
+        val next = (_stateFlow.value.enteredPinCount + 1).coerceAtMost(6)
+        if (next >= 6) {
+            resumeAiControlAfterHumanTakeover()
+        } else {
+            _stateFlow.update { it.copy(enteredPinCount = next) }
+        }
+    }
+
+    fun resumeAiControlAfterHumanTakeover() {
+        _stateFlow.update {
+            it.copy(
+                passwordPrivacyIntercepted = false,
+                enteredPinCount = 0,
+                stepSubtitle = "人工验证完成 · AI 已恢复离屏协同",
+                actionHistory = (it.actionHistory + "人工安全验证完成，控制权交还 AI").takeLast(20)
+            )
+        }
+        mainHandler.post { refreshStageSnapshotAndSom() }
+    }
+
+    /**
+     * Captures the real VirtualDisplay frame annotated with green Set-of-Mark (`#1..#N`) boxes for VLM precision!
+     */
+    fun captureFrameForLlm(): ImageInlinePayload? {
+        if (_stateFlow.value.passwordPrivacyIntercepted) return null
+        val baseBmp = _latestFrameFlow.value ?: return null
+        val annotated = baseBmp.copy(Bitmap.Config.ARGB_8888, true)
+        val canvas = Canvas(annotated)
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+            color = Color.rgb(34, 197, 94)
+        }
+        val tagBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(220, 20, 19, 17)
+        }
+        val tagTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 22f
+            isFakeBoldText = true
+        }
+        for (n in _stateFlow.value.somNodes.filter { it.clickable || it.editable }) {
+            canvas.drawRect(n.bounds, strokePaint)
+            val label = "#${n.markId}"
+            val tw = tagTxt.measureText(label)
+            val lx = n.bounds.left.toFloat().coerceAtLeast(4f)
+            val ly = n.bounds.top.toFloat().coerceAtLeast(26f)
+            canvas.drawRect(lx, ly - 24f, lx + tw + 12f, ly + 2f, tagBg)
+            canvas.drawText(label, lx + 6f, ly - 4f, tagTxt)
+        }
+
+        val baos = ByteArrayOutputStream()
+        annotated.compress(Bitmap.CompressFormat.JPEG, 78, baos)
+        annotated.recycle()
+        return ImageInlinePayload(
+            mimeType = "image/jpeg",
+            base64Data = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+        )
+    }
+
+    private fun saveRingBufferSnapshotNote(note: String) {
+        runCatching {
+            val f = File(workspace.virtualFramesDir, "vd_frame_${System.currentTimeMillis()}.log")
+            f.writeText("VirtualDisplay#${_stateFlow.value.displayId}: $note", Charsets.UTF_8)
+        }
+    }
+}
