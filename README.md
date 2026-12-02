@@ -2,6 +2,15 @@
 
 **PocketForge（掌上智造）** 是一款 **100% 纯 Android 原生运行（零 Linux 容器依赖，无需 Termux / PRoot / Root）** 的商业级自主智能体应用。
 
+## 仓库
+
+- GitHub（私有）：<https://github.com/YXT-yx/PocketForge>
+- 克隆：
+
+```bash
+git clone https://github.com/YXT-yx/PocketForge.git
+```
+
 ## 核心商业特性
 
 1. **纯手机端无容器直编签名 APK + 真机自愈闭环 (`:capabilities:apk-builder`)**
