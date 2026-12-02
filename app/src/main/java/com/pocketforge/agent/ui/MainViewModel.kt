@@ -348,6 +348,47 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     val gcRulesFlow = container.sandboxGc.rulesFlow
     val phantomScreenFlow = container.phantomVirtualEngine.stateFlow
     val phantomFrameFlow = container.phantomVirtualEngine.latestFrameFlow
+    val remoteHubFlow = container.remoteDeviceHub.stateFlow
+    val remoteFrameFlow = container.remoteDeviceHub.remoteFrameFlow
+
+    fun savedRemoteHubUrl(): String = container.remoteDeviceHub.savedRelayUrl()
+    fun savedRemoteHubToken(): String = container.remoteDeviceHub.savedToken()
+
+    fun connectRemoteHub(url: String, token: String) {
+        container.remoteDeviceHub.connect(url, token)
+    }
+
+    fun disconnectRemoteHub() {
+        container.remoteDeviceHub.disconnect()
+        showToastMessage("已断开多端互联中枢")
+    }
+
+    fun selectVirtualScreenSource(nodeId: String?) {
+        container.remoteDeviceHub.selectScreenSource(nodeId)
+        if (nodeId != null) {
+            setVirtualPipMode(com.pocketforge.capabilities.guiautomator.VirtualPipMode.MINI_WINDOW)
+        }
+        syncRemoteStreamVisibility()
+    }
+
+    private fun syncRemoteStreamVisibility() {
+        val pipVisible = container.phantomVirtualEngine.stateFlow.value.pipMode ==
+            com.pocketforge.capabilities.guiautomator.VirtualPipMode.MINI_WINDOW
+        val cockpitOpen = _activeModal.value == CommercialModalType.VIRTUAL_COCKPIT
+        container.remoteDeviceHub.setScreenSurfaceVisible(pipVisible || cockpitOpen)
+    }
+
+    fun sendRemoteDesktopClick(nodeId: String, normX: Float, normY: Float, clicks: Int = 1) {
+        container.remoteDeviceHub.sendQuickClick(nodeId, normX, normY, clicks = clicks)
+    }
+
+    fun sendRemoteDesktopType(nodeId: String, text: String, pressEnter: Boolean = false) {
+        container.remoteDeviceHub.sendQuickType(nodeId, text, pressEnter)
+    }
+
+    fun sendRemoteDesktopHotkey(nodeId: String, keys: List<String>) {
+        container.remoteDeviceHub.sendQuickHotkey(nodeId, keys)
+    }
     val browserTabsFlow = container.browserManager.tabsFlow
     val browserActiveTabFlow = container.browserManager.activeTabIndex
     val savedCookieDomainsFlow = container.browserManager.savedCookieDomains
@@ -747,10 +788,12 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     fun openModal(modal: CommercialModalType) {
         _activeModal.value = modal
         if (modal == CommercialModalType.SESSION_FILES) refreshStorageScan()
+        syncRemoteStreamVisibility()
     }
 
     fun closeModal() {
         _activeModal.value = CommercialModalType.NONE
+        syncRemoteStreamVisibility()
     }
 
     fun openFilePreview(absolutePath: String) {
@@ -1009,7 +1052,10 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
 
     // -------------------- Phantom Virtual Display & Live Browser --------------------
 
-    fun setVirtualPipMode(mode: VirtualPipMode) = container.phantomVirtualEngine.setPipMode(mode)
+    fun setVirtualPipMode(mode: VirtualPipMode) {
+        container.phantomVirtualEngine.setPipMode(mode)
+        syncRemoteStreamVisibility()
+    }
 
     fun setVirtualOrientation(mode: VirtualScreenOrientation) {
         val msg = container.phantomVirtualEngine.setOrientationMode(mode)

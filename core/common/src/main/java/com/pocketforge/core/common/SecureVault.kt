@@ -48,6 +48,8 @@ class SecureVault(context: Context?) {
         const val KEY_EMBEDDING_API_KEY = "embedding_provider_api_key"
         const val KEY_EMBEDDING_BASE_URL = "embedding_provider_base_url"
         const val KEY_EMBEDDING_MODEL = "embedding_provider_model_id"
+        const val KEY_REMOTE_HUB_URL = "remote_device_hub_ws_url"
+        const val KEY_REMOTE_HUB_TOKEN = "remote_device_hub_token"
     }
 
     private val prefs: SharedPreferences? = context?.applicationContext

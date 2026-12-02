@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -30,11 +31,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Compress
+import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Cookie
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Key
@@ -64,6 +68,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -92,6 +97,7 @@ private enum class SettingsSubPage(val title: String) {
     PROVIDERS_MODELS("模型与服务商"),
     ROLE_ROUTER("子智能体路由"),
     MCP_SERVERS("MCP 外部工具扩展"),
+    REMOTE_DEVICES("多端设备互联"),
     CONTEXT_BUDGET("上下文与算力预算"),
     STORAGE_BACKUP("存储与加密备份"),
     SECURITY_PERMS("权限与安全审计")
@@ -138,8 +144,12 @@ fun MediaControlScreen(
     val isSyncingMcp by vm.isSyncingMcp.collectAsState()
     val embeddingStatus by vm.embeddingStatusMessage.collectAsState()
     val isTestingEmbedding by vm.isTestingEmbedding.collectAsState()
+    val remoteHub by vm.remoteHubFlow.collectAsState()
 
     var currentSubPage by rememberSaveable { mutableStateOf<SettingsSubPage?>(null) }
+    var remoteUrlInput by rememberSaveable { mutableStateOf(vm.savedRemoteHubUrl()) }
+    var remoteTokenInput by rememberSaveable { mutableStateOf(vm.savedRemoteHubToken()) }
+    var showRemoteGuide by rememberSaveable { mutableStateOf(false) }
     var pickingRoleTarget by remember { mutableStateOf<Triple<SubAgentRole, String, Boolean>?>(null) }
     var rolePickerSearch by remember { mutableStateOf("") }
     var modelSearch by rememberSaveable { mutableStateOf("") }
@@ -289,6 +299,13 @@ fun MediaControlScreen(
                     }
 
                     V5SettingsGroup(title = "系统与显示") {
+                        V5SettingsRow(
+                            icon = Icons.Rounded.CastConnected,
+                            title = "多端设备互联",
+                            subtitle = "连接云服务器与家里电脑，支持 AI 操控与虚拟屏实时画面",
+                            trailingText = if (remoteHub.connected) "${remoteHub.nodes.size} 台在线" else "未连接",
+                            onClick = { currentSubPage = SettingsSubPage.REMOTE_DEVICES }
+                        )
                         V5SettingsRow(
                             icon = Icons.Rounded.Security,
                             title = "权限与安全审计",
@@ -901,6 +918,250 @@ fun MediaControlScreen(
                                         },
                                         modifier = Modifier.fillMaxWidth()
                                     )
+                                }
+                            }
+                        }
+
+                        SettingsSubPage.REMOTE_DEVICES -> {
+                            val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+                            val effectiveRelay = remoteUrlInput.trim().ifBlank { "ws://你的云服务器IP:8765" }
+                            val effectiveToken = remoteTokenInput.trim().ifBlank { "your_secret_token" }
+                            val linuxCmd = "npm install && node relay_server.js --port 8765 --token $effectiveToken --name cloud-linux"
+                            val winCmd = "npm install && node windows_node.js --relay $effectiveRelay --token $effectiveToken --name home-pc"
+
+                            // 1. Clean Hero Connection Card
+                            V5SurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(10.dp)
+                                                .clip(androidx.compose.foundation.shape.CircleShape)
+                                                .background(
+                                                    when {
+                                                        remoteHub.connected -> V5Tokens.Colors.Success
+                                                        remoteHub.connecting -> V5Tokens.Colors.Warning
+                                                        else -> V5Tokens.Colors.TextMuted
+                                                    }
+                                                )
+                                        )
+                                        Column {
+                                            Text(
+                                                text = when {
+                                                    remoteHub.connected -> "云中枢已互联"
+                                                    remoteHub.connecting -> "正在建立加密通道..."
+                                                    else -> "尚未连接云中枢"
+                                                },
+                                                fontSize = V5Tokens.TypeSize.body,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = V5Tokens.Colors.TextPrimary
+                                            )
+                                            Text(
+                                                text = remoteHub.statusText,
+                                                fontSize = V5Tokens.TypeSize.caption,
+                                                color = V5Tokens.Colors.TextSecondary
+                                            )
+                                        }
+                                    }
+                                    if (remoteHub.connected) {
+                                        V5Button(
+                                            text = "断开",
+                                            primary = false,
+                                            onClick = { vm.disconnectRemoteHub() }
+                                        )
+                                    }
+                                }
+                            }
+
+                            // 2. Online Devices List (with 1-tap Virtual Screen Casting!)
+                            if (remoteHub.nodes.isNotEmpty()) {
+                                V5SettingsGroup(title = "在线互联设备 (${remoteHub.nodes.size})") {
+                                    remoteHub.nodes.forEachIndexed { idx, node ->
+                                        val isCasting = remoteHub.activeScreenNodeId == node.nodeId
+                                        V5SettingsRow(
+                                            icon = if (node.hasScreen) Icons.Rounded.Computer else Icons.Rounded.Dns,
+                                            title = node.name,
+                                            subtitle = buildString {
+                                                append(node.os)
+                                                if (node.hasScreen) append(" · ${node.width}×${node.height}")
+                                                append(" · id=${node.nodeId}")
+                                            },
+                                            iconTint = if (isCasting) V5Tokens.Colors.Success else V5Tokens.Colors.Brand,
+                                            showDivider = idx < remoteHub.nodes.lastIndex,
+                                            trailingContent = {
+                                                if (node.hasScreen) {
+                                                    V5Button(
+                                                        text = if (isCasting) "查看画面" else "投屏到虚拟屏",
+                                                        primary = !isCasting,
+                                                        onClick = {
+                                                            vm.selectVirtualScreenSource(node.nodeId)
+                                                            vm.openModal(com.pocketforge.agent.ui.CommercialModalType.VIRTUAL_COCKPIT)
+                                                        }
+                                                    )
+                                                } else {
+                                                    Text(
+                                                        "Shell 就绪",
+                                                        fontSize = V5Tokens.TypeSize.caption,
+                                                        color = V5Tokens.Colors.Success,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            // 3. Clean Relay Connection Form
+                            V5SurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text(
+                                        "云中枢连接配置",
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = V5Tokens.TypeSize.body,
+                                        color = V5Tokens.Colors.TextPrimary
+                                    )
+                                    OutlinedTextField(
+                                        value = remoteUrlInput,
+                                        onValueChange = { remoteUrlInput = it },
+                                        label = { Text("云服务器中枢地址 (ws:// 或 wss://)") },
+                                        placeholder = { Text("ws://你的云服务器IP:8765") },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(V5Tokens.Radius.md),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        OutlinedTextField(
+                                            value = remoteTokenInput,
+                                            onValueChange = { remoteTokenInput = it },
+                                            label = { Text("互联鉴权密钥 Token") },
+                                            placeholder = { Text("三端一致的私密密钥") },
+                                            singleLine = true,
+                                            visualTransformation = PasswordVisualTransformation(),
+                                            shape = RoundedCornerShape(V5Tokens.Radius.md),
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        V5Button(
+                                            text = "随机",
+                                            primary = false,
+                                            onClick = {
+                                                val rnd = "pf_" + java.util.UUID.randomUUID().toString().replace("-", "").take(16)
+                                                remoteTokenInput = rnd
+                                                clipboard.setText(androidx.compose.ui.text.AnnotatedString(rnd))
+                                                vm.showToastMessage("已生成并复制随机密钥")
+                                            }
+                                        )
+                                    }
+                                    V5Button(
+                                        text = if (remoteHub.connecting) "连接中..." else "保存并连接中枢",
+                                        enabled = remoteUrlInput.isNotBlank() && remoteTokenInput.isNotBlank() && !remoteHub.connecting,
+                                        onClick = { vm.connectRemoteHub(remoteUrlInput, remoteTokenInput) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+
+                            // 4. Collapsible 3-Step Setup Guide (clean by default, 1-tap copy when expanded)
+                            V5SurfaceCard(
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = { showRemoteGuide = !showRemoteGuide }
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column {
+                                            Text(
+                                                "3 步快速接入指南",
+                                                fontSize = V5Tokens.TypeSize.body,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = V5Tokens.Colors.TextPrimary
+                                            )
+                                            Text(
+                                                "无需家里公网 IP · 电脑主动出站加密连云服务器",
+                                                fontSize = V5Tokens.TypeSize.caption,
+                                                color = V5Tokens.Colors.TextSecondary
+                                            )
+                                        }
+                                        Text(
+                                            if (showRemoteGuide) "收起 ▴" else "展开命令 ▾",
+                                            fontSize = V5Tokens.TypeSize.caption,
+                                            color = V5Tokens.Colors.Brand,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+
+                                    if (showRemoteGuide) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Text(
+                                                "① Linux 云服务器（放行 8765 端口，进入 remote-hub/node 目录执行）",
+                                                fontSize = V5Tokens.TypeSize.caption,
+                                                fontWeight = FontWeight.Medium,
+                                                color = V5Tokens.Colors.TextPrimary
+                                            )
+                                            Surface(
+                                                color = V5Tokens.Colors.S2,
+                                                shape = RoundedCornerShape(V5Tokens.Radius.md),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .v5Pressable {
+                                                        clipboard.setText(androidx.compose.ui.text.AnnotatedString(linuxCmd))
+                                                        vm.showToastMessage("已复制 Linux 云服务器启动命令")
+                                                    }
+                                            ) {
+                                                Text(
+                                                    text = "$linuxCmd\n（点此一键复制）",
+                                                    fontSize = V5Tokens.TypeSize.micro,
+                                                    color = V5Tokens.Colors.TextSecondary,
+                                                    modifier = Modifier.padding(10.dp)
+                                                )
+                                            }
+
+                                            Text(
+                                                "② 家里 Windows 主机（进入 remote-hub/node 目录执行，免 Python）",
+                                                fontSize = V5Tokens.TypeSize.caption,
+                                                fontWeight = FontWeight.Medium,
+                                                color = V5Tokens.Colors.TextPrimary
+                                            )
+                                            Surface(
+                                                color = V5Tokens.Colors.S2,
+                                                shape = RoundedCornerShape(V5Tokens.Radius.md),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .v5Pressable {
+                                                        clipboard.setText(androidx.compose.ui.text.AnnotatedString(winCmd))
+                                                        vm.showToastMessage("已复制 Windows 主机启动命令")
+                                                    }
+                                            ) {
+                                                Text(
+                                                    text = "$winCmd\n（点此一键复制）",
+                                                    fontSize = V5Tokens.TypeSize.micro,
+                                                    color = V5Tokens.Colors.TextSecondary,
+                                                    modifier = Modifier.padding(10.dp)
+                                                )
+                                            }
+
+                                            Text(
+                                                "③ 手机端点击上方「保存并连接中枢」，AI 即自动获得远程操控工具，虚拟屏也可一键切换查看电脑实时桌面。",
+                                                fontSize = V5Tokens.TypeSize.caption,
+                                                color = V5Tokens.Colors.TextMuted
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

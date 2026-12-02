@@ -646,7 +646,12 @@ private fun SessionTimeSection(
 fun InAppPhantomVirtualPip(vm: MainViewModel, modifier: Modifier = Modifier) {
     val vdState by vm.phantomScreenFlow.collectAsState()
     val latestBmp by vm.phantomFrameFlow.collectAsState()
-    if (vdState.pipMode == VirtualPipMode.HIDDEN) return
+    val remoteHub by vm.remoteHubFlow.collectAsState()
+    val remoteBmp by vm.remoteFrameFlow.collectAsState()
+    val activeRemoteNode = remember(remoteHub.nodes, remoteHub.activeScreenNodeId) {
+        remoteHub.nodes.find { it.nodeId == remoteHub.activeScreenNodeId }
+    }
+    if (vdState.pipMode == VirtualPipMode.HIDDEN && activeRemoteNode == null) return
 
     if (vdState.pipMode == VirtualPipMode.DOCKED_EDGE) {
         Surface(
@@ -678,7 +683,7 @@ fun InAppPhantomVirtualPip(vm: MainViewModel, modifier: Modifier = Modifier) {
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val density = LocalDensity.current
-        val pipLandscape = vdState.width > vdState.height
+        val pipLandscape = activeRemoteNode != null || vdState.width > vdState.height
         val pipW = if (pipLandscape) 168.dp else 116.dp
         val pipH = if (pipLandscape) 104.dp else 156.dp
         val maxX = with(density) { (maxWidth - pipW - 12.dp).toPx().coerceAtLeast(0f) }
@@ -737,11 +742,13 @@ fun InAppPhantomVirtualPip(vm: MainViewModel, modifier: Modifier = Modifier) {
                             pulsing = vdState.passwordPrivacyIntercepted
                         )
                         Text(
-                            "副屏#${vdState.displayId}",
+                            activeRemoteNode?.name?.take(8) ?: "副屏#${vdState.displayId}",
                             color = V5Tokens.Colors.TextPrimary,
                             fontSize = 10.sp,
                             fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -769,9 +776,10 @@ fun InAppPhantomVirtualPip(vm: MainViewModel, modifier: Modifier = Modifier) {
                         .background(V5Tokens.Colors.S2)
                         .v5Pressable { vm.openModal(CommercialModalType.VIRTUAL_COCKPIT) }
                 ) {
-                    if (latestBmp != null && !vdState.passwordPrivacyIntercepted) {
+                    val displayBmp = if (activeRemoteNode != null) remoteBmp else latestBmp
+                    if (displayBmp != null && (activeRemoteNode != null || !vdState.passwordPrivacyIntercepted)) {
                         Image(
-                            bitmap = latestBmp!!.asImageBitmap(),
+                            bitmap = displayBmp.asImageBitmap(),
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
@@ -784,17 +792,17 @@ fun InAppPhantomVirtualPip(vm: MainViewModel, modifier: Modifier = Modifier) {
                         verticalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            vdState.targetAppTitle,
+                            activeRemoteNode?.os ?: vdState.targetAppTitle,
                             color = V5Tokens.Colors.TextSecondary,
                             fontSize = 9.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (vdState.passwordPrivacyIntercepted) {
+                        if (activeRemoteNode == null && vdState.passwordPrivacyIntercepted) {
                             V5Tag("需验证", color = V5Tokens.Colors.Warning, containerColor = V5Tokens.Colors.WarningSoft)
                         }
                         Text(
-                            vdState.stepSubtitle,
+                            if (activeRemoteNode != null) "${remoteHub.frameWidth}×${remoteHub.frameHeight} 实时" else vdState.stepSubtitle,
                             color = V5Tokens.Colors.TextPrimary,
                             fontSize = 9.sp,
                             maxLines = 1,
@@ -1418,11 +1426,19 @@ private fun V5DeleteSessionSheet(vm: MainViewModel) {
 private fun V5VirtualCockpitSheet(vm: MainViewModel) {
     val vdState by vm.phantomScreenFlow.collectAsState()
     val latestBmp by vm.phantomFrameFlow.collectAsState()
+    val remoteHub by vm.remoteHubFlow.collectAsState()
+    val remoteBmp by vm.remoteFrameFlow.collectAsState()
     val apkProjects by vm.apkProjects.collectAsState()
     var webUrlInput by remember { mutableStateOf("https://news.ycombinator.com") }
     var virtualTextInput by remember { mutableStateOf("") }
+    var remoteTextInput by remember { mutableStateOf("") }
     var showWebBar by remember { mutableStateOf(false) }
     var lastTapCoord by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+
+    val screenNodes = remember(remoteHub.nodes) { remoteHub.nodes.filter { it.hasScreen } }
+    val activeRemoteNode = remember(screenNodes, remoteHub.activeScreenNodeId) {
+        screenNodes.find { it.nodeId == remoteHub.activeScreenNodeId }
+    }
 
     val interactiveNodes = remember(vdState.somNodes) {
         vdState.somNodes.filter { it.clickable || it.editable }
@@ -1473,6 +1489,165 @@ private fun V5VirtualCockpitSheet(vm: MainViewModel) {
                     else -> V5Tokens.Colors.DangerSoft
                 }
             )
+        }
+
+        // 1a. Device Screen Source Switcher (Local VirtualDisplay vs Connected Home Windows PC)
+        if (screenNodes.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("画面源", color = V5Tokens.Colors.TextMuted, fontSize = V5Tokens.TypeSize.micro)
+                val localSelected = activeRemoteNode == null
+                Surface(
+                    color = if (localSelected) V5Tokens.Colors.BrandSoft else V5Tokens.Colors.S1,
+                    shape = RoundedCornerShape(V5Tokens.Radius.pill),
+                    border = BorderStroke(0.8.dp, if (localSelected) V5Tokens.Colors.BrandBorder else V5Tokens.Colors.CardBorder),
+                    modifier = Modifier.v5Pressable { vm.selectVirtualScreenSource(null) }
+                ) {
+                    Text(
+                        "本机副屏",
+                        color = if (localSelected) V5Tokens.Colors.Brand else V5Tokens.Colors.TextSecondary,
+                        fontSize = V5Tokens.TypeSize.caption,
+                        fontWeight = if (localSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+                screenNodes.forEach { node ->
+                    val selected = activeRemoteNode?.nodeId == node.nodeId
+                    Surface(
+                        color = if (selected) V5Tokens.Colors.BrandSoft else V5Tokens.Colors.S1,
+                        shape = RoundedCornerShape(V5Tokens.Radius.pill),
+                        border = BorderStroke(0.8.dp, if (selected) V5Tokens.Colors.BrandBorder else V5Tokens.Colors.CardBorder),
+                        modifier = Modifier.v5Pressable { vm.selectVirtualScreenSource(node.nodeId) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            V5PulseDot(color = V5Tokens.Colors.Success, size = 6.dp, pulsing = selected)
+                            Text(
+                                node.name,
+                                color = if (selected) V5Tokens.Colors.Brand else V5Tokens.Colors.TextSecondary,
+                                fontSize = V5Tokens.TypeSize.caption,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (activeRemoteNode != null) {
+            V5SurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "${activeRemoteNode.name} · ${remoteHub.frameWidth}×${remoteHub.frameHeight}",
+                            fontSize = V5Tokens.TypeSize.caption,
+                            fontWeight = FontWeight.SemiBold,
+                            color = V5Tokens.Colors.TextPrimary
+                        )
+                        Text(
+                            "直接点按画面即可远程点击",
+                            fontSize = V5Tokens.TypeSize.micro,
+                            color = V5Tokens.Colors.TextMuted
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio((remoteHub.frameWidth.toFloat() / remoteHub.frameHeight.coerceAtLeast(1)).coerceIn(1.2f, 2.2f))
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(V5Tokens.Colors.S2)
+                            .pointerInput(activeRemoteNode.nodeId) {
+                                detectTapGestures(
+                                    onTap = { offset ->
+                                        val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                        val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                        vm.sendRemoteDesktopClick(activeRemoteNode.nodeId, nx, ny, clicks = 1)
+                                    },
+                                    onDoubleTap = { offset ->
+                                        val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                        val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                        vm.sendRemoteDesktopClick(activeRemoteNode.nodeId, nx, ny, clicks = 2)
+                                    }
+                                )
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (remoteBmp != null) {
+                            Image(
+                                bitmap = remoteBmp!!.asImageBitmap(),
+                                contentDescription = "远程桌面实时画面",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Text(
+                                "正在接收 ${activeRemoteNode.name} 实时画面流...",
+                                fontSize = V5Tokens.TypeSize.caption,
+                                color = V5Tokens.Colors.TextMuted
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = remoteTextInput,
+                            onValueChange = { remoteTextInput = it },
+                            placeholder = { Text("输入文字发送到远程电脑...", fontSize = V5Tokens.TypeSize.caption) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(V5Tokens.Radius.md),
+                            modifier = Modifier.weight(1f)
+                        )
+                        V5Button(
+                            text = "发送",
+                            onClick = {
+                                if (remoteTextInput.isNotBlank()) {
+                                    vm.sendRemoteDesktopType(activeRemoteNode.nodeId, remoteTextInput, pressEnter = true)
+                                    remoteTextInput = ""
+                                }
+                            }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        V5Button(
+                            text = "Enter",
+                            primary = false,
+                            onClick = { vm.sendRemoteDesktopHotkey(activeRemoteNode.nodeId, listOf("enter")) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        V5Button(
+                            text = "Esc",
+                            primary = false,
+                            onClick = { vm.sendRemoteDesktopHotkey(activeRemoteNode.nodeId, listOf("esc")) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        V5Button(
+                            text = "切窗口",
+                            primary = false,
+                            onClick = { vm.sendRemoteDesktopHotkey(activeRemoteNode.nodeId, listOf("alt", "tab")) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+            return
         }
 
         // 1b. Orientation policy: AUTO follows target manifest; manual override for wide-designed apps.

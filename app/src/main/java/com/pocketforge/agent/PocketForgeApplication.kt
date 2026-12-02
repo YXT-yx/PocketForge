@@ -74,6 +74,7 @@ class AppContainer(context: Context) {
     val docEngine = DocumentSuiteEngine(appContext)
     val mediaEngine = MediaStudioEngine(appContext, workspace)
     val mcpClientManager = com.pocketforge.core.runtime.McpClientManager(vault)
+    val remoteDeviceHub = com.pocketforge.agent.service.RemoteDeviceHubManager(vault)
     val automationStore = com.pocketforge.core.runtime.AutomationRuleStore(
         File(workspace.rootDir, "automations/rules.json")
     )
@@ -85,6 +86,7 @@ class AppContainer(context: Context) {
         registerAll(MediaStudioTools.createAll(mediaEngine))
         registerAll(GuiAutomatorTools.createAll(appContext, phantomVirtualEngine))
         registerAll(com.pocketforge.agent.service.NativeDeviceOsTools.createAll(appContext))
+        registerAll(com.pocketforge.agent.service.RemoteDeviceTools.createAll(remoteDeviceHub))
     }
 
     val agentLoop = DurableAgentLoop(
@@ -152,6 +154,11 @@ class AppContainer(context: Context) {
                 )
                 appendLine("- **系统无障碍服务**: ${if (a11yReady) "已激活运行中" else "未开启"}")
                 appendLine("- **离屏虚拟副屏**: ${if (vdState.isReady) "已挂载 Display #${vdState.displayId} (${vdState.width}×${vdState.height})" else "未就绪"}")
+                val hubState = remoteDeviceHub.stateFlow.value
+                if (hubState.connected && hubState.nodes.isNotEmpty()) {
+                    val summary = hubState.nodes.joinToString("、") { "${it.name}(node_id=`${it.nodeId}`)" }
+                    appendLine("- **多端互联设备**: 已连云中枢，在线设备：$summary（可调用 `remote_shell_exec` / `remote_desktop_screenshot` / `remote_desktop_click` / `remote_desktop_type` 远程操控）")
+                }
             }
         }
         FloatingCapsuleService.boundLoop = agentLoop
@@ -180,6 +187,7 @@ class PocketForgeApplication : Application() {
 
         appScope.launch {
             container.memoryEngine.initializeSeedData()
+            runCatching { container.remoteDeviceHub.autoConnectIfConfigured() }
             // Sync any saved external MCP servers into live ToolRegistry on startup
             runCatching {
                 container.mcpClientManager.syncAllServers(container.toolRegistry) { tools ->

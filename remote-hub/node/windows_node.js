@@ -1,0 +1,390 @@
+#!/usr/bin/env node
+/**
+ * PocketForge Windows Desktop Node (Pure Node.js - Zero Python / Zero node-gyp!)
+ * ==============================================================================
+ * Connects OUTBOUND to your Cloud Relay Hub (no home public IP or port-forwarding needed).
+ * Uses Windows built-in PowerShell + .NET System.Drawing & user32.dll for screen streaming,
+ * screenshots, mouse click/scroll, Chinese clipboard typing, hotkeys, and PowerShell execution.
+ *
+ * Usage:
+ *   npm install
+ *   node windows_node.js --relay ws://YOUR_CLOUD_IP:8765 --token YOUR_SECRET_TOKEN --name home-pc
+ */
+
+const WebSocket = require("ws");
+const { execFile, spawn } = require("child_process");
+const os = require("os");
+
+function parseArgs(argv) {
+  const args = { relay: "", token: "", name: "home-pc", label: "家里电脑 (Windows)" };
+  for (let i = 2; i < argv.length; i++) {
+    const k = argv[i];
+    const v = argv[i + 1];
+    if (k === "--relay" && v) { args.relay = v; i++; }
+    else if (k === "--token" && v) { args.token = v; i++; }
+    else if (k === "--name" && v) { args.name = v; i++; }
+    else if (k === "--label" && v) { args.label = v; i++; }
+  }
+  if (!args.relay || !args.token) {
+    console.error("Usage: node windows_node.js --relay ws://YOUR_CLOUD_IP:8765 --token YOUR_TOKEN --name home-pc");
+    process.exit(1);
+  }
+  return args;
+}
+
+const cfg = parseArgs(process.argv);
+let streaming = false;
+let streamFps = 10;
+let screenW = 1920;
+let screenH = 1080;
+let activeWs = null;
+
+// Persistent zero-overhead PowerShell capture daemon (compiles DPI helper ONCE, captures at 10~15 FPS!)
+class PersistentScreenStreamer {
+  constructor() {
+    this.proc = null;
+    this.buffer = "";
+    this.pendingCapture = null;
+  }
+
+  ensureStarted() {
+    if (this.proc && !this.proc.killed) return;
+    const psScript = `
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class PFDpiOnce { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }
+"@
+[PFDpiOnce]::SetProcessDPIAware() | Out-Null
+$codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  $parts = $line.Split(' ')
+  $maxW = if ($parts.Length -ge 2) { [int]$parts[1] } else { 960 }
+  $qual = if ($parts.Length -ge 3) { [long]$parts[2] } else { 52 }
+  try {
+    $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+    $g.Dispose()
+    $targetW = $bounds.Width
+    $targetH = $bounds.Height
+    if ($targetW -gt $maxW) {
+      $ratio = $maxW / [double]$targetW
+      $targetW = $maxW
+      $targetH = [int]($targetH * $ratio)
+      $resized = New-Object System.Drawing.Bitmap($targetW, $targetH)
+      $rg = [System.Drawing.Graphics]::FromImage($resized)
+      $rg.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighSpeed
+      $rg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Low
+      $rg.DrawImage($bmp, 0, 0, $targetW, $targetH)
+      $rg.Dispose()
+      $bmp.Dispose()
+      $bmp = $resized
+    }
+    $ms = New-Object System.IO.MemoryStream
+    $ep = New-Object System.Drawing.Imaging.EncoderParameters(1)
+    $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, $qual)
+    $bmp.Save($ms, $codec, $ep)
+    $bmp.Dispose()
+    $b64 = [Convert]::ToBase64String($ms.ToArray())
+    $ms.Dispose()
+    [Console]::Out.WriteLine("FRAME|$($bounds.Width)|$($bounds.Height)|$b64")
+    [Console]::Out.Flush()
+  } catch {
+    [Console]::Out.WriteLine("ERR|$($_.Exception.Message)")
+    [Console]::Out.Flush()
+  }
+}
+`;
+    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+    this.proc = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.proc.stdout.setEncoding("utf8");
+    this.proc.stdout.on("data", (chunk) => {
+      this.buffer += chunk;
+      let nl;
+      while ((nl = this.buffer.indexOf("\n")) !== -1) {
+        const line = this.buffer.slice(0, nl).trim();
+        this.buffer = this.buffer.slice(nl + 1);
+        if (!line) continue;
+        const cb = this.pendingCapture;
+        this.pendingCapture = null;
+        if (!cb) continue;
+        if (line.startsWith("FRAME|")) {
+          const p1 = line.indexOf("|", 6);
+          const p2 = line.indexOf("|", p1 + 1);
+          const w = parseInt(line.slice(6, p1), 10) || 1920;
+          const h = parseInt(line.slice(p1 + 1, p2), 10) || 1080;
+          const b64 = line.slice(p2 + 1);
+          screenW = w;
+          screenH = h;
+          cb.resolve({ b64, width: w, height: h });
+        } else {
+          cb.reject(new Error(line));
+        }
+      }
+    });
+    this.proc.on("exit", () => {
+      this.proc = null;
+      if (this.pendingCapture) {
+        this.pendingCapture.reject(new Error("Capture worker exited"));
+        this.pendingCapture = null;
+      }
+    });
+  }
+
+  capture(maxWidth = 960, quality = 50) {
+    this.ensureStarted();
+    if (this.pendingCapture) return Promise.reject(new Error("Capture busy"));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pendingCapture) {
+          this.pendingCapture = null;
+          reject(new Error("Capture timeout"));
+        }
+      }, 6000);
+      this.pendingCapture = {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      };
+      this.proc.stdin.write(`CAP ${maxWidth} ${quality}\n`);
+    });
+  }
+}
+
+const screenStreamer = new PersistentScreenStreamer();
+screenStreamer.ensureStarted();
+
+async function captureDesktopJpegB64(maxWidth = 1024, quality = 55) {
+  return screenStreamer.capture(maxWidth, quality);
+}
+
+function runPowerShell(script, timeoutMs = 30000) {
+  return new Promise((resolve) => {
+    const encoded = Buffer.from(script, "utf16le").toString("base64");
+    execFile(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+      { timeout: timeoutMs, maxBuffer: 12 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        resolve({
+          ok: !err,
+          stdout: (stdout || "").trim(),
+          stderr: (stderr || "").trim(),
+          err: err ? err.message : "",
+        });
+      }
+    );
+  });
+}
+
+async function executeRpc(action, params) {
+  if (action === "screenshot") {
+    try {
+      const cap = await captureDesktopJpegB64(1280, 68);
+      return { success: true, image_b64: cap.b64, width: cap.width, height: cap.height, output: `Captured ${cap.width}x${cap.height}` };
+    } catch (e) {
+      return { success: false, output: String(e.message || e) };
+    }
+  }
+
+  if (action === "click") {
+    const nx = Math.max(0, Math.min(1, Number(params.x ?? 0.5)));
+    const ny = Math.max(0, Math.min(1, Number(params.y ?? 0.5)));
+    const button = String(params.button || "left").toLowerCase();
+    const clicks = Math.max(1, Math.min(3, Number(params.clicks || 1)));
+    const px = Math.round(nx * screenW);
+    const py = Math.round(ny * screenH);
+    const downFlag = button === "right" ? "0x0008" : "0x0002";
+    const upFlag = button === "right" ? "0x0010" : "0x0004";
+    const ps = `
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class PFMouse {
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, int dwData, UIntPtr dwExtraInfo);
+}
+"@
+[PFMouse]::SetCursorPos(${px}, ${py})
+for ($i = 0; $i -lt ${clicks}; $i++) {
+  [PFMouse]::mouse_event(${downFlag}, 0, 0, 0, [UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 30
+  [PFMouse]::mouse_event(${upFlag}, 0, 0, 0, [UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 50
+}
+`;
+    const res = await runPowerShell(ps, 8000);
+    return { success: res.ok, output: res.ok ? `Clicked (${px}, ${py}) [${button} x${clicks}]` : res.stderr || res.err };
+  }
+
+  if (action === "scroll") {
+    const amount = Number(params.amount || -360);
+    const ps = `
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class PFScroll {
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, int dwData, UIntPtr dwExtraInfo);
+}
+"@
+[PFScroll]::mouse_event(0x0800, 0, 0, ${amount}, [UIntPtr]::Zero)
+`;
+    const res = await runPowerShell(ps, 8000);
+    return { success: res.ok, output: res.ok ? `Scrolled ${amount}` : res.stderr || res.err };
+  }
+
+  if (action === "type") {
+    const text = String(params.text || "");
+    const pressEnter = Boolean(params.press_enter);
+    const b64Text = Buffer.from(text, "utf8").toString("base64");
+    const ps = `
+Add-Type -AssemblyName System.Windows.Forms
+$txt = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64Text}'))
+if ($txt.Length -gt 0) {
+  [System.Windows.Forms.Clipboard]::SetText($txt)
+  Start-Sleep -Milliseconds 40
+  [System.Windows.Forms.SendKeys]::SendWait('^v')
+}
+${pressEnter ? "Start-Sleep -Milliseconds 50; [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')" : ""}
+`;
+    const res = await runPowerShell(ps, 8000);
+    return { success: res.ok, output: res.ok ? `Typed ${text.length} chars` : res.stderr || res.err };
+  }
+
+  if (action === "hotkey") {
+    let keys = params.keys || [];
+    if (typeof keys === "string") keys = keys.split("+").map((k) => k.trim()).filter(Boolean);
+    const sendStr = mapKeysToSendKeys(keys);
+    const ps = `
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.SendKeys]::SendWait('${sendStr.replace(/'/g, "''")}')
+`;
+    const res = await runPowerShell(ps, 8000);
+    return { success: res.ok, output: res.ok ? `Pressed hotkey: ${keys.join("+")}` : res.stderr || res.err };
+  }
+
+  if (action === "shell_exec") {
+    const cmd = String(params.command || "").trim();
+    const timeoutMs = Math.min(Number(params.timeout_sec || 30), 120) * 1000;
+    if (!cmd) return { success: false, output: "Missing command" };
+    const res = await runPowerShell(cmd, timeoutMs);
+    const out = `${res.stdout}${res.stderr ? "\n" + res.stderr : ""}`.slice(0, 16000);
+    return { success: res.ok, output: out || (res.ok ? "OK" : res.err) };
+  }
+
+  return { success: false, output: `Unsupported action: ${action}` };
+}
+
+function mapKeysToSendKeys(keys) {
+  const mods = { ctrl: "^", control: "^", alt: "%", shift: "+" };
+  const special = {
+    enter: "{ENTER}", return: "{ENTER}", esc: "{ESC}", escape: "{ESC}",
+    tab: "{TAB}", backspace: "{BS}", delete: "{DEL}", up: "{UP}",
+    down: "{DOWN}", left: "{LEFT}", right: "{RIGHT}", home: "{HOME}", end: "{END}",
+  };
+  let prefix = "";
+  let main = "";
+  for (const raw of keys) {
+    const k = String(raw).toLowerCase();
+    if (mods[k]) prefix += mods[k];
+    else if (special[k]) main += special[k];
+    else main += k;
+  }
+  return prefix + main;
+}
+
+function connectLoop() {
+  console.log(`[Windows Node] Connecting to ${cfg.relay} as '${cfg.name}'...`);
+  const ws = new WebSocket(cfg.relay, { maxPayload: 16 * 1024 * 1024 });
+  let streamTimer = null;
+
+  ws.on("open", () => {
+    ws.send(JSON.stringify({
+      type: "auth",
+      role: "node",
+      token: cfg.token,
+      node_id: cfg.name,
+      name: cfg.label,
+      os: `Windows ${os.release()}`,
+      has_screen: true,
+      width: screenW,
+      height: screenH,
+      capabilities: ["shell_exec", "screenshot", "click", "type", "hotkey", "scroll"],
+    }));
+  });
+
+  ws.on("message", async (rawBuf) => {
+    let msg;
+    try { msg = JSON.parse(rawBuf.toString("utf8")); } catch { return; }
+
+    if (msg.type === "auth_ok") {
+      console.log(`[Windows Node] Online! Persistent 10-FPS streamer ready.`);
+      const pumpFrames = async () => {
+        while (ws.readyState === 1) {
+          if (streaming) {
+            const t0 = Date.now();
+            try {
+              const cap = await screenStreamer.capture(900, 48);
+              if (ws.readyState === 1 && streaming) {
+                ws.send(JSON.stringify({
+                  type: "frame",
+                  node_id: cfg.name,
+                  width: cap.width,
+                  height: cap.height,
+                  ts: Date.now(),
+                  image_b64: cap.b64,
+                }));
+              }
+            } catch (e) {
+              if (e.message !== "Capture busy") {
+                console.error("[Windows Node] Stream error:", e.message);
+              }
+            }
+            const elapsed = Date.now() - t0;
+            const targetInterval = Math.max(80, Math.round(1000 / Math.min(streamFps, 12)));
+            await new Promise((r) => setTimeout(r, Math.max(15, targetInterval - elapsed)));
+          } else {
+            await new Promise((r) => setTimeout(r, 180));
+          }
+        }
+      };
+      pumpFrames();
+    } else if (msg.type === "auth_error") {
+      console.error("[Windows Node] Auth failed:", msg.message);
+    } else if (msg.type === "rpc") {
+      const res = await executeRpc(msg.action, msg.params || {});
+      if (ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: "rpc_result", req_id: msg.req_id, ...res }));
+      }
+    } else if (msg.type === "stream_start") {
+      streamFps = Math.max(8, Math.min(12, Number(msg.fps || 10)));
+      streaming = true;
+      console.log(`[Windows Node] Screen stream started (${streamFps} fps)`);
+    } else if (msg.type === "stream_stop") {
+      streaming = false;
+      console.log("[Windows Node] Screen stream paused");
+    }
+  });
+
+  ws.on("close", () => {
+    streaming = false;
+    if (streamTimer) clearInterval(streamTimer);
+    console.log("[Windows Node] Disconnected. Reconnecting in 4s...");
+    setTimeout(connectLoop, 4000);
+  });
+
+  ws.on("error", (err) => {
+    console.error("[Windows Node] Error:", err.message);
+  });
+}
+
+connectLoop();

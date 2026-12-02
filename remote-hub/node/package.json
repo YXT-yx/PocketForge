@@ -1,0 +1,9 @@
+{
+  "name": "pocketforge-remote-hub",
+  "version": "1.0.0",
+  "private": true,
+  "description": "PocketForge Zero-Python Node.js Cloud Relay Hub & Windows Desktop Node",
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

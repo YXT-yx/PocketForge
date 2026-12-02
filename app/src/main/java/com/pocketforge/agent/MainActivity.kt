@@ -111,6 +111,16 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val pendingShareIntentFlow = kotlinx.coroutines.flow.MutableStateFlow<Intent?>(null)
 
+    override fun onStart() {
+        super.onStart()
+        (application as? PocketForgeApplication)?.container?.remoteDeviceHub?.setAppForeground(true)
+    }
+
+    override fun onStop() {
+        (application as? PocketForgeApplication)?.container?.remoteDeviceHub?.setAppForeground(false)
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
