@@ -42,6 +42,8 @@ class SecureVault(context: Context?) {
         const val KEY_GUARDRAIL_CONFIG = "loop_guardrail_config_v1"
         const val KEY_CONTEXT_CONFIG = "context_compaction_config_v1"
         const val KEY_SHIZUKU_AUTO_AUTH = "shizuku_auto_auth_enabled"
+        const val KEY_MCP_SERVERS_JSON = "mcp_external_servers_v1"
+        const val KEY_STORE_FEED_URLS_JSON = "extension_store_feed_urls_v1"
     }
 
     private val prefs: SharedPreferences? = context?.applicationContext

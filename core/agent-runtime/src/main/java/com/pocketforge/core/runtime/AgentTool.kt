@@ -113,6 +113,10 @@ class ToolRegistry {
         items.forEach { register(it) }
     }
 
+    fun removeByPrefix(prefix: String) {
+        tools.keys.filter { it.startsWith(prefix) }.forEach { tools.remove(it) }
+    }
+
     fun get(name: String): AgentTool? = tools[name]
 
     /**

@@ -91,6 +91,7 @@ import com.pocketforge.core.common.SubAgentRole
 private enum class SettingsSubPage(val title: String) {
     PROVIDERS_MODELS("模型与服务商"),
     ROLE_ROUTER("子智能体路由"),
+    MCP_SERVERS("MCP 外部工具扩展"),
     CONTEXT_BUDGET("上下文与算力预算"),
     STORAGE_BACKUP("存储与加密备份"),
     SECURITY_PERMS("权限与安全审计")
@@ -133,6 +134,8 @@ fun MediaControlScreen(
     val auditLogs by vm.auditLogs.collectAsState()
     val uiScale by vm.uiScaleFactor.collectAsState()
     val themeMode by vm.themeMode.collectAsState()
+    val mcpStatuses by vm.mcpServerStatuses.collectAsState()
+    val isSyncingMcp by vm.isSyncingMcp.collectAsState()
 
     var currentSubPage by rememberSaveable { mutableStateOf<SettingsSubPage?>(null) }
     var pickingRoleTarget by remember { mutableStateOf<Triple<SubAgentRole, String, Boolean>?>(null) }
@@ -142,6 +145,9 @@ fun MediaControlScreen(
     var newProvName by rememberSaveable { mutableStateOf("") }
     var newProvUrl by rememberSaveable { mutableStateOf("") }
     var newProvKey by rememberSaveable { mutableStateOf("") }
+    var newMcpName by rememberSaveable { mutableStateOf("") }
+    var newMcpUrl by rememberSaveable { mutableStateOf("") }
+    var newMcpToken by rememberSaveable { mutableStateOf("") }
     var wirelessCodeInput by rememberSaveable { mutableStateOf("") }
     var wirelessPortInput by rememberSaveable { mutableStateOf("") }
     var showInlinePairBox by rememberSaveable { mutableStateOf(false) }
@@ -246,8 +252,16 @@ fun MediaControlScreen(
                             title = "子智能体路由",
                             subtitle = "主控、编码、视觉、深研、压缩专员独立绑定模型",
                             trailingText = "6 角色",
-                            showDivider = false,
                             onClick = { currentSubPage = SettingsSubPage.ROLE_ROUTER }
+                        )
+                        val totalMcpTools = mcpStatuses.sumOf { it.toolCount }
+                        V5SettingsRow(
+                            icon = Icons.Rounded.CloudSync,
+                            title = "MCP 外部工具扩展",
+                            subtitle = "接入 Streamable HTTP MCP 服务器，动态挂载外部工具",
+                            trailingText = if (totalMcpTools > 0) "$totalMcpTools 工具" else "${mcpStatuses.size} 服务",
+                            showDivider = false,
+                            onClick = { currentSubPage = SettingsSubPage.MCP_SERVERS }
                         )
                     }
 
@@ -685,6 +699,133 @@ fun MediaControlScreen(
                                             showDivider = idx < minOf(5, auditLogs.lastIndex)
                                         )
                                     }
+                                }
+                            }
+                        }
+
+                        SettingsSubPage.MCP_SERVERS -> {
+                            V5Button(
+                                text = "打开扩展商店（一键发现 MCP / 技能 / 插件包）",
+                                onClick = {
+                                    onCloseSettings?.invoke()
+                                    vm.openFullscreenSub(com.pocketforge.agent.ui.FullscreenSubScreen.EXTENSION_STORE)
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            V5SettingsGroup(title = "已挂载的 MCP 服务器") {
+                                if (mcpStatuses.isEmpty()) {
+                                    V5SettingsRow(
+                                        icon = Icons.Rounded.CloudSync,
+                                        title = "暂未配置外部 MCP 服务",
+                                        subtitle = "在下方填入 Streamable HTTP MCP 地址（如 Notion / 飞书 / 自建网关）即可动态扩展 Agent 工具集。",
+                                        showDivider = false
+                                    )
+                                } else {
+                                    mcpStatuses.forEachIndexed { idx, status ->
+                                        val cfg = status.config
+                                        val subText = buildString {
+                                            append(cfg.endpointUrl)
+                                            if (status.connected) {
+                                                append(" · ✅ 已挂载 ${status.toolCount} 个工具")
+                                                if (status.toolNames.isNotEmpty()) {
+                                                    append("\n")
+                                                    append(status.toolNames.take(4).joinToString(", "))
+                                                    if (status.toolNames.size > 4) append(" …")
+                                                }
+                                            } else if (!status.lastError.isNullOrBlank()) {
+                                                append("\n⚠️ ${status.lastError}")
+                                            } else if (!cfg.enabled) {
+                                                append(" · 已停用")
+                                            } else {
+                                                append(" · 待同步")
+                                            }
+                                        }
+                                        V5SettingsRow(
+                                            icon = Icons.Rounded.CloudSync,
+                                            title = cfg.name,
+                                            subtitle = subText,
+                                            showDivider = idx < mcpStatuses.lastIndex,
+                                            trailingContent = {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Switch(
+                                                        checked = cfg.enabled,
+                                                        onCheckedChange = { vm.toggleMcpServer(cfg.id, it) }
+                                                    )
+                                                    V5IconButton(
+                                                        icon = Icons.Rounded.DeleteOutline,
+                                                        tint = V5Tokens.Colors.Danger,
+                                                        onClick = { vm.removeMcpServer(cfg.id) }
+                                                    )
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (mcpStatuses.isNotEmpty()) {
+                                V5Button(
+                                    text = if (isSyncingMcp) "正在握手并同步工具列表…" else "重新连接并刷新全部 MCP 工具",
+                                    primary = false,
+                                    enabled = !isSyncingMcp,
+                                    onClick = { vm.syncAllMcpServers() },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+
+                            V5SurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier.padding(V5Tokens.Space.lg),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        "挂载新 MCP 服务器 (Streamable HTTP)",
+                                        color = V5Tokens.Colors.TextPrimary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = V5Tokens.TypeSize.body
+                                    )
+                                    Text(
+                                        "Token 使用 Android Keystore AES-256-GCM 硬件加密保存；挂载成功后所有会话与空间立即可用。",
+                                        color = V5Tokens.Colors.TextSecondary,
+                                        fontSize = V5Tokens.TypeSize.caption
+                                    )
+                                    OutlinedTextField(
+                                        value = newMcpName,
+                                        onValueChange = { newMcpName = it },
+                                        label = { Text("服务器名称（如 Notion / NAS）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = newMcpUrl,
+                                        onValueChange = { newMcpUrl = it },
+                                        label = { Text("MCP Endpoint URL (https://.../mcp)") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = newMcpToken,
+                                        onValueChange = { newMcpToken = it },
+                                        label = { Text("Bearer Token（可选）") },
+                                        singleLine = true,
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    V5Button(
+                                        text = if (isSyncingMcp) "连接中…" else "添加并自动发现工具",
+                                        enabled = newMcpUrl.isNotBlank() && !isSyncingMcp,
+                                        onClick = {
+                                            vm.addMcpServer(newMcpName, newMcpUrl, newMcpToken)
+                                            newMcpName = ""
+                                            newMcpUrl = ""
+                                            newMcpToken = ""
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
                                 }
                             }
                         }

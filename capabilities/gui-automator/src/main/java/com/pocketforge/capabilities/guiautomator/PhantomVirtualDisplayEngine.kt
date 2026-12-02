@@ -540,40 +540,71 @@ class PhantomVirtualDisplayEngine(
                 // Break Android ActivityTaskManager cross-display Task reuse (if target app already had a Task on
                 // Display #0 or another virtual display, `am start --display` would reuse that other display's Task
                 // and leave our displayId black with mHasContent=false!)
-                if (packageName != appContext.packageName && packageName != "com.android.systemui") {
-                    ShizukuPrivilegeBridge.executePrivilegedShell("am force-stop $packageName")
-                    delay(80)
-                }
-                val (code, out) = ShizukuPrivilegeBridge.executePrivilegedShell(
-                    "am start --display $displayId -W -n $comp"
+                var lastLaunchOut = ""
+                var frameVerified = false
+                var attemptUsed = 0
+                val launchCommands = listOf(
+                    "am start --display $displayId -W -n $comp",
+                    "am start --display $displayId --windowingMode 1 --activity-clear-task -W -n $comp"
                 )
-                if (code == 0 && !out.contains("SecurityException", ignoreCase = true) && !out.contains("Error: Activity not started", ignoreCase = true)) {
-                    // Wait up to 1.2s until ImageReader receives the real non-empty SurfaceFlinger frame on displayId
-                    repeat(12) {
-                        if (_latestFrameFlow.value != null) return@repeat
+                for ((idx, launchCmd) in launchCommands.withIndex()) {
+                    attemptUsed = idx + 1
+                    _latestFrameFlow.value = null
+                    if (packageName != appContext.packageName && packageName != "com.android.systemui") {
+                        ShizukuPrivilegeBridge.executePrivilegedShell("am force-stop $packageName")
+                        delay(if (idx == 0) 80L else 160L)
+                    }
+                    val (code, out) = ShizukuPrivilegeBridge.executePrivilegedShell(launchCmd)
+                    lastLaunchOut = out
+                    val launchedOk = code == 0 &&
+                        !out.contains("SecurityException", ignoreCase = true) &&
+                        !out.contains("Error: Activity not started", ignoreCase = true)
+                    if (!launchedOk) continue
+
+                    // Wait up to 1.5s until ImageReader delivers a real, visually non-black frame on displayId
+                    repeat(15) {
+                        val frame = _latestFrameFlow.value
+                        if (frame != null && isFrameVisuallyNonBlank(frame)) {
+                            frameVerified = true
+                            return@repeat
+                        }
                         delay(100)
                     }
-                    delay(180)
+                    if (frameVerified) break
+                }
+
+                if (frameVerified || _latestFrameFlow.value != null) {
+                    delay(150)
                     val somSummary = refreshExternalDisplaySom(displayId)
-                    val traceLine = "已在离屏虚拟屏 #$displayId 真实启动外部应用 $packageName"
+                    val statusTag = if (frameVerified) {
+                        "画面非黑屏校验通过 (第 $attemptUsed 次投屏)"
+                    } else {
+                        "已投屏但帧像素偏暗/可能黑屏，建议截屏复核"
+                    }
+                    val traceLine = "已在离屏虚拟屏 #$displayId 启动外部应用 $packageName ($statusTag)"
                     _stateFlow.update {
                         it.copy(
                             targetAppTitle = displayLabel,
                             targetPackage = packageName,
                             passwordPrivacyIntercepted = false,
                             pipMode = VirtualPipMode.MINI_WINDOW,
-                            stepSubtitle = "外部应用运行中 · 识别到 ${it.somNodes.size} 个交互控件",
+                            stepSubtitle = if (frameVerified) {
+                                "外部应用运行中 · 识别到 ${it.somNodes.size} 个交互控件"
+                            } else {
+                                "外部应用已投屏(弱画面) · 识别到 ${it.somNodes.size} 个控件"
+                            },
                             actionHistory = (it.actionHistory + traceLine).takeLast(20)
                         )
                     }
                     saveRingBufferSnapshotNote(traceLine)
                     return buildString {
-                        appendLine("已在独立离屏虚拟屏 #$displayId 真实启动 `$packageName`（已自动阻断跨屏实例复用并卸载遮罩窗，`mHasContent=true` 画面已就绪）！")
+                        appendLine("已在独立离屏虚拟屏 #$displayId 启动 `$packageName`（$statusTag，已阻断跨屏实例复用并卸载遮罩窗）。")
                         if (somSummary.isNotBlank()) appendLine(somSummary)
                     }
                 }
+                return "特权通道已尝试 2 次投屏 `am start --display $displayId`，但目标组件未在该屏幕渲染有效画面 (`$packageName`)。最后回执：${lastLaunchOut.take(240)}。可改用 `gui_launch_app` 在主屏打开。"
             }
-            return "特权通道已调用 `am start --display $displayId`，但目标组件无法在该屏幕启动 (`$packageName`)。可改用 `gui_launch_app` 在主屏打开。"
+            return "特权通道无法解析目标启动组件 (`$packageName`)。可改用 `gui_launch_app` 在主屏打开。"
         }
 
         // 3. Honest reporting when unprivileged
@@ -703,6 +734,37 @@ class PhantomVirtualDisplayEngine(
             val pmInfo = appContext.packageManager.getPackageArchiveInfo(roApk.absolutePath, 0)
             pmInfo?.packageName?.takeIf { it.isNotBlank() } ?: fallbackPkg
         }.getOrDefault(fallbackPkg)
+    }
+
+    /**
+     * Samples an 8×8 interior grid of pixels to distinguish a genuinely rendered Activity
+     * from an uninitialized all-black VirtualDisplay surface (mHasContent=false).
+     */
+    private fun isFrameVisuallyNonBlank(bitmap: Bitmap): Boolean {
+        if (bitmap.isRecycled || bitmap.width < 16 || bitmap.height < 16) return false
+        return runCatching {
+            var nonBlackSamples = 0
+            val cols = 8
+            val rows = 8
+            val stepX = (bitmap.width / (cols + 1)).coerceAtLeast(1)
+            val stepY = (bitmap.height / (rows + 1)).coerceAtLeast(1)
+            for (r in 1..rows) {
+                val y = (r * stepY).coerceAtMost(bitmap.height - 1)
+                for (c in 1..cols) {
+                    val x = (c * stepX).coerceAtMost(bitmap.width - 1)
+                    val px = bitmap.getPixel(x, y)
+                    val alpha = Color.alpha(px)
+                    val red = Color.red(px)
+                    val green = Color.green(px)
+                    val blue = Color.blue(px)
+                    if (alpha > 16 && (red > 14 || green > 14 || blue > 14)) {
+                        nonBlackSamples++
+                        if (nonBlackSamples >= 4) return@runCatching true
+                    }
+                }
+            }
+            false
+        }.getOrDefault(false)
     }
 
     /**

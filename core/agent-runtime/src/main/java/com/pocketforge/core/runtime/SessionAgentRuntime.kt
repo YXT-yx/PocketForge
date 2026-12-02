@@ -982,11 +982,12 @@ class SessionAgentRuntime(
                     }
                 }
 
-                // Check Auto-Compaction Watermark & Pair-Safe Rolling Compaction
+                // Recalculate live watermark FIRST, then run 2-stage pair-safe Auto-Compaction
+                recalculateContextBreakdown()
                 val curBreak = _contextBreakdownFlow.value
                 val cfg = _contextConfigFlow.value
                 if ((cfg.autoCompactThresholdPct > 0 && curBreak.fillPercent >= cfg.autoCompactThresholdPct) ||
-                    conversationHistory.size > 56
+                    conversationHistory.size > 48
                 ) {
                     compactHistorySafelyIfNeeded()
                 }
@@ -1268,6 +1269,13 @@ class SessionAgentRuntime(
             )
             _uiMessages.update { it + assistantUiMsg }
             recalculateContextBreakdown()
+            val endBreak = _contextBreakdownFlow.value
+            val endCfg = _contextConfigFlow.value
+            if ((endCfg.autoCompactThresholdPct > 0 && endBreak.fillPercent >= endCfg.autoCompactThresholdPct) ||
+                conversationHistory.size > 48
+            ) {
+                compactHistorySafelyIfNeeded()
+            }
             persistCheckpoint()
             refreshSessionsList()
 
@@ -1317,38 +1325,31 @@ class SessionAgentRuntime(
     }
 
     private fun compactHistorySafelyIfNeeded() {
-        if (conversationHistory.size <= 16) return
-        var cutIdx = -1
-        for (idx in (conversationHistory.size / 2) downTo 4) {
-            val msg = conversationHistory[idx]
-            if (msg.role == ChatRole.USER && !msg.content.startsWith("[实时视觉帧")) {
-                cutIdx = idx
-                break
-            }
-            if (msg.role == ChatRole.ASSISTANT && msg.toolCalls.isEmpty()) {
-                cutIdx = idx + 1
-                break
-            }
-        }
-        if (cutIdx <= 2 || cutIdx >= conversationHistory.size) return
+        recalculateContextBreakdown()
+        val curBreak = _contextBreakdownFlow.value
+        val cfg = _contextConfigFlow.value
+        val outcome = ContextAutoCompactor.compactInPlace(
+            conversationHistory = conversationHistory,
+            uiMessages = _uiMessages.value,
+            config = cfg,
+            currentFillPercent = curBreak.fillPercent,
+            milestoneIndex = compactedMilestones.size + 1
+        )
+        if (!outcome.didCompact) return
 
+        val savedK = (outcome.estimatedSavedTokens / 1000.0).coerceAtLeast(0.5)
+        savedTokensAccumulatorK += savedK
+        if (!outcome.newMilestoneSummary.isNullOrBlank()) {
+            compactedMilestones += outcome.newMilestoneSummary
+        }
+        _uiMessages.value = outcome.updatedUiMessages
         _liveState.update {
             it.copy(
                 phase = LoopPhase.COMPACTING,
                 compactionCount = it.compactionCount + 1,
-                statusHeadline = "正在无损折叠前序阶段上下文以维持长程推理精度..."
+                statusHeadline = "已自动折叠上下文（释放约 ${String.format("%.1f", savedK)}K Token）..."
             )
         }
-
-        val removedSlice = conversationHistory.subList(1, cutIdx)
-        val toolSummary = removedSlice
-            .filter { it.role == ChatRole.TOOL }
-            .joinToString("\n") { "- [${it.toolName}]: ${it.content.lines().firstOrNull().orEmpty().take(140)}" }
-        if (toolSummary.isNotBlank()) {
-            compactedMilestones += "阶段归档 #${compactedMilestones.size + 1}:\n$toolSummary"
-            savedTokensAccumulatorK += 4.2
-        }
-        removedSlice.clear()
         recalculateContextBreakdown()
     }
 

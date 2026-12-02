@@ -72,6 +72,10 @@ class AppContainer(context: Context) {
     val browserManager = AgentLiveBrowserManager(webEngine, vault)
     val docEngine = DocumentSuiteEngine(appContext)
     val mediaEngine = MediaStudioEngine(appContext, workspace)
+    val mcpClientManager = com.pocketforge.core.runtime.McpClientManager(vault)
+    val automationStore = com.pocketforge.core.runtime.AutomationRuleStore(
+        File(workspace.rootDir, "automations/rules.json")
+    )
 
     val toolRegistry = ToolRegistry().apply {
         registerAll(ApkBuilderTools.createAll(apkBuildEngine, apkInstallerVerifier))
@@ -135,9 +139,22 @@ class PocketForgeApplication : Application() {
         ShizukuPrivilegeBridge.autoRequestEnabled = autoElevate
         WirelessAdbPrivilegeEngine.initializeAndWatch(this, autoEnabled = autoElevate)
         SleepConsolidationWorker.schedule(this)
+        com.pocketforge.agent.service.AutomationSchedulerWorker.syncAllEnabledRules(
+            this,
+            container.automationStore.rulesFlow.value
+        )
 
         appScope.launch {
             container.memoryEngine.initializeSeedData()
+            // Sync any saved external MCP servers into live ToolRegistry on startup
+            runCatching {
+                container.mcpClientManager.syncAllServers(container.toolRegistry) { tools ->
+                    container.agentLoop.syncDynamicToolsByPrefix(
+                        com.pocketforge.core.runtime.McpClientManager.MCP_TOOL_PREFIX,
+                        tools
+                    )
+                }
+            }
             container.agentLoop.restoreLastCheckpointIfAvailable()
             container.memoryEngine.recordSecurityAudit(
                 "引擎自检",

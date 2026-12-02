@@ -1,0 +1,150 @@
+{
+  "name": "PocketForge Official Cloud Catalog",
+  "version": "1.0.0",
+  "mcps": [
+    {
+      "id": "feed_mcp_context7",
+      "name": "Context7 开源文档",
+      "category": "研发文档",
+      "summary": "实时拉取最新版开源库文档与代码示例（Compose、React、Next.js、Python 等），免密钥直连。",
+      "endpointUrl": "https://mcp.context7.com/mcp",
+      "requiresToken": false,
+      "sourceTag": "云端源"
+    },
+    {
+      "id": "feed_mcp_deepwiki",
+      "name": "DeepWiki 仓库解读",
+      "category": "研发文档",
+      "summary": "直接理解任意 GitHub 公开仓库架构、模块调用关系与实现细节，免密钥直连。",
+      "endpointUrl": "https://mcp.deepwiki.com/mcp",
+      "requiresToken": false,
+      "sourceTag": "云端源"
+    },
+    {
+      "id": "feed_mcp_huggingface",
+      "name": "HuggingFace Hub",
+      "category": "AI 与模型",
+      "summary": "检索开源大模型、论文、数据集与 Spaces 应用，免密钥即可基础使用。",
+      "endpointUrl": "https://huggingface.co/mcp",
+      "requiresToken": false,
+      "tokenHint": "可选：填写 HF Token 解锁私有仓库与更高限额",
+      "sourceTag": "云端源"
+    },
+    {
+      "id": "feed_mcp_cloudflare_docs",
+      "name": "Cloudflare 官方文档",
+      "category": "云原生",
+      "summary": "查询 Cloudflare Workers、R2、D1、AI Gateway 最新 API 与部署指南，免密钥直连。",
+      "endpointUrl": "https://docs.mcp.cloudflare.com/mcp",
+      "requiresToken": false,
+      "sourceTag": "云端源"
+    },
+    {
+      "id": "feed_mcp_exa",
+      "name": "Exa 语义搜索",
+      "category": "全网检索",
+      "summary": "面向 AI 的高精度神经语义搜索与网页深度正文提取，适合竞品与技术调研。",
+      "endpointUrl": "https://mcp.exa.ai/mcp",
+      "requiresToken": false,
+      "tokenHint": "可选：填写 Exa API Key 提升配额",
+      "sourceTag": "云端源"
+    },
+    {
+      "id": "feed_mcp_github",
+      "name": "GitHub 官方 MCP",
+      "category": "代码协同",
+      "summary": "远程管理 GitHub 仓库、Issue、Pull Request、Actions 工作流与代码搜索。",
+      "endpointUrl": "https://api.githubcopilot.com/mcp/",
+      "requiresToken": true,
+      "tokenHint": "需要 GitHub Personal Access Token (ghp_...)",
+      "sourceTag": "云端源"
+    },
+    {
+      "id": "feed_mcp_notion",
+      "name": "Notion 知识库",
+      "category": "效率办公",
+      "summary": "跨设备检索、创建和更新 Notion 页面与数据库条目，打通个人知识库。",
+      "endpointUrl": "https://mcp.notion.com/mcp",
+      "requiresToken": true,
+      "tokenHint": "需要 Notion Integration Token",
+      "sourceTag": "云端源"
+    },
+    {
+      "id": "feed_mcp_linear",
+      "name": "Linear 研发协作",
+      "category": "代码协同",
+      "summary": "查询和更新 Linear Issue、项目里程碑与 Sprint 进度。",
+      "endpointUrl": "https://mcp.linear.app/mcp",
+      "requiresToken": true,
+      "tokenHint": "需要 Linear API Key",
+      "sourceTag": "云端源"
+    }
+  ],
+  "skills": [
+    {
+      "id": "skill_android_crash_triage",
+      "name": "Android 崩溃日志根因诊断",
+      "category": "移动研发",
+      "description": "收到崩溃堆栈、ANR 或黑屏反馈时，按标准取证流程定位根因并给出最小化修复补丁。",
+      "triggers": ["崩溃", "crash", "ANR", "闪退", "Exception", "logcat"],
+      "markdownBody": "# Android 崩溃根因诊断 SOP\n1. 优先读取完整异常链（Caused by 最底层栈帧）与最近 50 行 logcat。\n2. 区分主线程阻塞、权限缺失、Manifest 编码异常与反射混淆缺失。\n3. 定位源码行号后先说明根因证据，再给出最小侵入修复补丁与回归单测。",
+      "sourceTag": "云端源"
+    },
+    {
+      "id": "skill_github_pr_reviewer",
+      "name": "GitHub PR 严格代码审查",
+      "category": "代码协同",
+      "description": "从并发安全、边界条件、性能回归与测试覆盖四个维度审查代码变更并输出分级意见。",
+      "triggers": ["code review", "PR审查", "代码审查", "diff"],
+      "markdownBody": "# GitHub PR 代码审查 SOP\n1. 按优先级划分：[P0 阻塞/安全] > [P1 逻辑/并发] > [P2 可维护性]。\n2. 重点检查协程取消泄露、资源未关闭、权限校验遗漏与单测覆盖。\n3. 每条意见指出具体文件路径、行号与可直接替换的改进代码。",
+      "sourceTag": "云端源"
+    }
+  ],
+  "plugins": [
+    {
+      "id": "plugin_oss_fullstack",
+      "name": "开源全栈研发插件包",
+      "category": "研发增强",
+      "description": "一键装配 Context7 最新库文档 + DeepWiki 仓库解读 + PR 审查与 Android 崩溃诊断技能，免密钥即开即用。",
+      "mcpEndpoints": [
+        { "name": "Context7 开源文档", "endpointUrl": "https://mcp.context7.com/mcp" },
+        { "name": "DeepWiki 仓库解读", "endpointUrl": "https://mcp.deepwiki.com/mcp" }
+      ],
+      "skillUrls": [
+        "https://raw.githubusercontent.com/anthropics/skills/main/skills/mcp-builder/SKILL.md"
+      ],
+      "badge": "免密钥推荐",
+      "sourceTag": "云端源"
+    },
+    {
+      "id": "plugin_office_publisher",
+      "name": "全能文档出版插件包",
+      "category": "研究与办公",
+      "description": "一键装配 Exa 语义检索 + Anthropic 官方 PDF/DOCX/PPTX/XLSX 专业排版技能。",
+      "mcpEndpoints": [
+        { "name": "Exa 语义搜索", "endpointUrl": "https://mcp.exa.ai/mcp" }
+      ],
+      "skillUrls": [
+        "https://raw.githubusercontent.com/anthropics/skills/main/skills/pdf/SKILL.md",
+        "https://raw.githubusercontent.com/anthropics/skills/main/skills/pptx/SKILL.md"
+      ],
+      "badge": "官方技能直连",
+      "sourceTag": "云端源"
+    },
+    {
+      "id": "plugin_ai_cloud_kit",
+      "name": "AI 模型与云原生套件",
+      "category": "AI 与云",
+      "description": "一键装配 HuggingFace Hub + Cloudflare 官方文档 + 前端设计技能。",
+      "mcpEndpoints": [
+        { "name": "HuggingFace Hub", "endpointUrl": "https://huggingface.co/mcp" },
+        { "name": "Cloudflare 官方文档", "endpointUrl": "https://docs.mcp.cloudflare.com/mcp" }
+      ],
+      "skillUrls": [
+        "https://raw.githubusercontent.com/anthropics/skills/main/skills/frontend-design/SKILL.md"
+      ],
+      "badge": "免密钥",
+      "sourceTag": "云端源"
+    }
+  ]
+}

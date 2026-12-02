@@ -386,4 +386,17 @@ class DurableAgentLoop(
 
     /** True when any session (active or background) still has a running job. */
     fun hasRunningJobs(): Boolean = runtimes.values.any { it.isBusy() }
+
+    /**
+     * Propagates dynamically discovered tools (such as external MCP tools) into both
+     * the base registry and every already-initialized session runtime immediately.
+     */
+    fun syncDynamicToolsByPrefix(prefix: String, tools: List<AgentTool>) {
+        toolRegistry.removeByPrefix(prefix)
+        toolRegistry.registerAll(tools)
+        runtimes.values.forEach { rt ->
+            rt.toolRegistry.removeByPrefix(prefix)
+            rt.toolRegistry.registerAll(tools)
+        }
+    }
 }

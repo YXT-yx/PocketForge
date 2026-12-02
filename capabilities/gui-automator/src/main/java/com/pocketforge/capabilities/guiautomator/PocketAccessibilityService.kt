@@ -702,11 +702,31 @@ object GuiAutomatorTools {
 
             override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
                 val cmd = args.reqString("command").trim()
-                val lower = cmd.lowercase()
-                if (lower.contains("rm -rf /") || lower.contains("reboot") || lower.contains("recovery") || lower.contains("mkfs")) {
-                    return ToolOutput(false, "安全护栏已拦截破坏性系统指令: `$cmd`")
+                val selfPkg = appContext?.packageName ?: "com.pocketforge.agent"
+                val auditFile = java.io.File(context.workspace.rootDir, "audit/privileged_shell_audit.jsonl")
+                val verdict = PrivilegedShellGuard.evaluate(cmd, selfPackageName = selfPkg)
+                if (!verdict.allowed) {
+                    PrivilegedShellGuard.recordAudit(
+                        auditFile = auditFile,
+                        sessionId = context.sessionId,
+                        command = cmd,
+                        verdict = verdict,
+                        exitCode = -403,
+                        durationMs = 0L
+                    )
+                    return ToolOutput(false, "安全护栏已拦截破坏性系统指令（${verdict.reason}）: `$cmd`")
                 }
+                val startMs = System.currentTimeMillis()
                 val (code, out) = ShizukuPrivilegeBridge.executePrivilegedShell(cmd)
+                val durationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                PrivilegedShellGuard.recordAudit(
+                    auditFile = auditFile,
+                    sessionId = context.sessionId,
+                    command = cmd,
+                    verdict = verdict,
+                    exitCode = code,
+                    durationMs = durationMs
+                )
                 if (code == -1 && out.contains("未就绪")) {
                     return ToolOutput(
                         false,
@@ -715,7 +735,7 @@ object GuiAutomatorTools {
                 }
                 return ToolOutput(
                     success = (code == 0),
-                    text = "ExitCode: $code\n${out.ifBlank { "(命令执行成功，无标准输出)" }.take(8000)}"
+                    text = "Risk: ${verdict.risk.name} | ExitCode: $code | ${durationMs}ms\n${out.ifBlank { "(命令执行成功，无标准输出)" }.take(8000)}"
                 )
             }
         }

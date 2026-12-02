@@ -66,7 +66,9 @@ enum class FullscreenSubScreen {
     SANDBOX_FILE_MANAGER,
     GITHUB_STUDIO,
     DOC_READER,
-    MEDIA_OCR_STUDIO
+    MEDIA_OCR_STUDIO,
+    EXTENSION_STORE,
+    AUTOMATIONS
 }
 
 enum class CommercialModalType {
@@ -225,6 +227,51 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
         )
     )
     val mcpServers: StateFlow<List<McpServerEndpoint>> = _mcpServers.asStateFlow()
+
+    val mcpServerStatuses: StateFlow<List<com.pocketforge.core.runtime.McpServerStatus>> =
+        container.mcpClientManager.statusesFlow
+    private val _isSyncingMcp = MutableStateFlow(false)
+    val isSyncingMcp: StateFlow<Boolean> = _isSyncingMcp.asStateFlow()
+
+    private val _onlineMcpCatalog = MutableStateFlow<List<com.pocketforge.core.runtime.McpStoreItem>>(emptyList())
+    val onlineMcpCatalog: StateFlow<List<com.pocketforge.core.runtime.McpStoreItem>> = _onlineMcpCatalog.asStateFlow()
+    private val _onlineMcpNextCursor = MutableStateFlow<String?>(null)
+    val onlineMcpNextCursor: StateFlow<String?> = _onlineMcpNextCursor.asStateFlow()
+
+    private val _onlineSkillCatalog = MutableStateFlow<List<com.pocketforge.core.runtime.SkillStoreItem>>(emptyList())
+    val onlineSkillCatalog: StateFlow<List<com.pocketforge.core.runtime.SkillStoreItem>> = _onlineSkillCatalog.asStateFlow()
+
+    private val _onlinePluginCatalog = MutableStateFlow<List<com.pocketforge.core.runtime.PluginBundleItem>>(emptyList())
+    val onlinePluginCatalog: StateFlow<List<com.pocketforge.core.runtime.PluginBundleItem>> = _onlinePluginCatalog.asStateFlow()
+
+    private val _storeFeedUrls = MutableStateFlow<List<String>>(loadSavedStoreFeedUrls())
+    val storeFeedUrls: StateFlow<List<String>> = _storeFeedUrls.asStateFlow()
+
+    private val _isLoadingOnlineStore = MutableStateFlow(false)
+    val isLoadingOnlineStore: StateFlow<Boolean> = _isLoadingOnlineStore.asStateFlow()
+    private val _storeSourceSummary = MutableStateFlow("正在准备在线扩展源…")
+    val storeSourceSummary: StateFlow<String> = _storeSourceSummary.asStateFlow()
+    private val _storeStatusBanner = MutableStateFlow("")
+    val storeStatusBanner: StateFlow<String> = _storeStatusBanner.asStateFlow()
+
+    private val _storeSkillPreviewCache = MutableStateFlow<Map<String, String>>(emptyMap())
+    val storeSkillPreviewCache: StateFlow<Map<String, String>> = _storeSkillPreviewCache.asStateFlow()
+    private val _loadingSkillPreviewId = MutableStateFlow<String?>(null)
+    val loadingSkillPreviewId: StateFlow<String?> = _loadingSkillPreviewId.asStateFlow()
+
+    private val _storeTranslationCache = MutableStateFlow<Map<String, String>>(emptyMap())
+    val storeTranslationCache: StateFlow<Map<String, String>> = _storeTranslationCache.asStateFlow()
+    private val _translatingStoreItemKey = MutableStateFlow<String?>(null)
+    val translatingStoreItemKey: StateFlow<String?> = _translatingStoreItemKey.asStateFlow()
+    private val _storeCardChineseSummaries = MutableStateFlow<Map<String, String>>(emptyMap())
+    val storeCardChineseSummaries: StateFlow<Map<String, String>> = _storeCardChineseSummaries.asStateFlow()
+    private val _storeCardChineseTitles = MutableStateFlow<Map<String, String>>(emptyMap())
+    val storeCardChineseTitles: StateFlow<Map<String, String>> = _storeCardChineseTitles.asStateFlow()
+    private val _isTranslatingStoreList = MutableStateFlow(false)
+    val isTranslatingStoreList: StateFlow<Boolean> = _isTranslatingStoreList.asStateFlow()
+
+    val automationRulesFlow: StateFlow<List<com.pocketforge.core.runtime.AutomationRule>> =
+        container.automationStore.rulesFlow
 
     private val _hitlPolicies = MutableStateFlow(
         listOf(
@@ -1105,6 +1152,691 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
 
     fun removeAttachment(id: String) {
         _pendingAttachments.value = _pendingAttachments.value.filterNot { it.id == id }
+    }
+
+    /**
+     * Ingests text, URLs, images, or files shared from other Android apps via
+     * ACTION_SEND / ACTION_SEND_MULTIPLE into the active chat composer.
+     * Returns true if any shared payload was consumed.
+     */
+    @Suppress("DEPRECATION")
+    fun ingestSharedIntent(context: Context, intent: Intent?): Boolean {
+        if (intent == null) return false
+        val action = intent.action ?: return false
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return false
+
+        val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+
+        val uris = mutableListOf<Uri>()
+        if (action == Intent.ACTION_SEND) {
+            val single = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (single != null) uris.add(single)
+        } else {
+            val list = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            if (!list.isNullOrEmpty()) uris.addAll(list)
+        }
+
+        if (subject.isEmpty() && sharedText.isEmpty() && uris.isEmpty()) return false
+
+        uris.forEach { uri -> attachUri(context, uri) }
+
+        val draftText = buildString {
+            if (subject.isNotEmpty() && !sharedText.contains(subject)) {
+                append(subject)
+                if (sharedText.isNotEmpty()) append('\n')
+            }
+            if (sharedText.isNotEmpty()) {
+                append(sharedText)
+            } else if (uris.isNotEmpty()) {
+                append("请分析我分享的 ${uris.size} 个文件")
+            }
+        }.trim()
+
+        if (draftText.isNotEmpty()) {
+            _injectedPromptDraft.value = draftText
+        }
+        _settingsOpen.value = false
+        _fullscreenSub.value = FullscreenSubScreen.NONE
+        _leftDrawerOpen.value = false
+        return true
+    }
+
+    fun addMcpServer(name: String, endpointUrl: String, bearerToken: String = "") {
+        if (endpointUrl.isBlank()) return
+        container.mcpClientManager.upsertServer(
+            name = name.ifBlank { "MCP 服务" },
+            endpointUrl = endpointUrl,
+            bearerToken = bearerToken,
+            enabled = true
+        )
+        syncAllMcpServers()
+    }
+
+    fun toggleMcpServer(serverId: String, enabled: Boolean) {
+        container.mcpClientManager.setServerEnabled(serverId, enabled)
+        syncAllMcpServers()
+    }
+
+    fun removeMcpServer(serverId: String) {
+        container.mcpClientManager.removeServer(serverId)
+        syncAllMcpServers()
+    }
+
+    fun syncAllMcpServers() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isSyncingMcp.value = true
+            try {
+                container.mcpClientManager.syncAllServers(container.toolRegistry) { tools ->
+                    container.agentLoop.syncDynamicToolsByPrefix(
+                        com.pocketforge.core.runtime.McpClientManager.MCP_TOOL_PREFIX,
+                        tools
+                    )
+                }
+            } finally {
+                _isSyncingMcp.value = false
+            }
+        }
+    }
+
+    private fun loadSavedStoreFeedUrls(): List<String> {
+        val raw = container.vault.getSecret(SecureVault.KEY_STORE_FEED_URLS_JSON).orEmpty()
+        if (raw.isBlank()) {
+            return listOf(com.pocketforge.core.runtime.ExtensionStoreCatalog.DEFAULT_MARKETPLACE_FEED_URL)
+        }
+        return runCatching {
+            raw.lines().map { it.trim() }.filter { it.startsWith("http://") || it.startsWith("https://") }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveStoreFeedUrls(urls: List<String>) {
+        val clean = urls.map { it.trim() }.filter { it.startsWith("http://") || it.startsWith("https://") }.distinct()
+        _storeFeedUrls.value = clean
+        container.vault.putSecret(SecureVault.KEY_STORE_FEED_URLS_JSON, clean.joinToString("\n"))
+    }
+
+    fun addStoreFeedUrl(url: String) {
+        val clean = url.trim()
+        if (!clean.startsWith("http://") && !clean.startsWith("https://")) {
+            _storeStatusBanner.value = "请输入以 https:// 开头的 marketplace.json 链接"
+            return
+        }
+        saveStoreFeedUrls(_storeFeedUrls.value + clean)
+        _storeStatusBanner.value = "已添加云端商店源，正在同步…"
+        refreshOnlineExtensionStore()
+    }
+
+    fun removeStoreFeedUrl(url: String) {
+        saveStoreFeedUrls(_storeFeedUrls.value.filterNot { it == url })
+        _storeStatusBanner.value = "已移除商店订阅源"
+        refreshOnlineExtensionStore()
+    }
+
+    fun clearStoreBanner() {
+        _storeStatusBanner.value = ""
+    }
+
+    fun loadOnlineSkillPreview(skillId: String, downloadUrl: String) {
+        if (downloadUrl.isBlank()) return
+        if (_storeSkillPreviewCache.value.containsKey(skillId)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _loadingSkillPreviewId.value = skillId
+            runCatching {
+                val githubPat = container.vault.getSecret(SecureVault.KEY_GITHUB_PAT)
+                val parsed = com.pocketforge.core.runtime.ExtensionStoreCatalog.fetchSkillFromUrl(
+                    url = downloadUrl,
+                    githubToken = githubPat
+                )
+                val fullPreview = buildString {
+                    appendLine("# ${parsed.name}")
+                    if (parsed.description.isNotBlank()) {
+                        appendLine()
+                        appendLine(parsed.description)
+                    }
+                    appendLine()
+                    appendLine(parsed.markdownBody)
+                }.trim()
+                _storeSkillPreviewCache.value = _storeSkillPreviewCache.value + (skillId to fullPreview)
+            }.onFailure { e ->
+                _storeSkillPreviewCache.value = _storeSkillPreviewCache.value + (
+                    skillId to "在线预览拉取失败：${e.message?.take(120)}"
+                )
+            }
+            if (_loadingSkillPreviewId.value == skillId) {
+                _loadingSkillPreviewId.value = null
+            }
+        }
+    }
+
+    fun translateStoreDetailToChinese(itemKey: String, title: String, rawText: String) {
+        val cleanText = rawText.trim()
+        if (cleanText.isEmpty()) return
+        if (_translatingStoreItemKey.value == itemKey) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _translatingStoreItemKey.value = itemKey
+            val acc = StringBuilder()
+            try {
+                val sysMsg = com.pocketforge.core.llmgateway.ChatMessagePayload(
+                    role = com.pocketforge.core.llmgateway.ChatRole.SYSTEM,
+                    content = "你是一位精通软件工程与 AI 工具生态的中文技术翻译助手。请将用户提供的 MCP 服务、技能说明或插件详情准确翻译并提炼为通顺、易读的简体中文，保留专有名词、URL、命令与关键步骤，直接输出中文结果，不要多余寒暄。"
+                )
+                val userMsg = com.pocketforge.core.llmgateway.ChatMessagePayload(
+                    role = com.pocketforge.core.llmgateway.ChatRole.USER,
+                    content = "请将以下扩展详情翻译成简体中文（如内容较长，请在保留全部核心功能与用法的前提下清晰分段）：\n\n标题：$title\n\n原文：\n${cleanText.take(6000)}"
+                )
+                val res = container.llmClient.streamChatCompletion(
+                    profile = resolveTranslationProfile(),
+                    messages = listOf(sysMsg, userMsg),
+                    tools = emptyList(),
+                    sessionId = "store_translate_${itemKey.take(16)}",
+                    temperature = 0.2
+                ) { ev ->
+                    if (ev is com.pocketforge.core.llmgateway.LlmStreamEvent.TextDelta) {
+                        acc.append(ev.delta)
+                        _storeTranslationCache.value = _storeTranslationCache.value + (itemKey to acc.toString())
+                    }
+                }
+                when (res) {
+                    is AppResult.Success -> {
+                        val finalText = res.data.assistantText.ifBlank { acc.toString() }
+                        if (finalText.isNotBlank()) {
+                            _storeTranslationCache.value = _storeTranslationCache.value + (itemKey to finalText)
+                        }
+                    }
+                    is AppResult.Error -> {
+                        _storeTranslationCache.value = _storeTranslationCache.value + (
+                            itemKey to "翻译失败：${res.message}"
+                        )
+                    }
+                }
+            } catch (e: Throwable) {
+                _storeTranslationCache.value = _storeTranslationCache.value + (
+                    itemKey to "翻译异常：${e.message?.take(120)}"
+                )
+            } finally {
+                if (_translatingStoreItemKey.value == itemKey) {
+                    _translatingStoreItemKey.value = null
+                }
+            }
+        }
+    }
+
+    fun needsChineseTranslation(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.length < 12) return false
+        var cjk = 0
+        var latin = 0
+        for (ch in trimmed) {
+            when {
+                ch in '\u4E00'..'\u9FFF' -> cjk++
+                ch in 'a'..'z' || ch in 'A'..'Z' -> latin++
+            }
+        }
+        return latin >= 12 && cjk * 5 < latin
+    }
+
+    private fun resolveTranslationProfile(): ModelProfile {
+        val current = _selectedProfile.value
+        if (!container.vault.getSecret(current.apiKeyAlias).isNullOrBlank()) return current
+        return catalogModelsFlow.value.firstOrNull { m ->
+            m.enabled && !container.vault.getSecret(m.apiKeyAlias).isNullOrBlank()
+        } ?: current
+    }
+
+    fun triggerAutoTranslateStoreLists(
+        mcps: List<com.pocketforge.core.runtime.McpStoreItem> = _onlineMcpCatalog.value,
+        skills: List<com.pocketforge.core.runtime.SkillStoreItem> = _onlineSkillCatalog.value
+    ) {
+        data class Entry(val key: String, val name: String, val desc: String)
+        val pending = mutableListOf<Entry>()
+        mcps.forEach { item ->
+            val key = "mcp:${item.endpointUrl.lowercase()}"
+            val alreadyDone = _storeCardChineseSummaries.value.containsKey(key)
+            if (!alreadyDone && (needsChineseTranslation(item.summary) || needsChineseTranslation(item.name))) {
+                pending += Entry(key, item.name, item.summary.replace('\n', ' ').take(180))
+            }
+        }
+        skills.forEach { sk ->
+            val key = "skill:${sk.id}"
+            val alreadyDone = _storeCardChineseTitles.value.containsKey(key)
+            if (!alreadyDone && needsChineseTranslation(sk.name)) {
+                pending += Entry(key, sk.name, sk.description.replace('\n', ' ').take(140))
+            }
+        }
+        if (pending.isEmpty()) return
+        if (_isTranslatingStoreList.value) return
+
+        val profile = resolveTranslationProfile()
+        if (container.vault.getSecret(profile.apiKeyAlias).isNullOrBlank()) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            _isTranslatingStoreList.value = true
+            try {
+                // Translate in chunks of 12 so every visible card updates quickly and reliably
+                pending.chunked(12).forEach { batch ->
+                    runCatching {
+                        val promptLines = batch.mapIndexed { idx, e ->
+                            "$idx|||${e.name}|||${e.desc}"
+                        }.joinToString("\n")
+                        val sysMsg = com.pocketforge.core.llmgateway.ChatMessagePayload(
+                            role = com.pocketforge.core.llmgateway.ChatRole.SYSTEM,
+                            content = "你是软件商店中文化翻译器。输入每行格式为 `编号|||英文标题|||英文简介`。请将标题和简介都翻译为自然简洁的简体中文（知名品牌/域名如 GitHub、inference.sh 可保留并附中文含义）。严格按 `编号|||中文标题|||中文简介` 格式逐行输出，不要使用代码块、序号点或多余说明。"
+                        )
+                        val userMsg = com.pocketforge.core.llmgateway.ChatMessagePayload(
+                            role = com.pocketforge.core.llmgateway.ChatRole.USER,
+                            content = promptLines
+                        )
+                        val res = container.llmClient.streamChatCompletion(
+                            profile = profile,
+                            messages = listOf(sysMsg, userMsg),
+                            tools = emptyList(),
+                            sessionId = "store_batch_zh_${System.currentTimeMillis() % 10000}",
+                            temperature = 0.1
+                        ) {}
+                        if (res is AppResult.Success) {
+                            val titlesMap = LinkedHashMap(_storeCardChineseTitles.value)
+                            val summariesMap = LinkedHashMap(_storeCardChineseSummaries.value)
+                            res.data.assistantText.lineSequence().forEach { rawLine ->
+                                val clean = rawLine.trim()
+                                    .removePrefix("- ")
+                                    .removePrefix("* ")
+                                    .replace("**", "")
+                                val parts = clean.split("|||")
+                                if (parts.size >= 2) {
+                                    val idx = Regex("""\d+""").find(parts[0])?.value?.toIntOrNull()
+                                    if (idx != null && idx in batch.indices) {
+                                        val key = batch[idx].key
+                                        val zhTitle = parts[1].trim()
+                                        val zhDesc = parts.getOrNull(2)?.trim().orEmpty()
+                                        if (zhTitle.isNotEmpty()) titlesMap[key] = zhTitle
+                                        if (zhDesc.isNotEmpty()) summariesMap[key] = zhDesc
+                                    }
+                                }
+                            }
+                            _storeCardChineseTitles.value = titlesMap
+                            _storeCardChineseSummaries.value = summariesMap
+                        }
+                    }
+                }
+            } finally {
+                _isTranslatingStoreList.value = false
+            }
+        }
+    }
+
+    /**
+     * Translates a batch of visible text snippets extracted from an embedded WebView DOM
+     * back into Chinese so the user can browse foreign web pages in-place in Chinese.
+     */
+    suspend fun translateWebPageLinesToChinese(lines: List<String>): Map<Int, String> = withContext(Dispatchers.IO) {
+        val indexed = lines.mapIndexedNotNull { idx, text ->
+            val clean = text.replace(Regex("""\s+"""), " ").trim()
+            if (clean.length >= 6 && needsChineseTranslation(clean)) idx to clean.take(220) else null
+        }.take(40)
+        if (indexed.isEmpty()) return@withContext emptyMap()
+
+        val prompt = indexed.joinToString("\n") { (idx, t) -> "[$idx] $t" }
+        val sysMsg = com.pocketforge.core.llmgateway.ChatMessagePayload(
+            role = com.pocketforge.core.llmgateway.ChatRole.SYSTEM,
+            content = "你是一个网页实时翻译引擎。将下面带编号的英文网页文本片段逐条翻译成自然通顺的简体中文，保留代码/专有名词。严格输出 `[编号] 中文译文` 格式，每条一行，不要输出其他任何内容。"
+        )
+        val userMsg = com.pocketforge.core.llmgateway.ChatMessagePayload(
+            role = com.pocketforge.core.llmgateway.ChatRole.USER,
+            content = prompt
+        )
+        val res = runCatching {
+            container.llmClient.streamChatCompletion(
+                profile = resolveTranslationProfile(),
+                messages = listOf(sysMsg, userMsg),
+                tools = emptyList(),
+                sessionId = "store_web_dom_zh",
+                temperature = 0.1
+            ) {}
+        }.getOrNull() ?: return@withContext emptyMap()
+
+        if (res !is AppResult.Success) return@withContext emptyMap()
+        val out = linkedMapOf<Int, String>()
+        val regex = Regex("""^\[(\d+)]\s*(.+)$""")
+        res.data.assistantText.lineSequence().forEach { line ->
+            val m = regex.find(line.trim()) ?: return@forEach
+            val idx = m.groupValues[1].toIntOrNull() ?: return@forEach
+            val zh = m.groupValues[2].trim()
+            if (zh.isNotEmpty()) out[idx] = zh
+        }
+        out
+    }
+
+    /**
+     * Dynamically fetches the entire Extension Store live from the network:
+     * 1. Official MCP Registry (`registry.modelcontextprotocol.io`)
+     * 2. Live GitHub public `SKILL.md` repository (`anthropics/skills` or custom)
+     * 3. All subscribed remote `marketplace.json` feeds
+     * Falls back to disk cache if offline.
+     */
+    fun refreshOnlineExtensionStore(
+        mcpQuery: String = "",
+        skillRepoSlug: String = com.pocketforge.core.runtime.ExtensionStoreCatalog.DEFAULT_GITHUB_SKILL_REPO,
+        skillSubPath: String = com.pocketforge.core.runtime.ExtensionStoreCatalog.DEFAULT_GITHUB_SKILL_SUBPATH
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cacheFile = File(container.workspace.rootDir, "cache/extension_store_cache.json")
+            if (_onlineMcpCatalog.value.isEmpty() && _onlineSkillCatalog.value.isEmpty()) {
+                com.pocketforge.core.runtime.ExtensionStoreCatalog.loadCache(cacheFile)?.let { cached ->
+                    _onlineMcpCatalog.value = cached.mcps
+                    _onlineSkillCatalog.value = cached.skills
+                    _onlinePluginCatalog.value = cached.plugins
+                    _storeSourceSummary.value = "已加载本地离线缓存 · 正在联网刷新最新目录…"
+                }
+            }
+
+            _isLoadingOnlineStore.value = true
+            val githubPat = container.vault.getSecret(SecureVault.KEY_GITHUB_PAT)
+            val fetchedMcps = mutableListOf<com.pocketforge.core.runtime.McpStoreItem>()
+            val fetchedSkills = mutableListOf<com.pocketforge.core.runtime.SkillStoreItem>()
+            val fetchedPlugins = mutableListOf<com.pocketforge.core.runtime.PluginBundleItem>()
+            val okSources = mutableListOf<String>()
+            val errors = mutableListOf<String>()
+
+            // 1. Subscribed remote marketplace.json feeds
+            for (feedUrl in _storeFeedUrls.value) {
+                runCatching {
+                    com.pocketforge.core.runtime.ExtensionStoreCatalog.fetchRemoteMarketplaceFeed(
+                        feedUrl = feedUrl,
+                        githubToken = githubPat
+                    )
+                }.onSuccess { feed ->
+                    fetchedMcps += feed.mcps
+                    fetchedSkills += feed.skills
+                    fetchedPlugins += feed.plugins
+                    okSources += feed.name
+                }.onFailure { e ->
+                    errors += "源(${feedUrl.substringAfterLast('/')}): ${e.message?.take(48)}"
+                }
+            }
+
+            // 2. Official public MCP Registry (remote HTTP/SSE servers)
+            runCatching {
+                com.pocketforge.core.runtime.ExtensionStoreCatalog.fetchOnlineMcpServers(query = mcpQuery)
+            }.onSuccess { page ->
+                fetchedMcps += page.items
+                _onlineMcpNextCursor.value = page.nextCursor
+                okSources += "MCP Registry (${page.items.size})"
+            }.onFailure { e ->
+                errors += "MCP Registry: ${e.message?.take(48)}"
+            }
+
+            // 3. Live GitHub public SKILL.md repository
+            runCatching {
+                com.pocketforge.core.runtime.ExtensionStoreCatalog.fetchOnlineGitHubSkills(
+                    repoSlug = skillRepoSlug,
+                    subPath = skillSubPath,
+                    githubToken = githubPat
+                )
+            }.onSuccess { ghSkills ->
+                fetchedSkills += ghSkills
+                okSources += "GitHub:$skillRepoSlug (${ghSkills.size})"
+            }.onFailure { e ->
+                errors += "GitHub 技能仓: ${e.message?.take(48)}"
+            }
+
+            val dedupMcps = fetchedMcps.distinctBy { it.endpointUrl.lowercase() }
+            val dedupSkills = fetchedSkills.distinctBy { it.id }
+            val dedupPlugins = fetchedPlugins.distinctBy { it.id }
+
+            if (dedupMcps.isNotEmpty() || dedupSkills.isNotEmpty() || dedupPlugins.isNotEmpty()) {
+                _onlineMcpCatalog.value = dedupMcps
+                _onlineSkillCatalog.value = dedupSkills
+                _onlinePluginCatalog.value = dedupPlugins
+                triggerAutoTranslateStoreLists(dedupMcps, dedupSkills)
+                com.pocketforge.core.runtime.ExtensionStoreCatalog.saveCache(
+                    cacheFile,
+                    com.pocketforge.core.runtime.ExtensionStoreCache(
+                        updatedAtMs = System.currentTimeMillis(),
+                        mcps = dedupMcps,
+                        skills = dedupSkills,
+                        plugins = dedupPlugins
+                    )
+                )
+            }
+
+            _storeSourceSummary.value = when {
+                okSources.isNotEmpty() -> "在线已同步：${okSources.joinToString(" · ")}"
+                else -> "离线模式（网络不可达：${errors.firstOrNull().orEmpty()}）"
+            }
+            if (okSources.isEmpty() && errors.isNotEmpty()) {
+                _storeStatusBanner.value = "在线拉取失败：${errors.joinToString("；")}"
+            }
+            _isLoadingOnlineStore.value = false
+        }
+    }
+
+    fun loadMoreOnlineMcps(query: String = "") {
+        val cursor = _onlineMcpNextCursor.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isLoadingOnlineStore.value = true
+            runCatching {
+                com.pocketforge.core.runtime.ExtensionStoreCatalog.fetchOnlineMcpServers(
+                    query = query,
+                    cursor = cursor
+                )
+            }.onSuccess { page ->
+                _onlineMcpNextCursor.value = page.nextCursor
+                val merged = (_onlineMcpCatalog.value + page.items)
+                    .distinctBy { it.endpointUrl.lowercase() }
+                _onlineMcpCatalog.value = merged
+                triggerAutoTranslateStoreLists(merged, _onlineSkillCatalog.value)
+            }.onFailure { e ->
+                _storeStatusBanner.value = "加载更多失败：${e.message?.take(80)}"
+            }
+            _isLoadingOnlineStore.value = false
+        }
+    }
+
+    fun installMcpStoreItem(
+        item: com.pocketforge.core.runtime.McpStoreItem,
+        bearerToken: String = ""
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isSyncingMcp.value = true
+            try {
+                val existing = container.mcpClientManager.serversFlow.value
+                    .firstOrNull { it.endpointUrl.equals(item.endpointUrl, ignoreCase = true) }
+                container.mcpClientManager.upsertServer(
+                    name = item.name,
+                    endpointUrl = item.endpointUrl,
+                    bearerToken = bearerToken.ifBlank { existing?.bearerToken.orEmpty() },
+                    enabled = true,
+                    existingId = existing?.id
+                )
+                val statuses = container.mcpClientManager.syncAllServers(container.toolRegistry) { tools ->
+                    container.agentLoop.syncDynamicToolsByPrefix(
+                        com.pocketforge.core.runtime.McpClientManager.MCP_TOOL_PREFIX,
+                        tools
+                    )
+                }
+                val st = statuses.firstOrNull { it.config.endpointUrl.equals(item.endpointUrl, ignoreCase = true) }
+                _storeStatusBanner.value = if (st?.connected == true) {
+                    "✅ 已安装「${item.name}」并挂载 ${st.toolCount} 个外部工具"
+                } else {
+                    "⚠️ 已添加「${item.name}」，但握手未完成：${st?.lastError ?: "请检查网络或 Token"}"
+                }
+            } finally {
+                _isSyncingMcp.value = false
+            }
+        }
+    }
+
+    fun uninstallMcpByEndpoint(endpointUrl: String) {
+        val target = container.mcpClientManager.serversFlow.value
+            .firstOrNull { it.endpointUrl.equals(endpointUrl, ignoreCase = true) } ?: return
+        removeMcpServer(target.id)
+        _storeStatusBanner.value = "已卸载 MCP 服务「${target.name}」"
+    }
+
+    fun installSkillStoreItem(item: com.pocketforge.core.runtime.SkillStoreItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isLoadingOnlineStore.value = true
+            runCatching {
+                val githubPat = container.vault.getSecret(SecureVault.KEY_GITHUB_PAT)
+                val skill = if (item.downloadUrl.isNotBlank() && item.markdownBody.isBlank()) {
+                    val downloaded = com.pocketforge.core.runtime.ExtensionStoreCatalog.fetchSkillFromUrl(
+                        url = item.downloadUrl,
+                        githubToken = githubPat
+                    )
+                    downloaded.copy(id = item.id)
+                } else {
+                    com.pocketforge.core.memory.ProceduralSkill(
+                        id = item.id,
+                        name = item.name,
+                        description = item.description,
+                        triggers = item.triggers,
+                        markdownBody = item.markdownBody
+                    )
+                }
+                container.memoryEngine.saveProceduralSkill(skill)
+                _skills.value = container.memoryEngine.listProceduralSkills()
+                _storeStatusBanner.value = "✅ 已在线下载并安装技能「${skill.name}」，所有会话立即可调用"
+            }.onFailure { e ->
+                _storeStatusBanner.value = "下载安装技能失败：${e.message?.take(90)}"
+            }
+            _isLoadingOnlineStore.value = false
+        }
+    }
+
+    fun uninstallSkillById(skillId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.memoryEngine.deleteProceduralSkill(skillId)
+            _skills.value = container.memoryEngine.listProceduralSkills()
+            _storeStatusBanner.value = "已卸载技能 ($skillId)"
+        }
+    }
+
+    fun importSkillFromUrlOrMarkdown(input: String) {
+        val raw = input.trim()
+        if (raw.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isLoadingOnlineStore.value = true
+            runCatching {
+                val githubPat = container.vault.getSecret(SecureVault.KEY_GITHUB_PAT)
+                val skill = if (raw.startsWith("http://") || raw.startsWith("https://")) {
+                    com.pocketforge.core.runtime.ExtensionStoreCatalog.fetchSkillFromUrl(raw, githubPat)
+                } else {
+                    com.pocketforge.core.runtime.ExtensionStoreCatalog.parseImportedSkillMarkdown(raw)
+                }
+                container.memoryEngine.saveProceduralSkill(skill)
+                _skills.value = container.memoryEngine.listProceduralSkills()
+                _storeStatusBanner.value = "✅ 已在线导入并安装技能「${skill.name}」"
+            }.onFailure { e ->
+                _storeStatusBanner.value = "导入技能失败：${e.message?.take(90)}"
+            }
+            _isLoadingOnlineStore.value = false
+        }
+    }
+
+    fun installPluginBundle(bundle: com.pocketforge.core.runtime.PluginBundleItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isSyncingMcp.value = true
+            try {
+                val githubPat = container.vault.getSecret(SecureVault.KEY_GITHUB_PAT)
+                var installedSkillCount = 0
+                bundle.skillUrls.forEach { url ->
+                    runCatching {
+                        val sk = com.pocketforge.core.runtime.ExtensionStoreCatalog.fetchSkillFromUrl(url, githubPat)
+                        container.memoryEngine.saveProceduralSkill(sk)
+                        installedSkillCount++
+                    }
+                }
+                _skills.value = container.memoryEngine.listProceduralSkills()
+
+                bundle.mcpEndpoints.forEach { ref ->
+                    val existing = container.mcpClientManager.serversFlow.value
+                        .firstOrNull { it.endpointUrl.equals(ref.endpointUrl, ignoreCase = true) }
+                    container.mcpClientManager.upsertServer(
+                        name = ref.name,
+                        endpointUrl = ref.endpointUrl,
+                        bearerToken = existing?.bearerToken.orEmpty(),
+                        enabled = true,
+                        existingId = existing?.id
+                    )
+                }
+                if (bundle.mcpEndpoints.isNotEmpty()) {
+                    container.mcpClientManager.syncAllServers(container.toolRegistry) { tools ->
+                        container.agentLoop.syncDynamicToolsByPrefix(
+                            com.pocketforge.core.runtime.McpClientManager.MCP_TOOL_PREFIX,
+                            tools
+                        )
+                    }
+                }
+                _storeStatusBanner.value = "✅ 云端插件包「${bundle.name}」已装配（${bundle.mcpEndpoints.size} MCP + $installedSkillCount 技能）"
+            } finally {
+                _isSyncingMcp.value = false
+            }
+        }
+    }
+
+    fun uninstallPluginBundle(bundle: com.pocketforge.core.runtime.PluginBundleItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            bundle.mcpEndpoints.forEach { ref ->
+                container.mcpClientManager.serversFlow.value
+                    .firstOrNull { it.endpointUrl.equals(ref.endpointUrl, ignoreCase = true) }
+                    ?.let { container.mcpClientManager.removeServer(it.id) }
+            }
+            _skills.value = container.memoryEngine.listProceduralSkills()
+            syncAllMcpServers()
+            _storeStatusBanner.value = "已卸载插件包「${bundle.name}」关联的 MCP 服务"
+        }
+    }
+
+    fun addAutomationRule(
+        context: Context,
+        name: String,
+        prompt: String,
+        intervalMinutes: Long,
+        useDailyTime: Boolean = false,
+        dailyHour: Int = 8,
+        dailyMinute: Int = 30
+    ) {
+        if (prompt.isBlank()) return
+        val saved = container.automationStore.upsertRule(
+            com.pocketforge.core.runtime.AutomationRule(
+                name = name.ifBlank { "定时自动化任务" },
+                prompt = prompt,
+                intervalMinutes = intervalMinutes,
+                useDailyTime = useDailyTime,
+                dailyHour = dailyHour,
+                dailyMinute = dailyMinute,
+                enabled = true,
+                lastStatus = "已排程"
+            )
+        )
+        com.pocketforge.agent.service.AutomationSchedulerWorker.scheduleRule(context, saved)
+    }
+
+    fun toggleAutomationRule(context: Context, ruleId: String, enabled: Boolean) {
+        val updated = container.automationStore.setRuleEnabled(ruleId, enabled) ?: return
+        if (enabled) {
+            com.pocketforge.agent.service.AutomationSchedulerWorker.scheduleRule(context, updated)
+        } else {
+            com.pocketforge.agent.service.AutomationSchedulerWorker.cancelRule(context, ruleId)
+        }
+    }
+
+    fun runAutomationRuleNow(context: Context, ruleId: String) {
+        container.automationStore.recordRunResult(ruleId, "⏳ 正在后台执行…", "任务已派发至后台执行队列，完成后自动更新结果并推送通知。")
+        com.pocketforge.agent.service.AutomationSchedulerWorker.runRuleNow(context, ruleId)
+    }
+
+    fun deleteAutomationRule(context: Context, ruleId: String) {
+        com.pocketforge.agent.service.AutomationSchedulerWorker.cancelRule(context, ruleId)
+        container.automationStore.deleteRule(ruleId)
     }
 
     fun approveOrDeny(decision: ApprovalDecision) = container.agentLoop.resolveApproval(decision)

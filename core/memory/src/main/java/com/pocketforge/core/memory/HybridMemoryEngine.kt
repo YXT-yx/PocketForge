@@ -672,6 +672,12 @@ class HybridMemoryEngine(
         }.sortedByDescending { it.updatedAtMs }
     }
 
+    suspend fun deleteProceduralSkill(skillId: String): Boolean = withContext(Dispatchers.IO) {
+        val dir = File(workspace.skillsDir, skillId)
+        if (!dir.exists()) return@withContext false
+        dir.deleteRecursively()
+    }
+
     suspend fun matchRelevantSkills(userPrompt: String, limit: Int = 2): List<ProceduralSkill> {
         val lower = userPrompt.lowercase()
         val all = listProceduralSkills()

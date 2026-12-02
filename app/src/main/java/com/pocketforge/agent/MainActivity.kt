@@ -109,6 +109,8 @@ import com.pocketforge.core.runtime.LoopPhase
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private val pendingShareIntentFlow = kotlinx.coroutines.flow.MutableStateFlow<Intent?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -123,11 +125,24 @@ class MainActivity : ComponentActivity() {
         )
         val appContainer = (application as PocketForgeApplication).container
         applyDebugProvisioningIntent(intent, appContainer)
+        if (intent?.action == Intent.ACTION_SEND || intent?.action == Intent.ACTION_SEND_MULTIPLE) {
+            pendingShareIntentFlow.value = Intent(intent)
+            intent.action = Intent.ACTION_MAIN
+        }
 
         setContent {
             val vm: MainViewModel = viewModel(factory = MainViewModel.Factory(appContainer))
             val uiScale by vm.uiScaleFactor.collectAsState()
             val themeMode by vm.themeMode.collectAsState()
+            val incomingShare by pendingShareIntentFlow.collectAsState()
+
+            LaunchedEffect(incomingShare) {
+                val share = incomingShare ?: return@LaunchedEffect
+                pendingShareIntentFlow.value = null
+                if (vm.ingestSharedIntent(this@MainActivity, share)) {
+                    Toast.makeText(this@MainActivity, "已接收外部分享内容，已填入输入框", Toast.LENGTH_SHORT).show()
+                }
+            }
 
             PocketForgeTheme(uiScale = uiScale, themeMode = themeMode) {
                 val activeSpaceId by vm.activeSpaceId.collectAsState()
@@ -339,6 +354,16 @@ class MainActivity : ComponentActivity() {
                                                     forceMediaMode = true,
                                                     onBack = { vm.openFullscreenSub(FullscreenSubScreen.NONE) }
                                                 )
+                                                sub == FullscreenSubScreen.EXTENSION_STORE -> com.pocketforge.agent.ui.screens.ExtensionStoreScreen(
+                                                    vm = vm,
+                                                    onBack = { vm.openFullscreenSub(FullscreenSubScreen.NONE) },
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                                sub == FullscreenSubScreen.AUTOMATIONS -> com.pocketforge.agent.ui.screens.AutomationsScreen(
+                                                    vm = vm,
+                                                    onBack = { vm.openFullscreenSub(FullscreenSubScreen.NONE) },
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
                                                 isSettings -> {
                                                     MediaControlScreen(
                                                         vm = vm,
@@ -420,8 +445,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         val appContainer = (application as PocketForgeApplication).container
         applyDebugProvisioningIntent(intent, appContainer)
+        if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
+            pendingShareIntentFlow.value = Intent(intent)
+            intent.action = Intent.ACTION_MAIN
+        }
     }
 
     private fun applyDebugProvisioningIntent(intent: Intent?, appContainer: AppContainer) {

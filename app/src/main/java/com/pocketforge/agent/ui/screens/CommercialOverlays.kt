@@ -428,6 +428,28 @@ fun V5SessionDrawerSheet(
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    DrawerUtilityChip(
+                        label = "扩展商店",
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            onCloseDrawer()
+                            vm.openFullscreenSub(FullscreenSubScreen.EXTENSION_STORE)
+                        }
+                    )
+                    DrawerUtilityChip(
+                        label = "定时自动化",
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            onCloseDrawer()
+                            vm.openFullscreenSub(FullscreenSubScreen.AUTOMATIONS)
+                        }
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Surface(
