@@ -117,6 +117,25 @@ class ContextAutoCompactorTest {
     }
 
     @Test
+    fun stripsStaleInjectedMemoryBlocksFromOlderUserTurns() {
+        val history = mutableListOf(
+            ChatMessagePayload(
+                role = ChatRole.USER,
+                content = "第一轮问题\n\n<RUNTIME_ENV>\nADB ready\n</RUNTIME_ENV>\n<MEMORY_CONTEXT>\n旧记忆块A\n</MEMORY_CONTEXT>"
+            ),
+            ChatMessagePayload(role = ChatRole.ASSISTANT, content = "第一轮回复"),
+            ChatMessagePayload(
+                role = ChatRole.USER,
+                content = "第二轮问题\n\n<RUNTIME_ENV>\nADB ready\n</RUNTIME_ENV>\n<MEMORY_CONTEXT>\n最新记忆块B\n</MEMORY_CONTEXT>"
+            )
+        )
+        val saved = ContextAutoCompactor.stripStaleInjectedContext(history, keepLatestUserTurns = 1)
+        assertTrue(saved > 0)
+        assertEquals("第一轮问题", history[0].content)
+        assertTrue(history[2].content.contains("最新记忆块B"))
+    }
+
+    @Test
     fun skipsCompactionWhenBelowThresholdAndCountCap() {
         val history = mutableListOf(
             ChatMessagePayload(role = ChatRole.USER, content = "Hello"),

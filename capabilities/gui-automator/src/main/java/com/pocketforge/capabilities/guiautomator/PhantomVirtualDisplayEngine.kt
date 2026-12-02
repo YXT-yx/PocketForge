@@ -219,14 +219,27 @@ class PhantomVirtualDisplayEngine(
         }
     }
 
+    @Volatile
+    private var lastFrameCaptureMs: Long = 0L
+
     private fun createImageReader(w: Int, h: Int): ImageReader {
         val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
         reader.setOnImageAvailableListener({ ir ->
             val img = runCatching { ir.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
             try {
-                if (!_stateFlow.value.passwordPrivacyIntercepted) {
+                val now = System.currentTimeMillis()
+                val curState = _stateFlow.value
+                // Adaptive frame throttling prevents 60fps 4.15MB ARGB_8888 Bitmap GC churn & OOM:
+                // ~12 FPS (80ms) while cockpit/mini-window is visible, ~2 FPS (500ms) when collapsed in background.
+                val minIntervalMs = if (curState.pipMode == VirtualPipMode.MINI_WINDOW) 80L else 500L
+                val hasExistingFrame = _latestFrameFlow.value != null
+                if (hasExistingFrame && (now - lastFrameCaptureMs) < minIntervalMs) {
+                    return@setOnImageAvailableListener
+                }
+                if (!curState.passwordPrivacyIntercepted) {
                     val plane = img.planes.firstOrNull()
                     if (plane != null) {
+                        lastFrameCaptureMs = now
                         val buf = plane.buffer
                         buf.rewind()
                         val pixelStride = plane.pixelStride

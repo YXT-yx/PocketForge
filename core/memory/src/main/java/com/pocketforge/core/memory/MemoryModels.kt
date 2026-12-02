@@ -84,6 +84,31 @@ data class ProceduralSkill(
 )
 
 @Serializable
+data class SemanticChunkRecord(
+    val chunkId: String,
+    val category: String,
+    val title: String,
+    val content: String,
+    val vectorDim: Int = 0,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class DreamJournalEntry(
+    val id: String = UUID.randomUUID().toString(),
+    val timestampMs: Long = System.currentTimeMillis(),
+    val summary: String,
+    val mergedClusters: Int = 0,
+    val factsUpserted: Int = 0,
+    val factsRetired: Int = 0,
+    val coreBlocksUpdated: Int = 0,
+    val skillsDistilled: Int = 0,
+    val prunedNoise: Int = 0,
+    val usedLlm: Boolean = false,
+    val highlights: List<String> = emptyList()
+)
+
+@Serializable
 data class MemoryStats(
     val coreBlockCount: Int = 0,
     val semanticChunkCount: Int = 0,

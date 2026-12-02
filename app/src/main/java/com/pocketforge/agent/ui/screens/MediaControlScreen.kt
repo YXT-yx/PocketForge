@@ -136,12 +136,17 @@ fun MediaControlScreen(
     val themeMode by vm.themeMode.collectAsState()
     val mcpStatuses by vm.mcpServerStatuses.collectAsState()
     val isSyncingMcp by vm.isSyncingMcp.collectAsState()
+    val embeddingStatus by vm.embeddingStatusMessage.collectAsState()
+    val isTestingEmbedding by vm.isTestingEmbedding.collectAsState()
 
     var currentSubPage by rememberSaveable { mutableStateOf<SettingsSubPage?>(null) }
     var pickingRoleTarget by remember { mutableStateOf<Triple<SubAgentRole, String, Boolean>?>(null) }
     var rolePickerSearch by remember { mutableStateOf("") }
     var modelSearch by rememberSaveable { mutableStateOf("") }
     var openCodeKeyInput by rememberSaveable { mutableStateOf("") }
+    var embEndpointInput by rememberSaveable { mutableStateOf(vm.currentEmbeddingEndpoint()) }
+    var embModelInput by rememberSaveable { mutableStateOf(vm.currentEmbeddingModel()) }
+    var embKeyInput by rememberSaveable { mutableStateOf("") }
     var newProvName by rememberSaveable { mutableStateOf("") }
     var newProvUrl by rememberSaveable { mutableStateOf("") }
     var newProvKey by rememberSaveable { mutableStateOf("") }
@@ -333,6 +338,58 @@ fun MediaControlScreen(
                                             )
                                         }
                                     )
+                                }
+                            }
+
+                            V5SurfaceCard(color = V5Tokens.Colors.S1, padding = PaddingValues(V5Tokens.Space.md)) {
+                                Text("语义向量 Embedding（记忆引擎升级）", fontWeight = FontWeight.SemiBold, fontSize = V5Tokens.TypeSize.body)
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = embeddingStatus,
+                                    color = V5Tokens.Colors.TextSecondary,
+                                    fontSize = V5Tokens.TypeSize.caption
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = embEndpointInput,
+                                        onValueChange = { embEndpointInput = it },
+                                        label = { Text("Embedding Endpoint URL") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = embModelInput,
+                                        onValueChange = { embModelInput = it },
+                                        label = { Text("Embedding 模型（默认 nvidia/nemotron-3.5-embed-1b）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = embKeyInput,
+                                        onValueChange = { embKeyInput = it },
+                                        label = { Text("NVIDIA_API_KEY 或通用 Embedding Key") },
+                                        singleLine = true,
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        V5Button(
+                                            text = if (isTestingEmbedding) "测试中…" else "保存并测试向量",
+                                            enabled = !isTestingEmbedding,
+                                            onClick = {
+                                                vm.saveAndTestEmbeddingConfig(embEndpointInput, embModelInput, embKeyInput)
+                                                embKeyInput = ""
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        V5Button(
+                                            text = "重建旧记忆",
+                                            primary = false,
+                                            enabled = !isTestingEmbedding,
+                                            onClick = { vm.reindexMemoryWithCloudEmbedding() }
+                                        )
+                                    }
                                 }
                             }
 
@@ -617,6 +674,24 @@ fun MediaControlScreen(
                                             checked = shizukuAutoAuth,
                                             onCheckedChange = { vm.setShizukuAutoAuth(it) }
                                         )
+                                    }
+                                )
+                                V5SettingsRow(
+                                    icon = Icons.Rounded.Security,
+                                    title = "系统通知监听（通知感知）",
+                                    subtitle = if (com.pocketforge.core.runtime.NotificationInboxStore.isListenerConnected) {
+                                        "已连接 · 已缓存 ${com.pocketforge.core.runtime.NotificationInboxStore.count()} 条通知，Agent 可随时汇总或提取验证码"
+                                    } else {
+                                        "点此授权「通知使用权」，让 Agent 读取/汇总手机通知"
+                                    },
+                                    trailingText = if (com.pocketforge.core.runtime.NotificationInboxStore.isListenerConnected) "已开启" else "去授权",
+                                    onClick = {
+                                        runCatching {
+                                            context.startActivity(
+                                                android.content.Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }
                                     }
                                 )
                                 V5SettingsRow(

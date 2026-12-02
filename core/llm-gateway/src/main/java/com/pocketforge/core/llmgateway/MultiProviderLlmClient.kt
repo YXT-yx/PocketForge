@@ -82,9 +82,12 @@ class MultiProviderLlmClient(
 
         var lastError: Throwable? = null
         for (attempt in 0..2) {
-            if (attempt > 0) delay(900L * attempt)
-            val result = runCatching {
-                when (profile.provider) {
+            if (attempt > 0) {
+                onEvent(LlmStreamEvent.StreamReset)
+                delay(900L * attempt)
+            }
+            val result = try {
+                val res = when (profile.provider) {
                     ModelProviderType.OPENAI_COMPATIBLE -> executeOpenAiStream(
                         baseUrl = effectiveBaseUrl,
                         apiKey = apiKey,
@@ -118,17 +121,63 @@ class MultiProviderLlmClient(
                         onEvent = onEvent
                     )
                 }
+                Result.success(res)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                // Never swallow coroutine cancellation: stopping a task must abort immediately!
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
             }
             if (result.isSuccess) {
                 return@withContext AppResult.Success(result.getOrThrow())
             }
-            lastError = result.exceptionOrNull()
+            val err = result.exceptionOrNull()
+            lastError = err
+            if (err != null && !isRetryableError(err)) {
+                break
+            }
         }
 
         AppResult.Error(
-            message = "大模型网关请求失败 (${profile.name}): ${lastError?.message ?: "未知网络错误"}",
+            message = formatUserFacingLlmError(profile.name, lastError),
             cause = lastError
         )
+    }
+
+    companion object {
+        internal fun isRetryableError(error: Throwable): Boolean {
+            val msg = error.message.orEmpty().lowercase()
+            // Never waste time retrying permanent auth, permission, or malformed/overflow errors
+            if (msg.contains("http 400") || msg.contains("http 401") || msg.contains("http 403") || msg.contains("http 404")) {
+                return false
+            }
+            if (msg.contains("invalid_api_key") || msg.contains("context_length_exceeded") || msg.contains("maximum context length")) {
+                return false
+            }
+            // Retry rate limits (429), 5xx server errors, and transient network/socket timeouts
+            return msg.contains("http 429") ||
+                msg.contains("http 500") ||
+                msg.contains("http 502") ||
+                msg.contains("http 503") ||
+                msg.contains("http 504") ||
+                error is java.io.IOException ||
+                msg.contains("timeout") ||
+                msg.contains("reset") ||
+                msg.contains("eof")
+        }
+
+        internal fun formatUserFacingLlmError(profileName: String, error: Throwable?): String {
+            val raw = error?.message.orEmpty()
+            val lower = raw.lowercase()
+            val hint = when {
+                lower.contains("http 401") || lower.contains("invalid_api_key") -> "API Key 无效或已过期，请在设置中检查密钥"
+                lower.contains("http 403") -> "账号权限不足或额度已耗尽"
+                lower.contains("http 429") -> "触发服务商限流，稍后重试或切换其他模型"
+                lower.contains("context_length_exceeded") || lower.contains("maximum context length") -> "上下文长度超限"
+                else -> raw.ifBlank { "未知网络错误" }
+            }
+            return "大模型网关请求失败 ($profileName): $hint"
+        }
     }
 
     private fun executeOpenAiStream(
@@ -313,12 +362,25 @@ class MultiProviderLlmClient(
         val systemText = messages.filter { it.role == ChatRole.SYSTEM }.joinToString("\n\n") { it.content }
         val nonSystem = messages.filter { it.role != ChatRole.SYSTEM }
 
+        val enableAnthropicCache = baseUrl.contains("anthropic.com", ignoreCase = true)
         val bodyJson = buildJsonObject {
             put("model", modelId)
             put("max_tokens", 8192)
             put("temperature", temperature)
             put("stream", true)
-            if (systemText.isNotBlank()) put("system", systemText)
+            if (systemText.isNotBlank()) {
+                if (enableAnthropicCache) {
+                    put("system", buildJsonArray {
+                        add(buildJsonObject {
+                            put("type", "text")
+                            put("text", systemText)
+                            put("cache_control", buildJsonObject { put("type", "ephemeral") })
+                        })
+                    })
+                } else {
+                    put("system", systemText)
+                }
+            }
             put("messages", buildJsonArray {
                 for (msg in nonSystem) {
                     when (msg.role) {
@@ -378,11 +440,14 @@ class MultiProviderLlmClient(
             })
             if (tools.isNotEmpty() && profile.supportsTools) {
                 put("tools", buildJsonArray {
-                    for (tool in tools) {
+                    tools.forEachIndexed { idx, tool ->
                         add(buildJsonObject {
                             put("name", tool.name)
                             put("description", tool.description)
                             put("input_schema", tool.parametersSchema)
+                            if (enableAnthropicCache && idx == tools.lastIndex) {
+                                put("cache_control", buildJsonObject { put("type", "ephemeral") })
+                            }
                         })
                     }
                 })

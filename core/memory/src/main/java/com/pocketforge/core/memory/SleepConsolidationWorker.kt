@@ -23,8 +23,10 @@ class SleepConsolidationWorker(
 
     override suspend fun doWork(): Result {
         return runCatching {
-            val workspace = WorkspaceManager(applicationContext)
-            val engine = HybridMemoryEngine(applicationContext, workspace)
+            val engine = engineProvider?.invoke() ?: HybridMemoryEngine(
+                applicationContext,
+                WorkspaceManager(applicationContext)
+            )
             engine.runSleepConsolidation()
             Result.success()
         }.getOrElse {
@@ -34,6 +36,9 @@ class SleepConsolidationWorker(
 
     companion object {
         private const val UNIQUE_WORK_NAME = "pocketforge_sleep_memory_consolidation"
+
+        @Volatile
+        var engineProvider: (() -> HybridMemoryEngine)? = null
 
         fun schedule(context: Context) {
             val constraints = Constraints.Builder()

@@ -44,6 +44,10 @@ class SecureVault(context: Context?) {
         const val KEY_SHIZUKU_AUTO_AUTH = "shizuku_auto_auth_enabled"
         const val KEY_MCP_SERVERS_JSON = "mcp_external_servers_v1"
         const val KEY_STORE_FEED_URLS_JSON = "extension_store_feed_urls_v1"
+        const val KEY_HITL_POLICIES_JSON = "hitl_policy_rules_v1"
+        const val KEY_EMBEDDING_API_KEY = "embedding_provider_api_key"
+        const val KEY_EMBEDDING_BASE_URL = "embedding_provider_base_url"
+        const val KEY_EMBEDDING_MODEL = "embedding_provider_model_id"
     }
 
     private val prefs: SharedPreferences? = context?.applicationContext

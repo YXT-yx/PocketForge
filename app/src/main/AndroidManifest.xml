@@ -11,6 +11,7 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
     <application
         android:name=".PocketForgeApplication"
@@ -63,6 +64,29 @@
         <service
             android:name="com.pocketforge.capabilities.guiautomator.FloatingCapsuleService"
             android:exported="false" />
+
+        <!-- System Notification Listener Service for Agent Notification Digest & Triggers -->
+        <service
+            android:name=".service.PocketNotificationListenerService"
+            android:exported="true"
+            android:label="PocketForge 通知感知服务"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- Quick Settings Tile in System Notification Shade -->
+        <service
+            android:name=".service.PocketForgeQuickTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_launcher_pocketforge"
+            android:label="PocketForge AI"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
 
         <!-- System Accessibility GUI Agent Service -->
         <service

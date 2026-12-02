@@ -7,7 +7,8 @@ data class AutoCompactionOutcome(
     val didCompact: Boolean,
     val updatedUiMessages: List<AgentUiMessage>,
     val newMilestoneSummary: String?,
-    val estimatedSavedTokens: Int
+    val estimatedSavedTokens: Int,
+    val archivedTranscript: String = ""
 )
 
 /**
@@ -21,6 +22,39 @@ object ContextAutoCompactor {
 
     private const val KEEP_RECENT_TOOL_OUTPUTS = 3
     private const val TOOL_FOLD_CHAR_THRESHOLD = 280
+    private val RUNTIME_ENV_REGEX = Regex("<RUNTIME_ENV>[\\s\\S]*?</RUNTIME_ENV>\\s*", RegexOption.IGNORE_CASE)
+    private val MEMORY_CTX_REGEX = Regex("<MEMORY_CONTEXT>[\\s\\S]*?</MEMORY_CONTEXT>\\s*", RegexOption.IGNORE_CASE)
+
+    /**
+     * Strips stale `<RUNTIME_ENV>` and `<MEMORY_CONTEXT>` blocks from older USER messages,
+     * keeping only the newest [keepLatestUserTurns] user turns' injected context intact.
+     * Returns approximate saved tokens.
+     */
+    fun stripStaleInjectedContext(
+        conversationHistory: MutableList<ChatMessagePayload>,
+        keepLatestUserTurns: Int = 1
+    ): Int {
+        val userIndices = conversationHistory.indices.filter { idx ->
+            val msg = conversationHistory[idx]
+            msg.role == ChatRole.USER &&
+                (msg.content.contains("<RUNTIME_ENV>") || msg.content.contains("<MEMORY_CONTEXT>"))
+        }
+        if (userIndices.size <= keepLatestUserTurns) return 0
+        val toStrip = userIndices.dropLast(keepLatestUserTurns)
+        var savedChars = 0
+        for (idx in toStrip) {
+            val msg = conversationHistory[idx]
+            val cleaned = msg.content
+                .replace(RUNTIME_ENV_REGEX, "")
+                .replace(MEMORY_CTX_REGEX, "")
+                .trim()
+            if (cleaned.length < msg.content.length) {
+                savedChars += (msg.content.length - cleaned.length)
+                conversationHistory[idx] = msg.copy(content = cleaned.ifBlank { "[历史用户输入]" })
+            }
+        }
+        return savedChars / 3
+    }
 
     fun compactInPlace(
         conversationHistory: MutableList<ChatMessagePayload>,
@@ -39,6 +73,14 @@ object ContextAutoCompactor {
         var savedTokens = 0
         var didMutateHistory = false
         val milestoneLines = mutableListOf<String>()
+        val transcriptBuilder = StringBuilder()
+
+        // Stage 0: Strip stale <RUNTIME_ENV> / <MEMORY_CONTEXT> from older user turns
+        val staleCtxSaved = stripStaleInjectedContext(conversationHistory, keepLatestUserTurns = 1)
+        if (staleCtxSaved > 0) {
+            savedTokens += staleCtxSaved
+            didMutateHistory = true
+        }
 
         // -----------------------------------------------------------------
         // Stage 1: Fold older raw TOOL outputs in-place (100% pair-safe,
@@ -77,6 +119,18 @@ object ContextAutoCompactor {
                 removedSlice.forEach { msg ->
                     val approxTok = (msg.content.length / 3).coerceAtLeast(40)
                     savedTokens += approxTok
+                    if (transcriptBuilder.length < 12_000) {
+                        when (msg.role) {
+                            ChatRole.USER -> if (!msg.content.startsWith("[实时视觉帧")) {
+                                transcriptBuilder.appendLine("USER: ${msg.content.take(900)}")
+                            }
+                            ChatRole.TOOL -> transcriptBuilder.appendLine("TOOL(${msg.toolName ?: "tool"}): ${msg.content.take(700)}")
+                            ChatRole.ASSISTANT -> if (msg.content.isNotBlank()) {
+                                transcriptBuilder.appendLine("ASSISTANT: ${msg.content.take(900)}")
+                            }
+                            ChatRole.SYSTEM -> Unit
+                        }
+                    }
                     when (msg.role) {
                         ChatRole.USER -> {
                             if (!msg.content.startsWith("[实时视觉帧")) {
@@ -145,7 +199,8 @@ object ContextAutoCompactor {
             didCompact = didCompact,
             updatedUiMessages = updatedUi,
             newMilestoneSummary = milestone,
-            estimatedSavedTokens = totalSaved
+            estimatedSavedTokens = totalSaved,
+            archivedTranscript = transcriptBuilder.toString().trim()
         )
     }
 

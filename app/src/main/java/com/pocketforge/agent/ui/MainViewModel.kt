@@ -217,6 +217,15 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     private val _memorySearchHits = MutableStateFlow<List<HybridMemoryHit>>(emptyList())
     val memorySearchHits: StateFlow<List<HybridMemoryHit>> = _memorySearchHits.asStateFlow()
 
+    private val _semanticChunks = MutableStateFlow<List<com.pocketforge.core.memory.SemanticChunkRecord>>(emptyList())
+    val semanticChunks: StateFlow<List<com.pocketforge.core.memory.SemanticChunkRecord>> = _semanticChunks.asStateFlow()
+
+    private val _dreamJournal = MutableStateFlow<List<com.pocketforge.core.memory.DreamJournalEntry>>(emptyList())
+    val dreamJournal: StateFlow<List<com.pocketforge.core.memory.DreamJournalEntry>> = _dreamJournal.asStateFlow()
+
+    private val _isDreaming = MutableStateFlow(false)
+    val isDreaming: StateFlow<Boolean> = _isDreaming.asStateFlow()
+
     private val _auditLogs = MutableStateFlow<List<SecurityAuditLogRecord>>(emptyList())
     val auditLogs: StateFlow<List<SecurityAuditLogRecord>> = _auditLogs.asStateFlow()
 
@@ -273,14 +282,51 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     val automationRulesFlow: StateFlow<List<com.pocketforge.core.runtime.AutomationRule>> =
         container.automationStore.rulesFlow
 
-    private val _hitlPolicies = MutableStateFlow(
-        listOf(
-            HitlPolicyRule("hp_git_force", "Git 强制推送 / 覆盖远端分支", HitlPolicyMode.ASK_EVERY_TIME),
-            HitlPolicyRule("hp_ext_del", "清理外部公共存储目录文件", HitlPolicyMode.ASK_EVERY_TIME),
-            HitlPolicyRule("hp_vd_apk", "后台虚拟副屏静默安装自编 APK", HitlPolicyMode.AUTO_ALLOW),
-            HitlPolicyRule("hp_pay_pin", "虚拟副屏或浏览器涉及口令/支付框", HitlPolicyMode.ASK_EVERY_TIME)
-        )
+    private val _embeddingStatusMessage = MutableStateFlow(
+        if (container.cloudEmbeddingClient.isConfigured()) {
+            "已启用云端语义向量 (${container.cloudEmbeddingClient.currentModel()})"
+        } else {
+            "当前使用本地离线 256 维向量 · 可填入 NVIDIA_API_KEY 升级真实语义检索"
+        }
     )
+    val embeddingStatusMessage: StateFlow<String> = _embeddingStatusMessage.asStateFlow()
+    private val _isTestingEmbedding = MutableStateFlow(false)
+    val isTestingEmbedding: StateFlow<Boolean> = _isTestingEmbedding.asStateFlow()
+
+    fun currentEmbeddingEndpoint(): String = container.cloudEmbeddingClient.currentEndpoint()
+    fun currentEmbeddingModel(): String = container.cloudEmbeddingClient.currentModel()
+
+    fun saveAndTestEmbeddingConfig(endpointUrl: String, modelId: String, apiKey: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isTestingEmbedding.value = true
+            try {
+                if (endpointUrl.isNotBlank()) container.vault.putSecret(SecureVault.KEY_EMBEDDING_BASE_URL, endpointUrl.trim())
+                if (modelId.isNotBlank()) container.vault.putSecret(SecureVault.KEY_EMBEDDING_MODEL, modelId.trim())
+                if (apiKey.isNotBlank()) container.vault.putSecret(SecureVault.KEY_EMBEDDING_API_KEY, apiKey.trim())
+                val (ok, msg) = container.cloudEmbeddingClient.testConnection()
+                _embeddingStatusMessage.value = if (ok) "✅ $msg" else "⚠️ $msg"
+            } finally {
+                _isTestingEmbedding.value = false
+            }
+        }
+    }
+
+    fun reindexMemoryWithCloudEmbedding() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isTestingEmbedding.value = true
+            _embeddingStatusMessage.value = "正在用云端语义模型重建历史记忆向量…"
+            try {
+                val (upgraded, total) = container.memoryEngine.reindexAllChunksWithCloudEmbedding()
+                _embeddingStatusMessage.value = "✅ 已完成历史记忆向量升级：$upgraded / $total 条"
+            } catch (e: Throwable) {
+                _embeddingStatusMessage.value = "⚠️ 重建失败：${e.message?.take(90)}"
+            } finally {
+                _isTestingEmbedding.value = false
+            }
+        }
+    }
+
+    private val _hitlPolicies = MutableStateFlow(loadSavedHitlPolicies())
     val hitlPolicies: StateFlow<List<HitlPolicyRule>> = _hitlPolicies.asStateFlow()
 
     private val _docActionToast = MutableStateFlow("")
@@ -320,6 +366,7 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     val configuredSecrets = container.vault.configuredKeysFlow
 
     init {
+        container.agentLoop.hitlPolicyResolver = ::resolveHitlPolicyForTool
         ShizukuPrivilegeBridge.autoRequestEnabled = _shizukuAutoAuth.value
         ShizukuPrivilegeBridge.refreshStatus(allowAutoPrompt = false)
         container.vault.getSecret(SecureVault.KEY_GUARDRAIL_CONFIG)?.let { savedJson ->
@@ -1097,8 +1144,51 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
 
     fun cycleHitlPolicy(id: String) {
         val modes = HitlPolicyMode.entries
-        _hitlPolicies.value = _hitlPolicies.value.map {
+        val updated = _hitlPolicies.value.map {
             if (it.id == id) it.copy(mode = modes[(modes.indexOf(it.mode) + 1) % modes.size]) else it
+        }
+        _hitlPolicies.value = updated
+        persistHitlPolicies(updated)
+    }
+
+    private fun defaultHitlPolicies(): List<HitlPolicyRule> = listOf(
+        HitlPolicyRule("hp_git_force", "Git 强制推送 / 覆盖远端分支", HitlPolicyMode.ASK_EVERY_TIME),
+        HitlPolicyRule("hp_ext_del", "清理外部公共存储目录文件", HitlPolicyMode.ASK_EVERY_TIME),
+        HitlPolicyRule("hp_vd_apk", "后台虚拟副屏静默安装自编 APK", HitlPolicyMode.AUTO_ALLOW),
+        HitlPolicyRule("hp_pay_pin", "虚拟副屏或浏览器涉及口令/支付框", HitlPolicyMode.ASK_EVERY_TIME)
+    )
+
+    private fun loadSavedHitlPolicies(): List<HitlPolicyRule> {
+        val raw = container.vault.getSecret(SecureVault.KEY_HITL_POLICIES_JSON).orEmpty()
+        if (raw.isBlank()) return defaultHitlPolicies()
+        return runCatching {
+            val saved = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+                .decodeFromString<List<HitlPolicyRule>>(raw)
+            if (saved.isEmpty()) defaultHitlPolicies() else saved
+        }.getOrDefault(defaultHitlPolicies())
+    }
+
+    private fun persistHitlPolicies(list: List<HitlPolicyRule>) {
+        runCatching {
+            val encoded = kotlinx.serialization.json.Json.encodeToString(
+                kotlinx.serialization.builtins.ListSerializer(HitlPolicyRule.serializer()),
+                list
+            )
+            container.vault.putSecret(SecureVault.KEY_HITL_POLICIES_JSON, encoded)
+        }
+    }
+
+    private fun resolveHitlPolicyForTool(toolName: String, argsPreview: String): HitlPolicyMode? {
+        val rules = _hitlPolicies.value.associateBy { it.id }
+        val lowerArgs = argsPreview.lowercase()
+        return when {
+            toolName == "git_commit_and_push" && lowerArgs.contains("force") -> rules["hp_git_force"]?.mode
+            toolName == "privileged_shell_exec" && (lowerArgs.contains("rm ") || lowerArgs.contains("delete")) -> rules["hp_ext_del"]?.mode
+            toolName == "apk_install_and_verify" -> rules["hp_vd_apk"]?.mode
+            (toolName.startsWith("phantom_virtual_") || toolName.startsWith("gui_")) &&
+                (lowerArgs.contains("password") || lowerArgs.contains("pay") || lowerArgs.contains("支付") || lowerArgs.contains("密码")) ->
+                rules["hp_pay_pin"]?.mode
+            else -> null
         }
     }
 
@@ -1869,6 +1959,8 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
             _localRepos.value = container.localGitEngine.listLocalRepos()
             _coreBlocks.value = container.memoryEngine.getCoreBlocks()
             _graphTriples.value = container.memoryEngine.queryKnowledgeGraph(includeHistorical = true)
+            _semanticChunks.value = container.memoryEngine.listSemanticChunks(limit = 60)
+            _dreamJournal.value = container.memoryEngine.getDreamJournal()
             _skills.value = container.memoryEngine.listProceduralSkills()
             _auditLogs.value = container.memoryEngine.listSecurityAuditLogs()
             container.agentLoop.refreshSessionsList()
@@ -1925,14 +2017,15 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
                 cleanIntermediatesAfterSign = autoClean
             )
             _latestApkBuildResult.value = res
-            if (res.success && res.signedApkPath != null) {
-                container.sandboxGc.registerSessionDeliverableCopy(liveLoopState.value.sessionId, File(res.signedApkPath))
+            val signedPath = res.signedApkPath
+            if (res.success && signedPath != null) {
+                container.sandboxGc.registerSessionDeliverableCopy(liveLoopState.value.sessionId, File(signedPath))
             }
             _isBuildingApk.value = false
             refreshStorageScan()
-            if (res.success && andLaunchInVirtualScreen && res.signedApkPath != null) {
-                container.apkInstallerVerifier.installAndLaunchVerify(File(res.signedApkPath), res.packageName)
-                launchBuiltApkInVirtualScreen(res.packageName, "${res.projectName} · 虚拟屏实测", res.signedApkPath)
+            if (res.success && andLaunchInVirtualScreen && signedPath != null) {
+                container.apkInstallerVerifier.installAndLaunchVerify(File(signedPath), res.packageName)
+                launchBuiltApkInVirtualScreen(res.packageName, "${res.projectName} · 虚拟屏实测", signedPath)
             }
         }
     }
@@ -2023,12 +2116,37 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun triggerSleepConsolidationNow() {
+    fun deleteSemanticChunk(chunkId: String) {
         viewModelScope.launch {
-            val report = container.memoryEngine.runSleepConsolidation()
-            _docActionToast.value = report
-            showToastMessage(report)
-            refreshAllWorkspaces()
+            if (container.memoryEngine.deleteSemanticChunk(chunkId)) {
+                _semanticChunks.value = container.memoryEngine.listSemanticChunks(limit = 60)
+                _memorySearchHits.value = _memorySearchHits.value.filterNot { it.chunkId == chunkId }
+                showToastMessage("已删除该条语义记忆")
+            }
+        }
+    }
+
+    fun deleteKnowledgeTriple(tripleId: String) {
+        viewModelScope.launch {
+            if (container.memoryEngine.deleteKnowledgeTriple(tripleId)) {
+                _graphTriples.value = container.memoryEngine.queryKnowledgeGraph(includeHistorical = true)
+                showToastMessage("已删除该条知识图谱事实")
+            }
+        }
+    }
+
+    fun triggerSleepConsolidationNow() {
+        if (_isDreaming.value) return
+        viewModelScope.launch {
+            _isDreaming.value = true
+            try {
+                val report = container.memoryEngine.runSleepConsolidation()
+                _docActionToast.value = report
+                showToastMessage(report)
+                refreshAllWorkspaces()
+            } finally {
+                _isDreaming.value = false
+            }
         }
     }
 

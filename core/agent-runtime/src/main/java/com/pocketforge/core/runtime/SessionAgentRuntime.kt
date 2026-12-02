@@ -43,6 +43,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -70,7 +71,8 @@ class SessionAgentRuntime(
     private val catalogService: DynamicModelCatalogService? = null,
     private val sandboxGc: SessionSandboxGcManager? = null,
     var runtimeEnvironmentProvider: (() -> String)? = null,
-    private val executionGate: Mutex = Mutex()
+    private val executionGate: Mutex = Mutex(),
+    var hitlPolicyResolver: ((toolName: String, argsPreview: String) -> com.pocketforge.core.common.HitlPolicyMode?)? = null
 ) {
     val toolRegistry: ToolRegistry = baseToolRegistry.copy()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -110,6 +112,8 @@ class SessionAgentRuntime(
     private var steeringVersion: Long = 0L
     @Volatile
     private var lastPlanUpdateStep: Int = 0
+    @Volatile
+    private var lastReportedPromptTokens: Int = 0
     private var pendingApprovalDeferred: CompletableDeferred<ApprovalDecision>? = null
 
     init {
@@ -529,12 +533,21 @@ class SessionAgentRuntime(
         val cfg = _contextConfigFlow.value
         val active = _uiMessages.value.filterNot { it.excludedFromContext }
         val toolToks = active.sumOf { it.toolRawTokens }
-        val chatToks = active.sumOf { (it.estimatedTokens - it.toolRawTokens).coerceAtLeast(40) }
+        val estChatToks = active.sumOf { (it.estimatedTokens - it.toolRawTokens).coerceAtLeast(40) }
+        val sysToks = 2_400
+        val memToks = 3_200
+        val schemaToks = (toolRegistry.listAll().size * 180).coerceAtLeast(3_600)
+        val estTotal = sysToks + memToks + schemaToks + estChatToks + toolToks
+        val calibratedChatToks = if (lastReportedPromptTokens > 0 && lastReportedPromptTokens > estTotal) {
+            estChatToks + (lastReportedPromptTokens - estTotal)
+        } else {
+            estChatToks
+        }
         _contextBreakdownFlow.value = ContextBreakdownSnapshot(
-            systemTokens = 2_400,
-            memoryTokens = 3_200,
-            toolSchemaTokens = (toolRegistry.listAll().size * 180).coerceAtLeast(3_600),
-            conversationTokens = chatToks,
+            systemTokens = sysToks,
+            memoryTokens = memToks,
+            toolSchemaTokens = schemaToks,
+            conversationTokens = calibratedChatToks,
             toolRawOutputTokens = toolToks,
             maxWindowTokens = cfg.maxWindowTokens,
             compactedSummary = compactedMilestones.lastOrNull().orEmpty(),
@@ -912,13 +925,6 @@ class SessionAgentRuntime(
         }
         val attachmentContext = attachments.filter { it.base64Data == null }
             .joinToString("\n") { "[附件文件: ${it.name} | MIME=${it.mimeType} | 本地路径=${it.localPath}]" }
-        val enrichedPrompt = if (attachmentContext.isNotEmpty()) "$userPrompt\n\n$attachmentContext" else userPrompt
-
-        conversationHistory += ChatMessagePayload(
-            role = ChatRole.USER,
-            content = enrichedPrompt,
-            images = inlineImages
-        )
 
         _liveState.update {
             it.copy(
@@ -934,7 +940,45 @@ class SessionAgentRuntime(
             )
         }
 
+        // Prompt-Cache-Friendly Architecture:
+        // Attach dynamic memory & live environment snapshot to the user turn ONCE,
+        // keeping the SYSTEM prompt 100% static so KV-cache prefixes hit across all steps!
         val memoryBlock = memoryEngine.buildSystemMemoryPrompt(userPrompt)
+        val liveEnvSection = runtimeEnvironmentProvider?.invoke()?.takeIf { it.isNotBlank() }
+            ?.let { "### 当前设备实时权限与环境状态（以本实时探测为准）：\n$it" }
+            .orEmpty()
+        val dynamicTurnContext = buildString {
+            if (liveEnvSection.isNotBlank()) {
+                appendLine("<RUNTIME_ENV>")
+                appendLine(liveEnvSection)
+                appendLine("</RUNTIME_ENV>")
+            }
+            if (memoryBlock.isNotBlank()) {
+                appendLine(memoryBlock)
+            }
+        }.trim()
+
+        val enrichedPrompt = buildString {
+            append(userPrompt)
+            if (attachmentContext.isNotEmpty()) {
+                append("\n\n")
+                append(attachmentContext)
+            }
+            if (dynamicTurnContext.isNotEmpty()) {
+                append("\n\n")
+                append(dynamicTurnContext)
+            }
+        }
+
+        // Strip stale <RUNTIME_ENV> & <MEMORY_CONTEXT> from older user turns before adding the fresh turn
+        ContextAutoCompactor.stripStaleInjectedContext(conversationHistory, keepLatestUserTurns = 0)
+
+        conversationHistory += ChatMessagePayload(
+            role = ChatRole.USER,
+            content = enrichedPrompt,
+            images = inlineImages
+        )
+
         val collectedTraces = mutableListOf<ToolExecutionTrace>()
         val usedToolNames = linkedSetOf<String>()
         val errorStreakMap = mutableMapOf<String, Int>()
@@ -943,6 +987,10 @@ class SessionAgentRuntime(
         var finalAnswer = ""
         val cumulativeThinking = StringBuilder()
         var step = 0
+        var overflowRetries = 0
+        var verificationNudges = 0
+        var lastStepHadFailure = false
+        val staticSystemPrompt = buildStaticMasterSystemPrompt()
 
         try {
             while (currentCoroutineContext().isActive) {
@@ -989,7 +1037,7 @@ class SessionAgentRuntime(
                 if ((cfg.autoCompactThresholdPct > 0 && curBreak.fillPercent >= cfg.autoCompactThresholdPct) ||
                     conversationHistory.size > 48
                 ) {
-                    compactHistorySafelyIfNeeded()
+                    compactHistorySafelyIfNeeded(profile)
                 }
 
                 // Loop Token Budget Circuit Breaker (0 or negative = Unlimited!)
@@ -1028,8 +1076,14 @@ class SessionAgentRuntime(
                     )
                 }
 
-                val systemPrompt = buildMasterSystemPrompt(memoryBlock)
-                val windowMessages = buildPairSafeWindowMessages(systemPrompt, conversationHistory)
+                val rawWindow = buildPairSafeWindowMessages(staticSystemPrompt, conversationHistory)
+                val planTail = buildPlanPromptSection()
+                val windowMessages = if (planTail.isNotBlank() && rawWindow.size > 1) {
+                    val last = rawWindow.last()
+                    rawWindow.dropLast(1) + last.copy(content = "${last.content}\n\n$planTail")
+                } else {
+                    rawWindow
+                }
                 val schemas = toolRegistry.schemasForRole(SubAgentRole.LEAD_ORCHESTRATOR)
                 val steeringAtTurnStart = steeringVersion
 
@@ -1040,6 +1094,9 @@ class SessionAgentRuntime(
                     sessionId = _liveState.value.sessionId
                 ) { ev ->
                     when (ev) {
+                        is LlmStreamEvent.StreamReset -> _liveState.update { s ->
+                            s.copy(streamingAnswer = "", streamingThinking = "")
+                        }
                         is LlmStreamEvent.ThinkingDelta -> _liveState.update { s ->
                             s.copy(streamingThinking = (s.streamingThinking + ev.delta).takeLast(3000))
                         }
@@ -1051,6 +1108,24 @@ class SessionAgentRuntime(
                 }
 
                 if (turnResult is AppResult.Error) {
+                    val errLower = turnResult.message.lowercase()
+                    val isOverflow = errLower.contains("context_length_exceeded") ||
+                        errLower.contains("maximum context length") ||
+                        errLower.contains("too many tokens") ||
+                        errLower.contains("上下文长度超限") ||
+                        errLower.contains("prompt is too long")
+                    if (isOverflow && overflowRetries < 2) {
+                        overflowRetries++
+                        forceOverflowCompaction()
+                        _liveState.update {
+                            it.copy(
+                                phase = LoopPhase.COMPACTING,
+                                streamingAnswer = "",
+                                statusHeadline = "检测到上下文超限，已自动紧急压缩并无缝重试 (第 $overflowRetries 次)..."
+                            )
+                        }
+                        continue
+                    }
                     queuePaused = true
                     finalAnswer = "网关请求中断：${turnResult.message}"
                     _liveState.update {
@@ -1072,6 +1147,10 @@ class SessionAgentRuntime(
                 }
 
                 val response = (turnResult as AppResult.Success).data
+                if (response.inputTokens > 0) {
+                    lastReportedPromptTokens = response.inputTokens
+                    recalculateContextBreakdown()
+                }
                 taskConsumedTokens += (response.inputTokens + response.outputTokens)
                 if (response.thinkingText.isNotBlank()) {
                     cumulativeThinking.appendLine(response.thinkingText)
@@ -1142,6 +1221,36 @@ class SessionAgentRuntime(
                         persistCheckpoint()
                         continue
                     }
+
+                    // Verification Gate: prevent premature victory if the last tool batch failed
+                    // or explicit plan checklist items remain IN_PROGRESS / PENDING (at most 1 nudge).
+                    val unfinishedPlan = _liveState.value.planSteps.filter {
+                        it.status == PlanStepStatus.IN_PROGRESS || it.status == PlanStepStatus.PENDING
+                    }
+                    if (verificationNudges == 0 && (lastStepHadFailure || (unfinishedPlan.isNotEmpty() && collectedTraces.isNotEmpty()))) {
+                        verificationNudges++
+                        val reason = buildString {
+                            if (lastStepHadFailure) append("上一轮存在工具执行失败，尚未验证恢复；")
+                            if (unfinishedPlan.isNotEmpty()) {
+                                append("计划清单仍有未完成项：${unfinishedPlan.joinToString("、") { it.title }}。")
+                            }
+                        }
+                        conversationHistory += ChatMessagePayload(
+                            role = ChatRole.USER,
+                            content = "[SYSTEM_VERIFICATION_GATE] 收尾自检未通过：$reason 请先用工具复核或完成剩余步骤（若确实受阻或已完成，请调用 `plan_update_checklist` 如实更新状态），确认无误后再给出最终交付答复。"
+                        )
+                        _liveState.update {
+                            it.copy(
+                                phase = LoopPhase.VERIFYING,
+                                activeToolNames = emptyList(),
+                                statusHeadline = "收尾自检门禁触发 · 正在复核验证结果...",
+                                streamingAnswer = "",
+                                streamingThinking = ""
+                            )
+                        }
+                        continue
+                    }
+
                     _liveState.update {
                         it.copy(
                             phase = LoopPhase.COMPLETED,
@@ -1182,6 +1291,7 @@ class SessionAgentRuntime(
                 )
 
                 var repeatedFailureDetected = false
+                var batchHadFailure = false
                 for ((call, trace, rawOut) in toolOutcomes) {
                     usedToolNames += call.name
                     collectedTraces += trace
@@ -1229,10 +1339,27 @@ class SessionAgentRuntime(
                     }
 
                     if (!rawOut.success) {
+                        batchHadFailure = true
                         val fp = "${call.name}|${call.argumentsJson.hashCode()}|${rawOut.text.take(100).hashCode()}"
                         val streak = (errorStreakMap[fp] ?: 0) + 1
                         errorStreakMap[fp] = streak
                         if (streak >= guardrails.maxIdenticalErrorStreak) repeatedFailureDetected = true
+                    }
+                }
+                lastStepHadFailure = batchHadFailure
+
+                if (steeringVersion != steeringAtTurnStart) {
+                    // Mid-loop steering received while tools were executing: reset failure streaks
+                    // and verification nudges so the next LLM turn pivots cleanly to the new direction.
+                    errorStreakMap.clear()
+                    verificationNudges = 0
+                    lastStepHadFailure = false
+                    _liveState.update {
+                        it.copy(
+                            phase = LoopPhase.PLANNING,
+                            activeToolNames = emptyList(),
+                            statusHeadline = "已吸收插入指令 · 正在按新方向调整计划..."
+                        )
                     }
                 }
 
@@ -1274,7 +1401,7 @@ class SessionAgentRuntime(
             if ((endCfg.autoCompactThresholdPct > 0 && endBreak.fillPercent >= endCfg.autoCompactThresholdPct) ||
                 conversationHistory.size > 48
             ) {
-                compactHistorySafelyIfNeeded()
+                compactHistorySafelyIfNeeded(profile)
             }
             persistCheckpoint()
             refreshSessionsList()
@@ -1324,7 +1451,7 @@ class SessionAgentRuntime(
         }
     }
 
-    private fun compactHistorySafelyIfNeeded() {
+    private suspend fun compactHistorySafelyIfNeeded(activeProfile: ModelProfile? = null) {
         recalculateContextBreakdown()
         val curBreak = _contextBreakdownFlow.value
         val cfg = _contextConfigFlow.value
@@ -1339,16 +1466,75 @@ class SessionAgentRuntime(
 
         val savedK = (outcome.estimatedSavedTokens / 1000.0).coerceAtLeast(0.5)
         savedTokensAccumulatorK += savedK
-        if (!outcome.newMilestoneSummary.isNullOrBlank()) {
-            compactedMilestones += outcome.newMilestoneSummary
+        if (lastReportedPromptTokens > 0) {
+            lastReportedPromptTokens = (lastReportedPromptTokens - outcome.estimatedSavedTokens).coerceAtLeast(0)
+        }
+
+        // Upgrade mechanical summary to LLM Structured Semantic Summary when an archived transcript is available
+        var finalMilestone = outcome.newMilestoneSummary
+        if (activeProfile != null && outcome.archivedTranscript.length >= 300) {
+            val compactorProfile = catalogService?.resolveProfileForRole(
+                SubAgentRole.CONTEXT_COMPACTOR,
+                activeProfile
+            ) ?: activeProfile
+            val llmSummary = withTimeoutOrNull(20_000L) {
+                runCatching {
+                    val res = llmClient.streamChatCompletion(
+                        profile = compactorProfile,
+                        messages = listOf(
+                            ChatMessagePayload(
+                                role = ChatRole.SYSTEM,
+                                content = "你是上下文语义压缩专员。请将以下即将归档的历史对话压缩为极简、高信息密度的 4 段中文交接单（总字数 ≤ 450 字），绝不遗漏关键文件路径、报错原因、用户约束或未完成事项：\n1. 核心目标与约束\n2. 已完成修改与产物路径\n3. 关键发现与决策\n4. 未完成事项"
+                            ),
+                            ChatMessagePayload(
+                                role = ChatRole.USER,
+                                content = outcome.archivedTranscript.take(10_000)
+                            )
+                        ),
+                        tools = emptyList(),
+                        sessionId = "${_liveState.value.sessionId}_compact",
+                        temperature = 0.1
+                    ) {}
+                    (res as? AppResult.Success)?.data?.assistantText?.trim()
+                }.getOrNull()
+            }
+            if (!llmSummary.isNullOrBlank() && llmSummary.length >= 40) {
+                finalMilestone = "AI 语义阶段归档 #${compactedMilestones.size + 1}:\n$llmSummary"
+            }
+        }
+
+        if (!finalMilestone.isNullOrBlank()) {
+            compactedMilestones += finalMilestone
         }
         _uiMessages.value = outcome.updatedUiMessages
         _liveState.update {
             it.copy(
                 phase = LoopPhase.COMPACTING,
                 compactionCount = it.compactionCount + 1,
-                statusHeadline = "已自动折叠上下文（释放约 ${String.format("%.1f", savedK)}K Token）..."
+                statusHeadline = "已自动语义压缩上下文（释放约 ${String.format("%.1f", savedK)}K Token）..."
             )
+        }
+        recalculateContextBreakdown()
+    }
+
+    private fun forceOverflowCompaction() {
+        val cfg = _contextConfigFlow.value
+        val outcome = ContextAutoCompactor.compactInPlace(
+            conversationHistory = conversationHistory,
+            uiMessages = _uiMessages.value,
+            config = cfg.copy(autoCompactThresholdPct = 1, keepRecentTurns = 1),
+            currentFillPercent = 100,
+            milestoneIndex = compactedMilestones.size + 1
+        )
+        if (outcome.didCompact) {
+            val savedK = (outcome.estimatedSavedTokens / 1000.0).coerceAtLeast(1.0)
+            savedTokensAccumulatorK += savedK
+            lastReportedPromptTokens = (lastReportedPromptTokens - outcome.estimatedSavedTokens).coerceAtLeast(0)
+            if (!outcome.newMilestoneSummary.isNullOrBlank()) {
+                compactedMilestones += outcome.newMilestoneSummary
+            }
+            _uiMessages.value = outcome.updatedUiMessages
+            _liveState.update { it.copy(compactionCount = it.compactionCount + 1) }
         }
         recalculateContextBreakdown()
     }
@@ -1394,9 +1580,29 @@ class SessionAgentRuntime(
                     return@async Triple(call, trace, out)
                 }
 
-                if ((tool.riskLevel == RiskLevel.HIGH_RISK || tool.riskLevel == RiskLevel.CRITICAL) &&
-                    call.name !in sessionApprovedTools
-                ) {
+                val hitlOverride = hitlPolicyResolver?.invoke(call.name, call.argumentsJson)
+                if (hitlOverride == com.pocketforge.core.common.HitlPolicyMode.BLOCK_STRICT) {
+                    val blockedOut = ToolOutput(false, "安全门禁策略已设为「严禁调用」，已拦截 `${call.name}`。")
+                    val blockedTrace = ToolExecutionTrace(
+                        stepIndex = stepIndex,
+                        role = role,
+                        toolName = call.name,
+                        argsSummary = call.argumentsJson.take(120),
+                        outputPreview = blockedOut.text,
+                        success = false,
+                        durationMs = System.currentTimeMillis() - startMs
+                    )
+                    return@async Triple(call, blockedTrace, blockedOut)
+                }
+
+                val requiresApproval = when (hitlOverride) {
+                    com.pocketforge.core.common.HitlPolicyMode.AUTO_ALLOW -> false
+                    com.pocketforge.core.common.HitlPolicyMode.ASK_EVERY_TIME -> call.name !in sessionApprovedTools
+                    else -> (tool.riskLevel == RiskLevel.HIGH_RISK || tool.riskLevel == RiskLevel.CRITICAL) &&
+                        call.name !in sessionApprovedTools
+                }
+
+                if (requiresApproval) {
                     val approvalReq = ApprovalRequest(
                         toolName = call.name,
                         summary = tool.description,
@@ -1680,17 +1886,17 @@ class SessionAgentRuntime(
         }
     }
 
-    private fun buildMasterSystemPrompt(memoryContext: String): String {
+    /**
+     * Pure Static System Prompt (100% byte-identical across all turns in a session)
+     * so provider KV / Prompt Caching (OpenAI / DeepSeek / Anthropic / Gemini) achieves maximum prefix hit rate.
+     */
+    private fun buildStaticMasterSystemPrompt(): String {
         val persona = SessionPersonaPreset.defaults().find { it.id == _liveState.value.personaId }
             ?: SessionPersonaPreset.defaults().first()
-        val liveEnvSection = runtimeEnvironmentProvider?.invoke()?.takeIf { it.isNotBlank() }
-            ?.let { "\n### 当前设备实时权限与环境状态（以本实时探测为准）：\n$it\n" }
-            .orEmpty()
-        val planSection = buildPlanPromptSection()
         return """
             你是 **PocketForge（掌上智造 V5.0）** —— 运行在 Android 设备上的商业级纯端侧无上限自主智能体（零 Linux 容器依赖）。
             当前会话角色预设：【${persona.name}】— ${persona.systemDirective}
-            $liveEnvSection
+
             ### 核心自主执行准则（No-Stop Until Verified）：
             1. **无步数上限持续推进**：你处于无死板步数限制的自主闭环模式，必须持续推进直至目标 100% 完成验收！
             2. **特权与工具精准选用**：当用户询问权限状态或需执行系统级诊断/安装/Shell 命令时，优先调用 `system_privilege_status` 或 `privileged_shell_exec` 实测核验，切勿用 `phantom_virtual_launch_app` 盲测特权状态！
@@ -1702,9 +1908,7 @@ class SessionAgentRuntime(
             6. **交付格式**：最终汇报使用清晰的 Markdown 结构与产物路径。
             7. **执行中插入指令与目标重排**：当用户在你执行任务时插入新指令，必须重新编排计划：新增任务加入计划并安排顺序，用户取消的任务从计划中删除，已完成步骤标 DONE、当前步骤标 IN_PROGRESS；不要忽略，也不要等任务结束后才处理。
             8. **受阻自愈与计划回退**：如果某一步连续 2-3 次失败，或连续多步没有进展，禁止死循环：先将该步骤标记 BLOCKED，再插入“调研/学习”子步骤（优先使用 `github_search_repos` / `web_multi_search` / `web_extract_clean_markdown` 查资料或现成做法）；学完后把学习步骤标 DONE，把原步骤恢复 IN_PROGRESS，并用新方法继续原计划。不要因为一次失败就放弃整个目标，也不要原样重复失败做法。
-
-            $planSection
-            $memoryContext
+            9. **大输出按需查阅**：当工具返回 `[ARTIFACT_OFFLOADED id=...]` 时，说明完整日志已安全落盘，可按需调用 `artifact_read_range` 或 `artifact_grep` 精准查看关键行，无需重复运行同一命令。
         """.trimIndent()
     }
 }

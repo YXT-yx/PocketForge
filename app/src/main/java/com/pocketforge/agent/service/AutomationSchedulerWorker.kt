@@ -70,45 +70,107 @@ class AutomationSchedulerWorker(
 
             val sysMsg = ChatMessagePayload(
                 role = ChatRole.SYSTEM,
-                content = "你是 PocketForge 后台定时自动化助手。请高效、结构化地完成用户的定时任务指令，使用简洁清晰的简体中文输出可直接阅读的结果摘要。\n\n[用户核心记忆上下文]\n$memorySummary"
+                content = "你是 PocketForge 后台定时自动化助手。你可以调用联网检索、网页提取、本机通知读取、记忆检索以及已挂载的外部 MCP 工具来获取真实最新信息，然后用简洁清晰的简体中文输出可直接阅读的结果摘要。\n\n[用户核心记忆上下文]\n$memorySummary"
             )
             val userMsg = ChatMessagePayload(
                 role = ChatRole.USER,
                 content = "【定时任务：${rule.name}】\n${rule.prompt}"
             )
 
-            val res = container.llmClient.streamChatCompletion(
-                profile = activeProfile,
-                messages = listOf(sysMsg, userMsg),
-                tools = emptyList(),
-                sessionId = "auto_run_$ruleId",
-                temperature = 0.3
-            ) {}
+            // Expose safe read-only + MCP tools so scheduled tasks can fetch live data
+            val allowedNames = setOf(
+                "web_multi_search",
+                "web_extract_clean_markdown",
+                "device_read_notifications",
+                "memory_hybrid_search",
+                "github_search_repos"
+            )
+            val availableTools = container.toolRegistry.listAll().filter { tool ->
+                tool.name in allowedNames || tool.name.startsWith(com.pocketforge.core.runtime.McpClientManager.MCP_TOOL_PREFIX)
+            }
+            val toolSchemas = availableTools.map { t ->
+                com.pocketforge.core.llmgateway.ToolSchemaSpec(t.name, t.description, t.parametersSchema)
+            }
+            val toolMap = availableTools.associateBy { it.name }
+            val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+            val messages = mutableListOf(sysMsg, userMsg)
+            var finalReply = ""
+            var lastErrorMsg: String? = null
 
-            when (res) {
-                is AppResult.Success -> {
-                    val reply = res.data.assistantText.trim().ifBlank { "任务已完成（无文本输出）" }
-                    container.automationStore.recordRunResult(ruleId, "✅ 执行成功", reply)
-                    runCatching {
-                        container.memoryEngine.storeSemanticChunk(
-                            category = "automation_report",
-                            title = "定时任务回执: ${rule.name}",
-                            content = reply.take(2000)
+            for (step in 1..4) {
+                val res = container.llmClient.streamChatCompletion(
+                    profile = activeProfile,
+                    messages = messages,
+                    tools = if (step < 4) toolSchemas else emptyList(),
+                    sessionId = "auto_run_$ruleId",
+                    temperature = 0.3
+                ) {}
+                when (res) {
+                    is AppResult.Error -> {
+                        lastErrorMsg = res.message
+                        break
+                    }
+                    is AppResult.Success -> {
+                        val turn = res.data
+                        if (turn.toolCalls.isEmpty()) {
+                            finalReply = turn.assistantText.trim()
+                            break
+                        }
+                        messages += ChatMessagePayload(
+                            role = ChatRole.ASSISTANT,
+                            content = turn.assistantText,
+                            toolCalls = turn.toolCalls
                         )
+                        val execCtx = com.pocketforge.core.runtime.ToolExecutionContext(
+                            sessionId = "auto_run_$ruleId",
+                            currentRole = com.pocketforge.core.common.SubAgentRole.DEEP_RESEARCHER,
+                            workspace = container.workspace,
+                            artifactStore = container.artifactStore,
+                            memoryEngine = container.memoryEngine
+                        )
+                        for (tc in turn.toolCalls.take(4)) {
+                            val tool = toolMap[tc.name]
+                            val toolOutText = if (tool == null) {
+                                "工具 `${tc.name}` 在后台定时任务模式下不可用。"
+                            } else {
+                                runCatching {
+                                    val argsObj = json.parseToJsonElement(tc.argumentsJson) as? kotlinx.serialization.json.JsonObject
+                                        ?: kotlinx.serialization.json.buildJsonObject {}
+                                    tool.execute(argsObj, execCtx).text.take(4000)
+                                }.getOrElse { e -> "工具执行异常: ${e.message}" }
+                            }
+                            messages += ChatMessagePayload(
+                                role = ChatRole.TOOL,
+                                content = toolOutText,
+                                toolCallId = tc.id,
+                                toolName = tc.name
+                            )
+                        }
                     }
-                    if (rule.notifyOnComplete) {
-                        postResultNotification("定时任务完成 · ${rule.name}", reply.take(500))
-                    }
-                    Result.success()
                 }
-                is AppResult.Error -> {
-                    val errText = "执行失败：${res.message}"
-                    container.automationStore.recordRunResult(ruleId, "⚠️ 执行失败", errText)
-                    if (rule.notifyOnComplete) {
-                        postResultNotification("定时任务异常 · ${rule.name}", errText)
-                    }
-                    Result.success()
+            }
+
+            if (lastErrorMsg != null && finalReply.isBlank()) {
+                val errText = "执行失败：$lastErrorMsg"
+                container.automationStore.recordRunResult(ruleId, "⚠️ 执行失败", errText)
+                if (rule.notifyOnComplete) {
+                    postResultNotification("定时任务异常 · ${rule.name}", errText)
                 }
+                Result.success()
+            } else {
+                val reply = finalReply.ifBlank { "任务已完成（无文本输出）" }
+                container.automationStore.recordRunResult(ruleId, "✅ 执行成功", reply)
+                runCatching {
+                    container.memoryEngine.storeSemanticChunk(
+                        category = "automation_report",
+                        title = "定时任务回执: ${rule.name}",
+                        content = reply.take(2000)
+                    )
+                }
+                if (rule.notifyOnComplete) {
+                    postResultNotification("定时任务完成 · ${rule.name}", reply.take(500))
+                }
+                Result.success()
             }
         } catch (e: Throwable) {
             val errText = "运行异常：${e.message?.take(200) ?: e::class.java.simpleName}"

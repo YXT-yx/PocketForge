@@ -45,6 +45,8 @@ data class ToolSchemaSpec(
 )
 
 sealed class LlmStreamEvent {
+    /** Emitted before retrying a failed stream attempt so UI clears partial text instead of duplicating it. */
+    data object StreamReset : LlmStreamEvent()
     data class TextDelta(val delta: String) : LlmStreamEvent()
     data class ThinkingDelta(val delta: String) : LlmStreamEvent()
     data class ToolCallsReady(val calls: List<ToolCallSpec>) : LlmStreamEvent()

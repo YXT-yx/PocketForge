@@ -76,6 +76,12 @@ class DurableAgentLoop(
             runtimes.values.forEach { it.runtimeEnvironmentProvider = value }
         }
 
+    var hitlPolicyResolver: ((toolName: String, argsPreview: String) -> com.pocketforge.core.common.HitlPolicyMode?)? = null
+        set(value) {
+            field = value
+            runtimes.values.forEach { it.hitlPolicyResolver = value }
+        }
+
     init {
         // Low-cost busy poller: drives animated "running" indicators in the
         // session drawer, Space list and left rail.
@@ -133,7 +139,8 @@ class DurableAgentLoop(
             catalogService = catalogService,
             sandboxGc = sandboxGc,
             runtimeEnvironmentProvider = runtimeEnvironmentProvider,
-            executionGate = executionGate
+            executionGate = executionGate,
+            hitlPolicyResolver = hitlPolicyResolver
         )
         runtime.updateContextConfig(_contextConfigFlow.value)
         runtime.updateGuardrailConfig(_guardrailConfigFlow.value)

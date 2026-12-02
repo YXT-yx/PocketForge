@@ -29,11 +29,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.NightsStay
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -85,6 +88,9 @@ fun MemoryDocsScreen(
     val skills by vm.skills.collectAsState()
     val mcpServers by vm.mcpServers.collectAsState()
     val searchHits by vm.memorySearchHits.collectAsState()
+    val semanticChunks by vm.semanticChunks.collectAsState()
+    val dreamJournal by vm.dreamJournal.collectAsState()
+    val isDreaming by vm.isDreaming.collectAsState()
 
     var activeSection by rememberSaveable { mutableIntStateOf(initialSection) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -157,9 +163,10 @@ fun MemoryDocsScreen(
                         Text("记忆花园", fontSize = V5Tokens.TypeSize.display, fontWeight = FontWeight.SemiBold)
                     }
                     V5Button(
-                        text = "睡眠巩固",
-                        icon = Icons.Rounded.AutoFixHigh,
+                        text = if (isDreaming) "正在做梦..." else "做梦整理",
+                        icon = Icons.Rounded.NightsStay,
                         primary = false,
+                        enabled = !isDreaming,
                         onClick = { vm.triggerSleepConsolidationNow() }
                     )
                 }
@@ -178,9 +185,10 @@ fun MemoryDocsScreen(
                 )
                 if (embeddedInSpace) {
                     V5Button(
-                        text = "巩固",
-                        icon = Icons.Rounded.AutoFixHigh,
+                        text = if (isDreaming) "整理中..." else "做梦",
+                        icon = Icons.Rounded.NightsStay,
                         primary = false,
+                        enabled = !isDreaming,
                         onClick = { vm.triggerSleepConsolidationNow() }
                     )
                 }
@@ -219,6 +227,71 @@ fun MemoryDocsScreen(
                                 modifier = Modifier.fillMaxWidth()
                             )
 
+                            val latestDream = dreamJournal.firstOrNull()
+                            V5SurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.NightsStay,
+                                                contentDescription = null,
+                                                tint = V5Tokens.Colors.Brand,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Text(
+                                                "梦境整理引擎 (Dream Consolidation)",
+                                                fontSize = V5Tokens.TypeSize.body,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = V5Tokens.Colors.TextPrimary
+                                            )
+                                        }
+                                        Text(
+                                            text = when {
+                                                isDreaming -> "反思中..."
+                                                latestDream == null -> "待首次做梦"
+                                                latestDream.usedLlm -> "AI 深度反思"
+                                                else -> "离线向量聚类"
+                                            },
+                                            fontSize = V5Tokens.TypeSize.caption,
+                                            color = V5Tokens.Colors.Brand,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                    if (latestDream != null) {
+                                        Text(
+                                            text = latestDream.summary,
+                                            fontSize = V5Tokens.TypeSize.caption,
+                                            color = V5Tokens.Colors.TextSecondary
+                                        )
+                                        Text(
+                                            text = "聚类合并 ${latestDream.mergedClusters} · 提炼事实 ${latestDream.factsUpserted}（退役旧事实 ${latestDream.factsRetired}）· 刷新画像 ${latestDream.coreBlocksUpdated} · 蒸馏技能 ${latestDream.skillsDistilled}",
+                                            fontSize = V5Tokens.TypeSize.caption,
+                                            color = V5Tokens.Colors.TextMuted
+                                        )
+                                        latestDream.highlights.take(3).forEach { hl ->
+                                            Text(
+                                                text = "• $hl",
+                                                fontSize = V5Tokens.TypeSize.caption,
+                                                color = V5Tokens.Colors.TextPrimary
+                                            )
+                                        }
+                                    } else {
+                                        Text(
+                                            text = "充电闲时每 12 小时自动运行，或点击右上角「做梦整理」立即用 2048 维语义聚类 + 大模型反思整理近期记忆、淘汰冲突旧事实并蒸馏经验。",
+                                            fontSize = V5Tokens.TypeSize.caption,
+                                            color = V5Tokens.Colors.TextSecondary
+                                        )
+                                    }
+                                }
+                            }
+
                             if (searchHits.isNotEmpty()) {
                                 V5SettingsGroup(title = "RRF 混合检索命中") {
                                     searchHits.forEachIndexed { idx, hit ->
@@ -226,7 +299,23 @@ fun MemoryDocsScreen(
                                             icon = Icons.Rounded.Hub,
                                             title = hit.title,
                                             subtitle = hit.content.take(120),
-                                            trailingText = String.format("%.2f", hit.rrfScore),
+                                            trailingContent = {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Text(
+                                                        String.format("%.2f", hit.rrfScore),
+                                                        fontSize = V5Tokens.TypeSize.caption,
+                                                        color = V5Tokens.Colors.TextMuted
+                                                    )
+                                                    IconButton(onClick = { vm.deleteSemanticChunk(hit.chunkId) }) {
+                                                        Icon(
+                                                            Icons.Rounded.DeleteOutline,
+                                                            contentDescription = "删除记忆",
+                                                            tint = V5Tokens.Colors.TextMuted,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    }
+                                                }
+                                            },
                                             showDivider = idx < searchHits.lastIndex
                                         )
                                     }
@@ -239,10 +328,49 @@ fun MemoryDocsScreen(
                                         icon = Icons.Rounded.Hub,
                                         title = "${t.subject} · ${t.predicate}",
                                         subtitle = t.objectValue,
-                                        trailingText = if (t.isActive) "生效" else "已退役",
                                         iconTint = if (t.isActive) V5Tokens.Colors.Brand else V5Tokens.Colors.TextMuted,
+                                        trailingContent = {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text(
+                                                    if (t.isActive) "生效" else "已退役",
+                                                    fontSize = V5Tokens.TypeSize.caption,
+                                                    color = if (t.isActive) V5Tokens.Colors.Brand else V5Tokens.Colors.TextMuted
+                                                )
+                                                IconButton(onClick = { vm.deleteKnowledgeTriple(t.id) }) {
+                                                    Icon(
+                                                        Icons.Rounded.DeleteOutline,
+                                                        contentDescription = "删除事实",
+                                                        tint = V5Tokens.Colors.TextMuted,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
+                                        },
                                         showDivider = idx < minOf(14, triples.lastIndex)
                                     )
+                                }
+                            }
+
+                            if (semanticChunks.isNotEmpty()) {
+                                V5SettingsGroup(title = "语义记忆库 (${semanticChunks.size})") {
+                                    semanticChunks.take(20).forEachIndexed { idx, chunk ->
+                                        V5SettingsRow(
+                                            icon = Icons.Rounded.Description,
+                                            title = chunk.title,
+                                            subtitle = "[${chunk.category} · ${chunk.vectorDim}d] ${chunk.content.take(96)}",
+                                            trailingContent = {
+                                                IconButton(onClick = { vm.deleteSemanticChunk(chunk.chunkId) }) {
+                                                    Icon(
+                                                        Icons.Rounded.DeleteOutline,
+                                                        contentDescription = "删除语义记忆",
+                                                        tint = V5Tokens.Colors.TextMuted,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            },
+                                            showDivider = idx < minOf(19, semanticChunks.lastIndex)
+                                        )
+                                    }
                                 }
                             }
                         }

@@ -43,6 +43,7 @@ class AppContainer(context: Context) {
     val sandboxGc = SessionSandboxGcManager(workspace, vault)
     val artifactStore = ArtifactBlobStore(workspace.artifactsDir)
     val memoryEngine = HybridMemoryEngine(appContext, workspace)
+    val cloudEmbeddingClient = com.pocketforge.core.memory.CloudEmbeddingClient(vault)
     val catalogService = DynamicModelCatalogService(vault)
     val llmClient = MultiProviderLlmClient(vault)
 
@@ -83,6 +84,7 @@ class AppContainer(context: Context) {
         registerAll(DocResearchTools.createAll(webEngine, docEngine))
         registerAll(MediaStudioTools.createAll(mediaEngine))
         registerAll(GuiAutomatorTools.createAll(appContext, phantomVirtualEngine))
+        registerAll(com.pocketforge.agent.service.NativeDeviceOsTools.createAll(appContext))
     }
 
     val agentLoop = DurableAgentLoop(
@@ -96,6 +98,38 @@ class AppContainer(context: Context) {
     )
 
     init {
+        memoryEngine.cloudEmbeddingProvider = { text, isQuery ->
+            if (isQuery) cloudEmbeddingClient.embedQuery(text) else cloudEmbeddingClient.embedPassage(text)
+        }
+        memoryEngine.dreamReflector = { sysPrompt, userPrompt ->
+            val activeId = vault.getSecret(SecureVault.KEY_ACTIVE_PROFILE_ID)
+            val catalog = catalogService.catalogFlow.value
+            val activeProfile = catalog.find { it.id == activeId }
+                ?.takeIf { !vault.getSecret(it.apiKeyAlias).isNullOrBlank() }
+                ?: catalog.firstOrNull { it.enabled && !vault.getSecret(it.apiKeyAlias).isNullOrBlank() }
+            if (activeProfile == null) {
+                null
+            } else {
+                val res = llmClient.streamChatCompletion(
+                    profile = activeProfile,
+                    messages = listOf(
+                        com.pocketforge.core.llmgateway.ChatMessagePayload(
+                            role = com.pocketforge.core.llmgateway.ChatRole.SYSTEM,
+                            content = sysPrompt
+                        ),
+                        com.pocketforge.core.llmgateway.ChatMessagePayload(
+                            role = com.pocketforge.core.llmgateway.ChatRole.USER,
+                            content = userPrompt
+                        )
+                    ),
+                    tools = emptyList(),
+                    sessionId = "dream_consolidation",
+                    temperature = 0.2
+                ) {}
+                (res as? com.pocketforge.core.common.AppResult.Success)?.data?.assistantText?.trim()
+            }
+        }
+        SleepConsolidationWorker.engineProvider = { memoryEngine }
         phantomVirtualEngine.onDemandProjectCompiler = { projDir ->
             val res = apkBuildEngine.compileAndSignProject(projDir, injectCrashProbe = true)
             res.signedApkPath?.let(::File)

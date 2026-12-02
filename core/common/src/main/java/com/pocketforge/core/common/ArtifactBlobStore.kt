@@ -45,15 +45,15 @@ class ArtifactBlobStore(
         val targetFile = File(rootDir, "$artifactId.txt")
         targetFile.writeText(rawOutput, Charsets.UTF_8)
 
-        val headSnippet = lines.take(18).joinToString("\n")
-        val tailSnippet = lines.takeLast(12).joinToString("\n")
+        val headSnippet = lines.take(18).joinToString("\n") { it.take(240) }.take(1_200)
+        val tailSnippet = lines.takeLast(12).joinToString("\n") { it.take(240) }.take(1_000)
         val diagnosticLines = lines.mapIndexedNotNull { index, line ->
             if (DIAGNOSTIC_REGEX.containsMatchIn(line)) "L${index + 1}: ${line.take(160)}" else null
         }.take(12)
 
         val summary = buildString {
             appendLine("[ARTIFACT_OFFLOADED id=$artifactId lines=${lines.size} chars=${rawOutput.length}]")
-            appendLine("Use tool `artifact_read_range` with artifact_id=\"$artifactId\" to inspect specific line ranges.")
+            appendLine("Use tool `artifact_read_range` (artifact_id=\"$artifactId\") or `artifact_grep` to inspect exact lines.")
             if (diagnosticLines.isNotEmpty()) {
                 appendLine("--- Highlighted Diagnostics ---")
                 diagnosticLines.forEach { appendLine(it) }
@@ -64,6 +64,9 @@ class ArtifactBlobStore(
                 appendLine("... [${lines.size - 30} lines omitted] ...")
                 appendLine("--- Tail (Lines ${lines.size - 11}..${lines.size}) ---")
                 appendLine(tailSnippet)
+            } else if (rawOutput.length > headSnippet.length + 200) {
+                appendLine("... [single/long lines truncated; tail preview below] ...")
+                appendLine(rawOutput.takeLast(600))
             }
         }
 

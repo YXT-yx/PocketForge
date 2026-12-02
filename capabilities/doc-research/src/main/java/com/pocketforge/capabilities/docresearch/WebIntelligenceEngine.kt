@@ -66,31 +66,74 @@ class WebIntelligenceEngine(
             if (hits.isNotEmpty()) return@withContext hits
         }
 
-        // Zero-key automatic fallback via DuckDuckGo HTML endpoint
-        runCatching { searchViaDuckDuckGoHtml(query, maxResults) }.getOrDefault(emptyList())
+        // Zero-key automatic fallback chain: DuckDuckGo HTML -> Bing HTML
+        val ddgHits = runCatching { searchViaDuckDuckGoHtml(query, maxResults) }.getOrDefault(emptyList())
+        if (ddgHits.isNotEmpty()) return@withContext ddgHits
+
+        runCatching { searchViaBingHtml(query, maxResults) }.getOrDefault(emptyList())
     }
 
     suspend fun extractCleanMarkdown(url: String, renderJsWithWebView: Boolean = false): String {
-        val html = if (renderJsWithWebView && appContext != null) {
+        val initialHtml = if (renderJsWithWebView && appContext != null) {
             renderDynamicHtmlViaWebView(appContext, url) ?: fetchStaticHtml(url)
         } else {
             fetchStaticHtml(url)
         }
+        val firstMd = parseHtmlToCleanMarkdown(initialHtml, url)
+        // Auto-upgrade SPA / JS-rendered pages when static fetch yields an empty shell (< 180 chars body)
+        val ctx = appContext
+        if (!renderJsWithWebView && ctx != null && firstMd.length < 180) {
+            val dynamicHtml = runCatching { renderDynamicHtmlViaWebView(ctx, url) }.getOrNull()
+            if (!dynamicHtml.isNullOrBlank()) {
+                val dynamicMd = parseHtmlToCleanMarkdown(dynamicHtml, url)
+                if (dynamicMd.length > firstMd.length) return dynamicMd
+            }
+        }
+        return firstMd
+    }
 
-        return withContext(Dispatchers.Default) {
-            val doc: Document = Jsoup.parse(html, url)
-            doc.select("script, style, noscript, iframe, nav, footer, aside, .ads, .advertisement, .cookie-banner").remove()
-            val title = doc.title().ifBlank { url }
-            val mainRoot: Element = doc.selectFirst("article, main, [role=main], .markdown-body, .post-content, .article-content")
-                ?: doc.body()
-                ?: doc
+    private suspend fun parseHtmlToCleanMarkdown(html: String, url: String): String = withContext(Dispatchers.Default) {
+        val doc: Document = Jsoup.parse(html, url)
+        doc.select("script, style, noscript, iframe, nav, footer, aside, .ads, .advertisement, .cookie-banner").remove()
+        val title = doc.title().ifBlank { url }
+        val mainRoot: Element = doc.selectFirst("article, main, [role=main], .markdown-body, .post-content, .article-content")
+            ?: doc.body()
+            ?: doc
 
-            buildString {
-                appendLine("# $title")
-                appendLine("> Source: $url")
-                appendLine()
-                convertDomToMarkdown(mainRoot, this)
-            }.replace(Regex("\n{3,}"), "\n\n").trim()
+        buildString {
+            appendLine("# $title")
+            appendLine("> Source: $url")
+            appendLine()
+            convertDomToMarkdown(mainRoot, this)
+        }.replace(Regex("\n{3,}"), "\n\n").trim()
+    }
+
+    private fun searchViaBingHtml(query: String, maxResults: Int): List<WebSearchHit> {
+        val url = "https://www.bing.com/search?q=${URLEncoder.encode(query, "UTF-8")}&count=$maxResults"
+        val req = Request.Builder()
+            .url(url)
+            .addHeader(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+            )
+            .addHeader("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return emptyList()
+            val doc = Jsoup.parse(resp.body?.string().orEmpty(), url)
+            return doc.select("li.b_algo").take(maxResults).mapNotNull { item ->
+                val a = item.selectFirst("h2 a") ?: return@mapNotNull null
+                val href = a.absUrl("href").ifBlank { a.attr("href") }
+                if (!href.startsWith("http")) return@mapNotNull null
+                val snippet = item.selectFirst(".b_caption p, p")?.text().orEmpty()
+                WebSearchHit(
+                    title = a.text().trim(),
+                    url = href,
+                    snippet = snippet.trim(),
+                    engine = "Bing"
+                )
+            }
         }
     }
 
