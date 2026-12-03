@@ -366,17 +366,40 @@ class RemoteDeviceHubManager(
         }
     }
 
-    fun sendQuickScroll(nodeId: String, amount: Int) {
-        scope.launch {
-            requestRpc(
-                nodeId = nodeId,
-                action = "scroll",
-                params = buildJsonObject {
-                    put("amount", amount)
-                },
-                timeoutMs = 8_000L
-            )
+    fun sendQuickScroll(nodeId: String, amount: Int, normX: Float? = null, normY: Float? = null) {
+        val ws = webSocket ?: return
+        if (!_stateFlow.value.connected) return
+        val params = buildJsonObject {
+            put("amount", amount)
+            if (normX != null && normY != null) {
+                put("x", normX.coerceIn(0f, 1f).toDouble())
+                put("y", normY.coerceIn(0f, 1f).toDouble())
+            }
         }
+        val payload = buildJsonObject {
+            put("type", "rpc")
+            put("req_id", "q_${System.nanoTime()}")
+            put("node_id", nodeId)
+            put("action", "scroll")
+            put("params", params)
+        }
+        ws.send(payload.toString())
+    }
+
+    fun sendQuickMouseEvent(nodeId: String, action: String, normX: Float, normY: Float) {
+        val ws = webSocket ?: return
+        if (!_stateFlow.value.connected) return
+        val payload = buildJsonObject {
+            put("type", "rpc")
+            put("req_id", "q_${System.nanoTime()}")
+            put("node_id", nodeId)
+            put("action", action)
+            put("params", buildJsonObject {
+                put("x", normX.coerceIn(0f, 1f).toDouble())
+                put("y", normY.coerceIn(0f, 1f).toDouble())
+            })
+        }
+        ws.send(payload.toString())
     }
 
     suspend fun requestRpc(

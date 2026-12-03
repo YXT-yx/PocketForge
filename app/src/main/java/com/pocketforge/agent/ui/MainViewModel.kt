@@ -382,8 +382,12 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
         container.remoteDeviceHub.sendQuickClick(nodeId, normX, normY, button = button, clicks = clicks)
     }
 
-    fun sendRemoteDesktopScroll(nodeId: String, amount: Int) {
-        container.remoteDeviceHub.sendQuickScroll(nodeId, amount)
+    fun sendRemoteDesktopScroll(nodeId: String, amount: Int, normX: Float? = null, normY: Float? = null) {
+        container.remoteDeviceHub.sendQuickScroll(nodeId, amount, normX, normY)
+    }
+
+    fun sendRemoteDesktopMouse(nodeId: String, action: String, normX: Float, normY: Float) {
+        container.remoteDeviceHub.sendQuickMouseEvent(nodeId, action, normX, normY)
     }
 
     fun attachRemoteH264Surface(surface: android.view.Surface, width: Int, height: Int) {

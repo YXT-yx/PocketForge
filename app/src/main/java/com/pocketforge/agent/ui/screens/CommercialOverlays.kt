@@ -2370,10 +2370,13 @@ private fun FullScreenRemoteDesktopDialog(
     var toolbarExpanded by remember { mutableStateOf(true) }
     var showKeyboardBar by remember { mutableStateOf(false) }
     var textInput by remember { mutableStateOf("") }
+    // Tablet touch drag mode: false = 1-finger swipe scrolls page like an iPad; true = 1-finger drag holds left mouse button
+    var dragHoldMode by remember { mutableStateOf(false) }
+    var lastTouchNorm by remember { mutableStateOf<Pair<Float, Float>?>(null) }
 
     var scale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
-    var boxSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+    var outerSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
 
     androidx.compose.runtime.DisposableEffect(isLandscape) {
         activity?.requestedOrientation = if (isLandscape) {
@@ -2386,28 +2389,6 @@ private fun FullScreenRemoteDesktopDialog(
         }
     }
 
-    fun mapTapToNormalized(tap: androidx.compose.ui.geometry.Offset): Pair<Float, Float>? {
-        val bw = boxSize.width.toFloat()
-        val bh = boxSize.height.toFloat()
-        if (bw <= 1f || bh <= 1f) return null
-        val cx = bw / 2f
-        val cy = bh / 2f
-        val unzoomedX = (tap.x - cx - panOffset.x) / scale + cx
-        val unzoomedY = (tap.y - cy - panOffset.y) / scale + cy
-        val imgAspect = frameWidth.coerceAtLeast(1).toFloat() / frameHeight.coerceAtLeast(1).toFloat()
-        val boxAspect = bw / bh
-        val (dispW, dispH) = if (imgAspect > boxAspect) {
-            bw to (bw / imgAspect)
-        } else {
-            (bh * imgAspect) to bh
-        }
-        val left = (bw - dispW) / 2f
-        val top = (bh - dispH) / 2f
-        val nx = ((unzoomedX - left) / dispW).coerceIn(0f, 1f)
-        val ny = ((unzoomedY - top) / dispH).coerceIn(0f, 1f)
-        return nx to ny
-    }
-
     androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
         properties = androidx.compose.ui.window.DialogProperties(
@@ -2415,88 +2396,151 @@ private fun FullScreenRemoteDesktopDialog(
             decorFitsSystemWindows = false
         )
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
-                .onSizeChanged { boxSize = it }
+                .onSizeChanged { outerSize = it }
                 .pointerInput(Unit) {
+                    // 2-finger pinch zoom (1x..4x) & pan
                     detectTransformGestures { _, pan, zoom, _ ->
-                        val nextScale = (scale * zoom).coerceIn(1f, 4f)
-                        scale = nextScale
-                        if (nextScale <= 1.01f) {
-                            panOffset = androidx.compose.ui.geometry.Offset.Zero
-                        } else {
-                            val maxX = (boxSize.width * (nextScale - 1f)) / 2f
-                            val maxY = (boxSize.height * (nextScale - 1f)) / 2f
-                            panOffset = androidx.compose.ui.geometry.Offset(
-                                x = (panOffset.x + pan.x).coerceIn(-maxX, maxX),
-                                y = (panOffset.y + pan.y).coerceIn(-maxY, maxY)
-                            )
+                        if (zoom != 1f || scale > 1.02f) {
+                            val nextScale = (scale * zoom).coerceIn(1f, 4f)
+                            scale = nextScale
+                            if (nextScale <= 1.01f) {
+                                panOffset = androidx.compose.ui.geometry.Offset.Zero
+                            } else {
+                                val maxX = (outerSize.width * (nextScale - 1f)) / 2f
+                                val maxY = (outerSize.height * (nextScale - 1f)) / 2f
+                                panOffset = androidx.compose.ui.geometry.Offset(
+                                    x = (panOffset.x + pan.x).coerceIn(-maxX, maxX),
+                                    y = (panOffset.y + pan.y).coerceIn(-maxY, maxY)
+                                )
+                            }
                         }
                     }
-                }
-                .pointerInput(nodeId, frameWidth, frameHeight) {
-                    detectTapGestures(
-                        onTap = { tap ->
-                            mapTapToNormalized(tap)?.let { (nx, ny) ->
-                                vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 1, button = "left")
-                            }
-                        },
-                        onDoubleTap = { tap ->
-                            mapTapToNormalized(tap)?.let { (nx, ny) ->
-                                vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 2, button = "left")
-                            }
-                        },
-                        onLongPress = { tap ->
-                            mapTapToNormalized(tap)?.let { (nx, ny) ->
-                                vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 1, button = "right")
-                                vm.showToastMessage("已发送右键点击")
-                            }
-                        }
-                    )
                 },
             contentAlignment = Alignment.Center
         ) {
-            if (bitmap != null && !h264Active) {
-                Image(
-                    bitmap = bitmap.asImageBitmap(),
-                    contentDescription = "全屏远程桌面",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer(
-                            scaleX = scale,
-                            scaleY = scale,
-                            translationX = panOffset.x,
-                            translationY = panOffset.y
-                        )
-                )
+            val imgAspect = (frameWidth.coerceAtLeast(1).toFloat() / frameHeight.coerceAtLeast(1).toFloat()).coerceIn(1.1f, 2.4f)
+            val containerAspect = (maxWidth.value / maxHeight.value.coerceAtLeast(1f))
+            // Exact ContentScale.Fit box dimensions — NEVER overflows width or height!
+            val (videoW, videoH) = if (imgAspect > containerAspect) {
+                maxWidth to (maxWidth / imgAspect)
             } else {
-                val aspect = (frameWidth.coerceAtLeast(1).toFloat() / frameHeight.coerceAtLeast(1).toFloat()).coerceIn(1.1f, 2.4f)
-                val decoderStatus by vm.container.remoteDeviceHub.h264Decoder.statusFlow.collectAsState()
-                val surfaceMod = if (isLandscape) {
-                    Modifier.fillMaxHeight().aspectRatio(aspect, matchHeightConstraintsFirst = true)
-                } else {
-                    Modifier.fillMaxWidth().aspectRatio(aspect)
-                }
-                RemoteH264TextureSurface(
-                    frameWidth = frameWidth,
-                    frameHeight = frameHeight,
-                    vm = vm,
-                    modifier = surfaceMod.graphicsLayer(
+                (maxHeight * imgAspect) to maxHeight
+            }
+
+            // Touch gestures attached DIRECTLY to the exact-fit video box (inside graphicsLayer)
+            // so offset.x / size.width & offset.y / size.height are mathematically 100% pixel-exact!
+            Box(
+                modifier = Modifier
+                    .width(videoW)
+                    .height(videoH)
+                    .graphicsLayer(
                         scaleX = scale,
                         scaleY = scale,
                         translationX = panOffset.x,
                         translationY = panOffset.y
                     )
-                )
-                if (decoderStatus != "60fps 硬件解码运行中") {
-                    Text(
-                        "$nodeName · $decoderStatus",
-                        color = Color.White.copy(alpha = 0.85f),
-                        fontSize = V5Tokens.TypeSize.caption
+                    .pointerInput(nodeId) {
+                        detectTapGestures(
+                            onTap = { tap ->
+                                val nx = (tap.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                val ny = (tap.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                lastTouchNorm = nx to ny
+                                vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 1, button = "left")
+                            },
+                            onDoubleTap = { tap ->
+                                val nx = (tap.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                val ny = (tap.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                lastTouchNorm = nx to ny
+                                vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 2, button = "left")
+                            },
+                            onLongPress = { tap ->
+                                val nx = (tap.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                val ny = (tap.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                lastTouchNorm = nx to ny
+                                vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 1, button = "right")
+                                vm.showToastMessage("已发送右键")
+                            }
+                        )
+                    }
+                    .pointerInput(nodeId, dragHoldMode, scale) {
+                        if (scale <= 1.02f) {
+                            var lastMoveSentMs = 0L
+                            var lastDragNx = 0.5f
+                            var lastDragNy = 0.5f
+                            var scrollAccumY = 0f
+                            detectDragGestures(
+                                onDragStart = { start ->
+                                    lastDragNx = (start.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    lastDragNy = (start.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    scrollAccumY = 0f
+                                    if (dragHoldMode) {
+                                        vm.sendRemoteDesktopMouse(nodeId, "mouse_down", lastDragNx, lastDragNy)
+                                    }
+                                },
+                                onDragEnd = {
+                                    if (dragHoldMode) {
+                                        vm.sendRemoteDesktopMouse(nodeId, "mouse_up", lastDragNx, lastDragNy)
+                                    }
+                                },
+                                onDragCancel = {
+                                    if (dragHoldMode) {
+                                        vm.sendRemoteDesktopMouse(nodeId, "mouse_up", lastDragNx, lastDragNy)
+                                    }
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    val nx = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    val ny = (change.position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    lastDragNx = nx
+                                    lastDragNy = ny
+                                    val nowMs = System.currentTimeMillis()
+                                    if (dragHoldMode) {
+                                        if (nowMs - lastMoveSentMs >= 32L) {
+                                            lastMoveSentMs = nowMs
+                                            vm.sendRemoteDesktopMouse(nodeId, "mouse_move", nx, ny)
+                                        }
+                                    } else {
+                                        // Natural tablet touch scroll: swipe up = scroll page down
+                                        scrollAccumY += dragAmount.y
+                                        if (kotlin.math.abs(scrollAccumY) >= 24f && nowMs - lastMoveSentMs >= 45L) {
+                                            val delta = (scrollAccumY * 3.5f).toInt().coerceIn(-480, 480)
+                                            scrollAccumY = 0f
+                                            lastMoveSentMs = nowMs
+                                            vm.sendRemoteDesktopScroll(nodeId, delta, nx, ny)
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                if (bitmap != null && !h264Active) {
+                    Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = "全屏远程桌面",
+                        contentScale = ContentScale.FillBounds,
+                        modifier = Modifier.fillMaxSize()
                     )
+                } else {
+                    val decoderStatus by vm.container.remoteDeviceHub.h264Decoder.statusFlow.collectAsState()
+                    RemoteH264TextureSurface(
+                        frameWidth = frameWidth,
+                        frameHeight = frameHeight,
+                        vm = vm,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (decoderStatus != "60fps 硬件解码运行中") {
+                        Text(
+                            "$nodeName · $decoderStatus",
+                            color = Color.White.copy(alpha = 0.85f),
+                            fontSize = V5Tokens.TypeSize.caption
+                        )
+                    }
                 }
             }
 
@@ -2531,9 +2575,8 @@ private fun FullScreenRemoteDesktopDialog(
                                 )
                             }
                         }
+                        MiniChip(if (dragHoldMode) "拖拽中" else "滑屏滚动", highlight = dragHoldMode) { dragHoldMode = !dragHoldMode }
                         MiniChip(if (isLandscape) "竖屏" else "横屏") { isLandscape = !isLandscape }
-                        MiniChip("上滚") { vm.sendRemoteDesktopScroll(nodeId, 420) }
-                        MiniChip("下滚") { vm.sendRemoteDesktopScroll(nodeId, -420) }
                         MiniChip("键盘", highlight = showKeyboardBar) { showKeyboardBar = !showKeyboardBar }
                         if (scale > 1.05f) {
                             MiniChip("${String.format("%.1f", scale)}x 复位") {

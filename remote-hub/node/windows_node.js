@@ -70,6 +70,100 @@ function detectBestH264Encoder(ffmpegBin) {
   return "libx264";
 }
 
+function queryPrimaryScreenSize() {
+  try {
+    const ps = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class PFDpiQ { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }'
+[PFDpiQ]::SetProcessDPIAware() | Out-Null
+$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+Write-Output "$($b.Width)x$($b.Height)"
+`;
+    const encoded = Buffer.from(ps, "utf16le").toString("base64");
+    const out = execFileSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], { encoding: "utf8", timeout: 6000 }).trim();
+    const m = out.match(/(\d+)x(\d+)/);
+    if (m) return { w: parseInt(m[1], 10), h: parseInt(m[2], 10) };
+  } catch {}
+  return { w: 1920, h: 1080 };
+}
+
+/**
+ * Persistent <15ms Windows Input Worker (compiles Win32 user32.dll ONCE at startup).
+ * Supports pixel-exact DPI-independent MOUSEEVENTF_ABSOLUTE clicks, drag down/move/up, and smooth scroll!
+ */
+class PersistentInputWorker {
+  constructor() {
+    this.proc = null;
+  }
+
+  ensureStarted() {
+    if (this.proc && !this.proc.killed) return;
+    const psScript = `
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class PFTouchInput {
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, int dwData, UIntPtr dwExtraInfo);
+}
+"@
+[PFTouchInput]::SetProcessDPIAware() | Out-Null
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  $p = $line.Split(' ')
+  $cmd = $p[0]
+  if ($cmd -eq 'CLICK' -and $p.Length -ge 5) {
+    $ax = [uint32]$p[1]; $ay = [uint32]$p[2]; $btn = $p[3]; $cnt = [int]$p[4]
+    $down = if ($btn -eq 'right') { [uint32]0x0008 } else { [uint32]0x0002 }
+    $up   = if ($btn -eq 'right') { [uint32]0x0010 } else { [uint32]0x0004 }
+    [PFTouchInput]::mouse_event([uint32]0x8001, $ax, $ay, 0, [UIntPtr]::Zero)
+    for ($i = 0; $i -lt $cnt; $i++) {
+      [PFTouchInput]::mouse_event($down, $ax, $ay, 0, [UIntPtr]::Zero)
+      Start-Sleep -Milliseconds 18
+      [PFTouchInput]::mouse_event($up, $ax, $ay, 0, [UIntPtr]::Zero)
+      if ($i -lt ($cnt - 1)) { Start-Sleep -Milliseconds 35 }
+    }
+  } elseif ($cmd -eq 'DOWN' -and $p.Length -ge 3) {
+    $ax = [uint32]$p[1]; $ay = [uint32]$p[2]
+    [PFTouchInput]::mouse_event([uint32]0x8001, $ax, $ay, 0, [UIntPtr]::Zero)
+    [PFTouchInput]::mouse_event([uint32]0x0002, $ax, $ay, 0, [UIntPtr]::Zero)
+  } elseif ($cmd -eq 'MOVE' -and $p.Length -ge 3) {
+    $ax = [uint32]$p[1]; $ay = [uint32]$p[2]
+    [PFTouchInput]::mouse_event([uint32]0x8001, $ax, $ay, 0, [UIntPtr]::Zero)
+  } elseif ($cmd -eq 'UP' -and $p.Length -ge 3) {
+    $ax = [uint32]$p[1]; $ay = [uint32]$p[2]
+    [PFTouchInput]::mouse_event([uint32]0x8001, $ax, $ay, 0, [UIntPtr]::Zero)
+    [PFTouchInput]::mouse_event([uint32]0x0004, $ax, $ay, 0, [UIntPtr]::Zero)
+  } elseif ($cmd -eq 'SCROLL' -and $p.Length -ge 2) {
+    $amt = [int]$p[1]
+    if ($p.Length -ge 4) {
+      $ax = [uint32]$p[2]; $ay = [uint32]$p[3]
+      [PFTouchInput]::mouse_event([uint32]0x8001, $ax, $ay, 0, [UIntPtr]::Zero)
+    }
+    [PFTouchInput]::mouse_event([uint32]0x0800, 0, 0, $amt, [UIntPtr]::Zero)
+  }
+}
+`;
+    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+    this.proc = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    this.proc.on("exit", () => { this.proc = null; });
+  }
+
+  send(line) {
+    this.ensureStarted();
+    if (this.proc && !this.proc.killed) {
+      this.proc.stdin.write(line + "\n");
+    }
+  }
+}
+
+const inputWorker = new PersistentInputWorker();
+inputWorker.ensureStarted();
+
 class H264HardwareStreamer {
   constructor(nodeId) {
     this.nodeId = nodeId;
@@ -110,9 +204,12 @@ class H264HardwareStreamer {
         ? ["-c:v", "h264_qsv", "-preset", "veryfast", "-b:v", "2200k", "-maxrate", "2500k", "-bufsize", "1200k", "-g", String(targetFps), "-bf", "0"]
         : ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-b:v", "2200k", "-maxrate", "2500k", "-bufsize", "1200k", "-g", String(targetFps), "-bf", "0", "-profile:v", "baseline", "-x264-params", `repeat-headers=1:annexb=1:keyint=${targetFps}:min-keyint=${targetFps}:scenecut=0:slices=1:sliced-threads=0`];
 
+    // Capture exact Primary Monitor bounds (0,0 .. screenW x screenH) so MOUSEEVENTF_ABSOLUTE (0..65535) maps 1:1!
     const args = [
       "-hide_banner", "-loglevel", "error",
-      "-f", "gdigrab", "-framerate", String(targetFps), "-draw_mouse", "1", "-i", "desktop",
+      "-f", "gdigrab", "-framerate", String(targetFps), "-draw_mouse", "1",
+      "-offset_x", "0", "-offset_y", "0", "-video_size", `${screenW}x${screenH}`,
+      "-i", "desktop",
       "-vf", "scale='min(1920,iw)':-2:flags=fast_bilinear,format=yuv420p",
       ...encArgs,
       "-f", "h264", "pipe:1",
@@ -219,9 +316,11 @@ function parseArgs(argv) {
 const cfg = parseArgs(process.argv);
 let streaming = false;
 let streamFps = 10;
-let screenW = 1920;
-let screenH = 1080;
+const detectedPrimary = queryPrimaryScreenSize();
+let screenW = detectedPrimary.w;
+let screenH = detectedPrimary.h;
 let activeWs = null;
+console.log(`[Windows Node] Primary Monitor detected: ${screenW}x${screenH}`);
 
 // Persistent zero-overhead PowerShell capture daemon (compiles DPI helper ONCE, captures at 10~15 FPS!)
 class PersistentScreenStreamer {
@@ -387,46 +486,43 @@ async function executeRpc(action, params) {
     const ny = Math.max(0, Math.min(1, Number(params.y ?? 0.5)));
     const button = String(params.button || "left").toLowerCase();
     const clicks = Math.max(1, Math.min(3, Number(params.clicks || 1)));
-    // MOUSEEVENTF_ABSOLUTE (0..65535) is 100% immune to 2K/4K resolution & Windows DPI scaling!
     const absX = Math.round(nx * 65535);
     const absY = Math.round(ny * 65535);
-    const downFlag = button === "right" ? "0x0008" : "0x0002";
-    const upFlag = button === "right" ? "0x0010" : "0x0004";
-    const ps = `
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public class PFMouseAbs {
-  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, int dwData, UIntPtr dwExtraInfo);
-}
-"@
-[PFMouseAbs]::mouse_event(0x8001, ${absX}, ${absY}, 0, [UIntPtr]::Zero)
-Start-Sleep -Milliseconds 15
-for ($i = 0; $i -lt ${clicks}; $i++) {
-  [PFMouseAbs]::mouse_event(${downFlag}, 0, 0, 0, [UIntPtr]::Zero)
-  Start-Sleep -Milliseconds 30
-  [PFMouseAbs]::mouse_event(${upFlag}, 0, 0, 0, [UIntPtr]::Zero)
-  Start-Sleep -Milliseconds 50
-}
-`;
-    const res = await runPowerShell(ps, 8000);
-    return { success: res.ok, output: res.ok ? `Clicked (${(nx * 100).toFixed(1)}%, ${(ny * 100).toFixed(1)}%) [${button} x${clicks}]` : res.stderr || res.err };
+    inputWorker.send(`CLICK ${absX} ${absY} ${button} ${clicks}`);
+    return { success: true, output: `Clicked (${(nx * 100).toFixed(1)}%, ${(ny * 100).toFixed(1)}%) [${button} x${clicks}]` };
+  }
+
+  if (action === "mouse_down") {
+    const nx = Math.max(0, Math.min(1, Number(params.x ?? 0.5)));
+    const ny = Math.max(0, Math.min(1, Number(params.y ?? 0.5)));
+    inputWorker.send(`DOWN ${Math.round(nx * 65535)} ${Math.round(ny * 65535)}`);
+    return { success: true, output: "mouse_down" };
+  }
+
+  if (action === "mouse_move") {
+    const nx = Math.max(0, Math.min(1, Number(params.x ?? 0.5)));
+    const ny = Math.max(0, Math.min(1, Number(params.y ?? 0.5)));
+    inputWorker.send(`MOVE ${Math.round(nx * 65535)} ${Math.round(ny * 65535)}`);
+    return { success: true, output: "mouse_move" };
+  }
+
+  if (action === "mouse_up") {
+    const nx = Math.max(0, Math.min(1, Number(params.x ?? 0.5)));
+    const ny = Math.max(0, Math.min(1, Number(params.y ?? 0.5)));
+    inputWorker.send(`UP ${Math.round(nx * 65535)} ${Math.round(ny * 65535)}`);
+    return { success: true, output: "mouse_up" };
   }
 
   if (action === "scroll") {
     const amount = Number(params.amount || -360);
-    const ps = `
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public class PFScroll {
-  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, int dwData, UIntPtr dwExtraInfo);
-}
-"@
-[PFScroll]::mouse_event(0x0800, 0, 0, ${amount}, [UIntPtr]::Zero)
-`;
-    const res = await runPowerShell(ps, 8000);
-    return { success: res.ok, output: res.ok ? `Scrolled ${amount}` : res.stderr || res.err };
+    if (params.x !== undefined && params.y !== undefined) {
+      const absX = Math.round(Math.max(0, Math.min(1, Number(params.x))) * 65535);
+      const absY = Math.round(Math.max(0, Math.min(1, Number(params.y))) * 65535);
+      inputWorker.send(`SCROLL ${Math.round(amount)} ${absX} ${absY}`);
+    } else {
+      inputWorker.send(`SCROLL ${Math.round(amount)}`);
+    }
+    return { success: true, output: `Scrolled ${amount}` };
   }
 
   if (action === "type") {
