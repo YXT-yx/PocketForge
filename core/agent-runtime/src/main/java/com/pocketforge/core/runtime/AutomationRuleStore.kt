@@ -150,7 +150,7 @@ class AutomationRuleStore(private val storageFile: File) {
                 r.copy(
                     lastRunAtMs = ranAtMs,
                     lastStatus = status,
-                    lastResultPreview = resultPreview.take(1200),
+                    lastResultPreview = resultPreview.take(16000),
                     runCount = r.runCount + 1
                 )
             } else r

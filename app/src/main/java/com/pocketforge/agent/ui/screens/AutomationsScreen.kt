@@ -1,23 +1,36 @@
 package com.pocketforge.agent.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -27,6 +40,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -35,13 +49,17 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.pocketforge.agent.ui.MainViewModel
+import com.pocketforge.agent.ui.components.RichMarkdownView
 import com.pocketforge.agent.ui.design.V5Button
 import com.pocketforge.agent.ui.design.V5IconButton
 import com.pocketforge.agent.ui.design.V5SegmentedControl
 import com.pocketforge.agent.ui.design.V5SurfaceCard
 import com.pocketforge.agent.ui.design.V5Tag
 import com.pocketforge.agent.ui.design.V5Tokens
+import com.pocketforge.core.runtime.AutomationRule
 import com.pocketforge.core.runtime.AutomationRuleStore
 import com.pocketforge.core.runtime.AutomationTemplates
 import java.text.SimpleDateFormat
@@ -66,6 +84,7 @@ fun AutomationsScreen(
     var newPrompt by rememberSaveable { mutableStateOf("") }
     // 0=每1小时, 1=每6小时, 2=每12小时, 3=每天08:30
     var schedulePresetIdx by rememberSaveable { mutableIntStateOf(3) }
+    var viewingRule by remember { mutableStateOf<AutomationRule?>(null) }
 
     val enabledCount = rules.count { it.enabled }
 
@@ -286,14 +305,41 @@ fun AutomationsScreen(
                                 fontSize = V5Tokens.TypeSize.caption
                             )
                             if (rule.lastResultPreview.isNotBlank()) {
-                                V5SurfaceCard(color = V5Tokens.Colors.S2, padding = PaddingValues(10.dp)) {
-                                    Text(
-                                        text = rule.lastResultPreview,
-                                        color = V5Tokens.Colors.TextPrimary,
-                                        fontSize = V5Tokens.TypeSize.caption,
-                                        maxLines = 6,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                V5SurfaceCard(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { viewingRule = rule },
+                                    color = V5Tokens.Colors.S2,
+                                    padding = PaddingValues(10.dp)
+                                ) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = rule.lastResultPreview,
+                                            color = V5Tokens.Colors.TextPrimary,
+                                            fontSize = V5Tokens.TypeSize.caption,
+                                            maxLines = 6,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.End,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "点击展开全文 (${rule.lastResultPreview.length} 字)",
+                                                color = V5Tokens.Colors.Brand,
+                                                fontSize = V5Tokens.TypeSize.micro,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                            Spacer(Modifier.size(4.dp))
+                                            Icon(
+                                                imageVector = Icons.Rounded.OpenInFull,
+                                                contentDescription = "展开全文",
+                                                tint = V5Tokens.Colors.Brand,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                             Row(
@@ -301,6 +347,15 @@ fun AutomationsScreen(
                                 horizontalArrangement = Arrangement.End,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                if (rule.lastResultPreview.isNotBlank()) {
+                                    V5Button(
+                                        text = "查看全文",
+                                        icon = Icons.Rounded.OpenInFull,
+                                        primary = false,
+                                        onClick = { viewingRule = rule }
+                                    )
+                                    Spacer(Modifier.size(8.dp))
+                                }
                                 V5Button(
                                     text = "立即试跑",
                                     icon = Icons.Rounded.PlayArrow,
@@ -315,6 +370,79 @@ fun AutomationsScreen(
                                     onClick = { vm.deleteAutomationRule(context, rule.id) }
                                 )
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    viewingRule?.let { rule ->
+        val runTimeLabel = if (rule.lastRunAtMs > 0L) {
+            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(rule.lastRunAtMs))
+        } else "尚未运行"
+        Dialog(
+            onDismissRequest = { viewingRule = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            V5SurfaceCard(
+                modifier = Modifier
+                    .fillMaxWidth(0.94f)
+                    .fillMaxHeight(0.84f),
+                color = V5Tokens.Colors.S1,
+                padding = PaddingValues(16.dp)
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = rule.name,
+                                color = V5Tokens.Colors.TextPrimary,
+                                fontSize = V5Tokens.TypeSize.title,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${rule.lastStatus} · $runTimeLabel · ${rule.lastResultPreview.length} 字",
+                                color = V5Tokens.Colors.TextSecondary,
+                                fontSize = V5Tokens.TypeSize.micro
+                            )
+                        }
+                        V5IconButton(
+                            icon = Icons.Rounded.ContentCopy,
+                            contentDescription = "复制全文",
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText(rule.name, rule.lastResultPreview))
+                                Toast.makeText(context, "已复制完整内容", Toast.LENGTH_SHORT).show()
+                            }
+                        )
+                        V5IconButton(
+                            icon = Icons.Rounded.Close,
+                            contentDescription = "关闭",
+                            onClick = { viewingRule = null }
+                        )
+                    }
+                    HorizontalDivider(color = V5Tokens.Colors.CardBorder)
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        SelectionContainer {
+                            RichMarkdownView(
+                                markdown = rule.lastResultPreview,
+                                modifier = Modifier.fillMaxWidth()
+                            )
                         }
                     }
                 }
