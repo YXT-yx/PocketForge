@@ -16,7 +16,9 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -101,15 +103,43 @@ class RemoteDeviceHubManager(
     private var activeSubscribedTarget: String = ""
     @Volatile
     private var requestedStreamFps: Int = 10
+    @Volatile
+    private var userManuallyDisconnected: Boolean = false
+    @Volatile
+    private var reconnectJob: Job? = null
+    @Volatile
+    private var reconnectAttempts: Int = 0
 
     fun savedRelayUrl(): String = vault.getSecret(SecureVault.KEY_REMOTE_HUB_URL).orEmpty()
     fun savedToken(): String = vault.getSecret(SecureVault.KEY_REMOTE_HUB_TOKEN).orEmpty()
 
     fun autoConnectIfConfigured() {
+        if (userManuallyDisconnected) return
+        val st = _stateFlow.value
+        if (st.connected || st.connecting) return
         val url = savedRelayUrl().trim()
         val token = savedToken().trim()
         if (url.isNotEmpty() && token.isNotEmpty()) {
             connect(url, token)
+        }
+    }
+
+    private fun scheduleReconnectIfEligible() {
+        if (userManuallyDisconnected || !appInForeground) return
+        if (savedRelayUrl().isBlank() || savedToken().isBlank()) return
+        if (reconnectJob?.isActive == true) return
+        val delayMs = when (reconnectAttempts) {
+            0 -> 3_000L
+            1 -> 6_000L
+            2 -> 12_000L
+            else -> 20_000L
+        }
+        reconnectAttempts = (reconnectAttempts + 1).coerceAtMost(5)
+        reconnectJob = scope.launch {
+            delay(delayMs)
+            if (!userManuallyDisconnected && appInForeground && !_stateFlow.value.connected && !_stateFlow.value.connecting) {
+                autoConnectIfConfigured()
+            }
         }
     }
 
@@ -120,6 +150,9 @@ class RemoteDeviceHubManager(
             _stateFlow.update { it.copy(statusText = "请填写中枢地址和鉴权密钥") }
             return
         }
+        userManuallyDisconnected = false
+        reconnectJob?.cancel()
+        reconnectJob = null
         vault.putSecret(SecureVault.KEY_REMOTE_HUB_URL, normalizedUrl)
         vault.putSecret(SecureVault.KEY_REMOTE_HUB_TOKEN, token)
 
@@ -135,34 +168,35 @@ class RemoteDeviceHubManager(
 
         val req = Request.Builder().url(normalizedUrl).build()
         webSocket = httpClient.newWebSocket(req, object : WebSocketListener() {
-            override fun onOpen(ws: WebSocket, response: Response) {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
                 val authPayload = buildJsonObject {
                     put("type", "auth")
                     put("role", "controller")
                     put("token", token)
                 }
-                ws.send(authPayload.toString())
+                webSocket.send(authPayload.toString())
             }
 
-            override fun onMessage(ws: WebSocket, text: String) {
+            override fun onMessage(webSocket: WebSocket, text: String) {
                 handleIncomingMessage(text)
             }
 
-            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                if (webSocket === ws) webSocket = null
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (this@RemoteDeviceHubManager.webSocket === webSocket) this@RemoteDeviceHubManager.webSocket = null
                 failAllPending("连接中断: ${t.message ?: "network error"}")
                 _stateFlow.update {
                     it.copy(
                         connecting = false,
                         connected = false,
                         nodes = emptyList(),
-                        statusText = "连接失败：${t.message?.take(80) ?: "无法访问中枢"}"
+                        statusText = "连接中断，将自动重连（${t.message?.take(60) ?: "网络波动"}）"
                     )
                 }
+                scheduleReconnectIfEligible()
             }
 
-            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                if (webSocket === ws) webSocket = null
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (this@RemoteDeviceHubManager.webSocket === webSocket) this@RemoteDeviceHubManager.webSocket = null
                 failAllPending("连接已关闭 ($code)")
                 _stateFlow.update {
                     it.copy(
@@ -172,11 +206,17 @@ class RemoteDeviceHubManager(
                         statusText = if (code == 4001) "密钥鉴权失败，请检查 Token" else "已断开连接"
                     )
                 }
+                if (code != 4001 && code != 1000) {
+                    scheduleReconnectIfEligible()
+                }
             }
         })
     }
 
     fun disconnect() {
+        userManuallyDisconnected = true
+        reconnectJob?.cancel()
+        reconnectJob = null
         disconnectInternal(keepStatus = false)
     }
 
@@ -213,6 +253,13 @@ class RemoteDeviceHubManager(
     fun setAppForeground(inForeground: Boolean) {
         if (appInForeground == inForeground) return
         appInForeground = inForeground
+        if (inForeground) {
+            reconnectAttempts = 0
+            autoConnectIfConfigured()
+        } else {
+            reconnectJob?.cancel()
+            reconnectJob = null
+        }
         syncStreamSubscription(force = false)
     }
 
@@ -312,6 +359,7 @@ class RemoteDeviceHubManager(
         val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
         when (obj["type"]?.jsonPrimitive?.content) {
             "auth_ok" -> {
+                reconnectAttempts = 0
                 val parsedNodes = parseNodes(obj["nodes"])
                 _stateFlow.update {
                     it.copy(
