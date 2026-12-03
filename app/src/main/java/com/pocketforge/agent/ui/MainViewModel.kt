@@ -386,6 +386,14 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
         container.remoteDeviceHub.sendQuickScroll(nodeId, amount)
     }
 
+    fun attachRemoteH264Surface(surface: android.view.Surface, width: Int, height: Int) {
+        container.remoteDeviceHub.attachH264Surface(surface, width, height)
+    }
+
+    fun detachRemoteH264Surface() {
+        container.remoteDeviceHub.detachH264Surface()
+    }
+
     fun sendRemoteDesktopType(nodeId: String, text: String, pressEnter: Boolean = false) {
         container.remoteDeviceHub.sendQuickType(nodeId, text, pressEnter)
     }

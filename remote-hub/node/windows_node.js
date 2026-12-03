@@ -12,8 +12,169 @@
  */
 
 const WebSocket = require("ws");
-const { execFile, spawn } = require("child_process");
+const { execFile, execFileSync, spawn } = require("child_process");
+const fs = require("fs");
 const os = require("os");
+const path = require("path");
+
+function findFfmpegPath() {
+  try {
+    const out = execFileSync("where", ["ffmpeg"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    const first = out.split(/\r?\n/)[0]?.trim();
+    if (first && fs.existsSync(first)) return first;
+  } catch {}
+  const wingetRoot = path.join(os.homedir(), "AppData", "Local", "Microsoft", "WinGet", "Packages");
+  try {
+    if (fs.existsSync(wingetRoot)) {
+      for (const dir of fs.readdirSync(wingetRoot)) {
+        if (!dir.toLowerCase().includes("ffmpeg")) continue;
+        const base = path.join(wingetRoot, dir);
+        const stack = [base];
+        while (stack.length > 0) {
+          const cur = stack.pop();
+          for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+            const full = path.join(cur, entry.name);
+            if (entry.isDirectory()) stack.push(full);
+            else if (entry.name.toLowerCase() === "ffmpeg.exe") return full;
+          }
+        }
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function detectBestH264Encoder(ffmpegBin) {
+  try {
+    const encoders = execFileSync(ffmpegBin, ["-hide_banner", "-encoders"], { encoding: "utf8", timeout: 5000 });
+    if (encoders.includes("h264_nvenc")) {
+      // Quick probe whether NVIDIA NVENC actually initializes on this GPU
+      try {
+        execFileSync(ffmpegBin, ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.05", "-c:v", "h264_nvenc", "-f", "null", "-"], { timeout: 6000 });
+        return "h264_nvenc";
+      } catch {}
+    }
+    if (encoders.includes("h264_qsv")) {
+      try {
+        execFileSync(ffmpegBin, ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.05", "-c:v", "h264_qsv", "-f", "null", "-"], { timeout: 6000 });
+        return "h264_qsv";
+      } catch {}
+    }
+    if (encoders.includes("h264_amf")) return "h264_amf";
+  } catch {}
+  return "libx264";
+}
+
+class H264HardwareStreamer {
+  constructor(nodeId) {
+    this.nodeId = nodeId;
+    this.nodeIdBuf = Buffer.from(nodeId, "utf8");
+    this.ffmpegBin = findFfmpegPath();
+    this.encoder = this.ffmpegBin ? detectBestH264Encoder(this.ffmpegBin) : null;
+    this.proc = null;
+    this.buf = Buffer.alloc(0);
+    this.spsPpsAcc = [];
+    if (this.ffmpegBin) {
+      console.log(`[Windows Node] H.264 60fps ready! ffmpeg=${this.ffmpegBin} encoder=${this.encoder}`);
+    } else {
+      console.log("[Windows Node] ffmpeg not found, will use HD JPEG fallback.");
+    }
+  }
+
+  isAvailable() {
+    return Boolean(this.ffmpegBin);
+  }
+
+  packBinaryNal(flags, nalBytes) {
+    const header = Buffer.alloc(4 + this.nodeIdBuf.length);
+    header[0] = 0x48; // 'H'
+    header[1] = flags; // 1=SPS/PPS, 2=IDR, 0=P
+    header.writeUInt16BE(this.nodeIdBuf.length, 2);
+    this.nodeIdBuf.copy(header, 4);
+    return Buffer.concat([header, nalBytes]);
+  }
+
+  start(ws, fps = 60) {
+    this.stop();
+    if (!this.ffmpegBin) return false;
+    const targetFps = Math.max(24, Math.min(60, Number(fps || 60)));
+    const encArgs = this.encoder === "h264_nvenc"
+      ? ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-rc", "cbr", "-b:v", "3500k", "-maxrate", "4000k", "-bufsize", "1000k", "-g", String(targetFps), "-bf", "0", "-zerolatency", "1", "-profile:v", "baseline"]
+      : this.encoder === "h264_qsv"
+        ? ["-c:v", "h264_qsv", "-preset", "veryfast", "-b:v", "3500k", "-maxrate", "4000k", "-bufsize", "1000k", "-g", String(targetFps), "-bf", "0"]
+        : ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-b:v", "3200k", "-maxrate", "3800k", "-bufsize", "1000k", "-g", String(targetFps), "-bf", "0", "-profile:v", "baseline"];
+
+    const args = [
+      "-hide_banner", "-loglevel", "error",
+      "-f", "gdigrab", "-framerate", String(targetFps), "-draw_mouse", "1", "-i", "desktop",
+      "-vf", "scale='min(1920,iw)':-2:flags=fast_bilinear,format=yuv420p",
+      ...encArgs,
+      "-f", "h264", "pipe:1",
+    ];
+
+    console.log(`[H264] Starting ${this.encoder} @ ${targetFps}fps -> binary WebSocket`);
+    this.buf = Buffer.alloc(0);
+    this.spsPpsAcc = [];
+    this.proc = spawn(this.ffmpegBin, args, { stdio: ["ignore", "pipe", "pipe"] });
+
+    this.proc.stderr.on("data", (d) => {
+      const msg = d.toString("utf8").trim();
+      if (msg) console.error("[H264 stderr]", msg);
+    });
+
+    const startCode = Buffer.from([0x00, 0x00, 0x00, 0x01]);
+    this.proc.stdout.on("data", (chunk) => {
+      if (!ws || ws.readyState !== 1) return;
+      this.buf = Buffer.concat([this.buf, chunk]);
+      let firstIdx = this.buf.indexOf(startCode);
+      if (firstIdx < 0) return;
+      if (firstIdx > 0) this.buf = this.buf.subarray(firstIdx);
+
+      while (true) {
+        const nextIdx = this.buf.indexOf(startCode, 4);
+        if (nextIdx < 0) break;
+        const nal = this.buf.subarray(0, nextIdx);
+        this.buf = this.buf.subarray(nextIdx);
+        if (nal.length < 5) continue;
+        const nalType = nal[4] & 0x1f;
+        if (nalType === 7 || nalType === 8) {
+          // Accumulate SPS (7) + PPS (8) and send together as config packet
+          this.spsPpsAcc.push(Buffer.from(nal));
+          if (nalType === 8) {
+            const cfg = Buffer.concat(this.spsPpsAcc);
+            this.spsPpsAcc = [];
+            ws.send(this.packBinaryNal(0x01, cfg), { binary: true });
+          }
+        } else {
+          if (this.spsPpsAcc.length > 0) {
+            const cfg = Buffer.concat(this.spsPpsAcc);
+            this.spsPpsAcc = [];
+            ws.send(this.packBinaryNal(0x01, cfg), { binary: true });
+          }
+          const isIdr = nalType === 5;
+          // Backpressure drop on sender side too: never queue stale P-frames!
+          if (!isIdr && ws.bufferedAmount > 262144) continue;
+          ws.send(this.packBinaryNal(isIdr ? 0x02 : 0x00, nal), { binary: true });
+        }
+      }
+    });
+
+    this.proc.on("exit", (code) => {
+      console.log(`[H264] Streamer stopped (code=${code})`);
+      this.proc = null;
+    });
+    return true;
+  }
+
+  stop() {
+    if (this.proc) {
+      try { this.proc.kill("SIGKILL"); } catch {}
+      this.proc = null;
+    }
+    this.buf = Buffer.alloc(0);
+    this.spsPpsAcc = [];
+  }
+}
 
 function parseArgs(argv) {
   const args = { relay: "", token: "", name: "home-pc", label: "家里电脑 (Windows)" };
@@ -161,6 +322,8 @@ while ($true) {
 }
 
 const screenStreamer = new PersistentScreenStreamer();
+const h264Streamer = new H264HardwareStreamer(cfg.name);
+let useH264Stream = false;
 screenStreamer.ensureStarted();
 
 async function captureDesktopJpegB64(maxWidth = 1024, quality = 55) {
@@ -327,14 +490,18 @@ function connectLoop() {
     try { msg = JSON.parse(rawBuf.toString("utf8")); } catch { return; }
 
     if (msg.type === "auth_ok") {
-      console.log(`[Windows Node] Online! Persistent 10-FPS streamer ready.`);
+      console.log(`[Windows Node] Online! Ready (H264=${h264Streamer.isAvailable() ? h264Streamer.encoder : "fallback-JPEG"}).`);
       const pumpFrames = async () => {
         while (ws.readyState === 1) {
-          if (streaming) {
+          if (streaming && !useH264Stream) {
+            if (ws.bufferedAmount > 98304) {
+              await new Promise((r) => setTimeout(r, 80));
+              continue;
+            }
             const t0 = Date.now();
             try {
-              const cap = await screenStreamer.capture(900, 48);
-              if (ws.readyState === 1 && streaming) {
+              const cap = await screenStreamer.capture(1440, 72);
+              if (ws.readyState === 1 && streaming && !useH264Stream) {
                 ws.send(JSON.stringify({
                   type: "frame",
                   node_id: cfg.name,
@@ -366,17 +533,27 @@ function connectLoop() {
         ws.send(JSON.stringify({ type: "rpc_result", req_id: msg.req_id, ...res }));
       }
     } else if (msg.type === "stream_start") {
-      streamFps = Math.max(8, Math.min(12, Number(msg.fps || 10)));
+      const wantCodec = String(msg.codec || "h264").toLowerCase();
       streaming = true;
-      console.log(`[Windows Node] Screen stream started (${streamFps} fps)`);
+      if (wantCodec === "h264" && h264Streamer.isAvailable()) {
+        useH264Stream = h264Streamer.start(ws, Number(msg.fps || 60));
+      } else {
+        useH264Stream = false;
+        streamFps = Math.max(8, Math.min(12, Number(msg.fps || 10)));
+        console.log(`[Windows Node] HD JPEG stream started (${streamFps} fps)`);
+      }
     } else if (msg.type === "stream_stop") {
       streaming = false;
+      useH264Stream = false;
+      h264Streamer.stop();
       console.log("[Windows Node] Screen stream paused");
     }
   });
 
   ws.on("close", () => {
     streaming = false;
+    useH264Stream = false;
+    h264Streamer.stop();
     if (streamTimer) clearInterval(streamTimer);
     console.log("[Windows Node] Disconnected. Reconnecting in 4s...");
     setTimeout(connectLoop, 4000);

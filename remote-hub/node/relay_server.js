@@ -37,6 +37,7 @@ const controllers = new Set();
 const nodes = new Map(); // node_id -> { ws, info }
 const pendingRpc = new Map(); // req_id -> controllerWs
 const streamSubscribers = new Map(); // node_id -> Set<controllerWs>
+const h264ConfigCache = new Map(); // node_id -> Buffer (latest SPS/PPS binary packet)
 
 function buildNodeList() {
   const list = [
@@ -125,7 +126,29 @@ wss.on("connection", (ws) => {
     if (!authed) ws.close(4001, "Auth timeout");
   }, 15000);
 
-  ws.on("message", async (rawBuf) => {
+  ws.on("message", async (rawBuf, isBinary) => {
+    // Fast-path: Zero-copy Binary H.264 NAL forwarding from Windows Node -> Subscribed Android Controllers
+    // Packet format: [0x48 ('H'), flags(1B: 1=SPS/PPS, 2=IDR, 0=P), nodeIdLen(2B BE), nodeId(UTF-8), raw H.264 Annex-B bytes]
+    if (isBinary) {
+      if (!authed || role !== "node" || !nodeId) return;
+      const buf = Buffer.isBuffer(rawBuf) ? rawBuf : Buffer.from(rawBuf);
+      if (buf.length < 6 || buf[0] !== 0x48) return;
+      const flags = buf[1];
+      if ((flags & 0x01) !== 0) {
+        h264ConfigCache.set(nodeId, buf);
+      }
+      const subs = streamSubscribers.get(nodeId);
+      if (!subs || subs.size === 0) return;
+      const isImportant = (flags & 0x03) !== 0; // SPS/PPS or IDR keyframe
+      for (const cws of subs) {
+        if (cws.readyState !== 1) continue;
+        // Backpressure drop: skip P-frames if controller socket buffer > 256KB so latency NEVER builds up!
+        if (!isImportant && cws.bufferedAmount > 262144) continue;
+        cws.send(buf, { binary: true });
+      }
+      return;
+    }
+
     const raw = rawBuf.toString("utf8");
     let msg;
     try { msg = JSON.parse(raw); } catch { return; }
@@ -198,11 +221,17 @@ wss.on("connection", (ws) => {
     } else if (msg.type === "stream_subscribe") {
       unsubscribeController(ws);
       const target = msg.node_id;
-      const fps = Number(msg.fps || 4);
+      const fps = Number(msg.fps || 60);
+      const codec = String(msg.codec || "h264");
       if (target && nodes.has(target)) {
         if (!streamSubscribers.has(target)) streamSubscribers.set(target, new Set());
         streamSubscribers.get(target).add(ws);
-        nodes.get(target).ws.send(JSON.stringify({ type: "stream_start", fps }));
+        // Send cached SPS/PPS immediately if available so hardware decoder initializes instantly
+        const cachedCfg = h264ConfigCache.get(target);
+        if (codec === "h264" && cachedCfg && ws.readyState === 1) {
+          ws.send(cachedCfg, { binary: true });
+        }
+        nodes.get(target).ws.send(JSON.stringify({ type: "stream_start", fps, codec }));
       }
     } else if (msg.type === "ping") {
       ws.send(JSON.stringify({ type: "pong" }));

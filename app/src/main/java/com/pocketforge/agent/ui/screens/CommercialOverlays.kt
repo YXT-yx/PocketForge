@@ -1601,7 +1601,14 @@ private fun V5VirtualCockpitSheet(vm: MainViewModel) {
                             },
                         contentAlignment = Alignment.Center
                     ) {
-                        if (remoteBmp != null) {
+                        if (remoteHub.h264Active) {
+                            RemoteH264TextureSurface(
+                                frameWidth = remoteHub.frameWidth,
+                                frameHeight = remoteHub.frameHeight,
+                                vm = vm,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else if (remoteBmp != null) {
                             Image(
                                 bitmap = remoteBmp!!.asImageBitmap(),
                                 contentDescription = "远程桌面实时画面",
@@ -1609,8 +1616,15 @@ private fun V5VirtualCockpitSheet(vm: MainViewModel) {
                                 modifier = Modifier.fillMaxSize()
                             )
                         } else {
+                            // Mount TextureView immediately so H.264 surface is ready for first IDR frame!
+                            RemoteH264TextureSurface(
+                                frameWidth = remoteHub.frameWidth,
+                                frameHeight = remoteHub.frameHeight,
+                                vm = vm,
+                                modifier = Modifier.fillMaxSize()
+                            )
                             Text(
-                                "正在接收 ${activeRemoteNode.name} 实时画面流...",
+                                "正在建立 ${activeRemoteNode.name} 60fps 硬件视频流...",
                                 fontSize = V5Tokens.TypeSize.caption,
                                 color = V5Tokens.Colors.TextMuted
                             )
@@ -1670,6 +1684,7 @@ private fun V5VirtualCockpitSheet(vm: MainViewModel) {
                     nodeName = activeRemoteNode.name,
                     frameWidth = remoteHub.frameWidth,
                     frameHeight = remoteHub.frameHeight,
+                    h264Active = remoteHub.h264Active,
                     bitmap = remoteBmp,
                     vm = vm,
                     onDismiss = { showFullScreenRemote = false }
@@ -2299,11 +2314,48 @@ private fun V5PersonaSheet(vm: MainViewModel) {
  * scroll up/down, and a collapsible floating mini-toolbar + keyboard input bar.
  */
 @Composable
+private fun RemoteH264TextureSurface(
+    frameWidth: Int,
+    frameHeight: Int,
+    vm: MainViewModel,
+    modifier: Modifier = Modifier
+) {
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { vm.detachRemoteH264Surface() }
+    }
+    AndroidView(
+        factory = { ctx ->
+            android.view.TextureView(ctx).apply {
+                isOpaque = false
+                surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
+                    private var boundSurface: android.view.Surface? = null
+                    override fun onSurfaceTextureAvailable(st: android.graphics.SurfaceTexture, w: Int, h: Int) {
+                        val s = android.view.Surface(st)
+                        boundSurface = s
+                        vm.attachRemoteH264Surface(s, frameWidth.coerceAtLeast(1280), frameHeight.coerceAtLeast(720))
+                    }
+                    override fun onSurfaceTextureSizeChanged(st: android.graphics.SurfaceTexture, w: Int, h: Int) = Unit
+                    override fun onSurfaceTextureDestroyed(st: android.graphics.SurfaceTexture): Boolean {
+                        vm.detachRemoteH264Surface()
+                        boundSurface?.release()
+                        boundSurface = null
+                        return true
+                    }
+                    override fun onSurfaceTextureUpdated(st: android.graphics.SurfaceTexture) = Unit
+                }
+            }
+        },
+        modifier = modifier
+    )
+}
+
+@Composable
 private fun FullScreenRemoteDesktopDialog(
     nodeId: String,
     nodeName: String,
     frameWidth: Int,
     frameHeight: Int,
+    h264Active: Boolean,
     bitmap: android.graphics.Bitmap?,
     vm: MainViewModel,
     onDismiss: () -> Unit
@@ -2409,7 +2461,23 @@ private fun FullScreenRemoteDesktopDialog(
                 },
             contentAlignment = Alignment.Center
         ) {
-            if (bitmap != null) {
+            if (h264Active) {
+                val aspect = (frameWidth.coerceAtLeast(1).toFloat() / frameHeight.coerceAtLeast(1).toFloat()).coerceIn(1.1f, 2.4f)
+                RemoteH264TextureSurface(
+                    frameWidth = frameWidth,
+                    frameHeight = frameHeight,
+                    vm = vm,
+                    modifier = Modifier
+                        .aspectRatio(aspect)
+                        .fillMaxSize()
+                        .graphicsLayer(
+                            scaleX = scale,
+                            scaleY = scale,
+                            translationX = panOffset.x,
+                            translationY = panOffset.y
+                        )
+                )
+            } else if (bitmap != null) {
                 Image(
                     bitmap = bitmap.asImageBitmap(),
                     contentDescription = "全屏远程桌面",
@@ -2424,8 +2492,15 @@ private fun FullScreenRemoteDesktopDialog(
                         )
                 )
             } else {
+                val aspect = (frameWidth.coerceAtLeast(1).toFloat() / frameHeight.coerceAtLeast(1).toFloat()).coerceIn(1.1f, 2.4f)
+                RemoteH264TextureSurface(
+                    frameWidth = frameWidth,
+                    frameHeight = frameHeight,
+                    vm = vm,
+                    modifier = Modifier.aspectRatio(aspect).fillMaxSize()
+                )
                 Text(
-                    "正在接收 $nodeName 实时画面...",
+                    "正在建立 $nodeName 60fps 硬件视频流...",
                     color = Color.White.copy(alpha = 0.8f),
                     fontSize = V5Tokens.TypeSize.body
                 )

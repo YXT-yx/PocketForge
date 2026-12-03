@@ -65,7 +65,8 @@ data class RemoteHubUiState(
     val nodes: List<RemoteNodeInfo> = emptyList(),
     val activeScreenNodeId: String? = null, // null = 本机离屏虚拟副屏
     val frameWidth: Int = 1920,
-    val frameHeight: Int = 1080
+    val frameHeight: Int = 1080,
+    val h264Active: Boolean = false
 )
 
 /**
@@ -91,6 +92,8 @@ class RemoteDeviceHubManager(
     private val _remoteFrameFlow = MutableStateFlow<Bitmap?>(null)
     val remoteFrameFlow: StateFlow<Bitmap?> = _remoteFrameFlow.asStateFlow()
 
+    val h264Decoder = H264HardwareDecoder()
+
     private val pendingRpc = ConcurrentHashMap<String, CompletableDeferred<JsonObject>>()
 
     @Volatile
@@ -102,7 +105,7 @@ class RemoteDeviceHubManager(
     @Volatile
     private var activeSubscribedTarget: String = ""
     @Volatile
-    private var requestedStreamFps: Int = 10
+    private var requestedStreamFps: Int = 60
     @Volatile
     private var userManuallyDisconnected: Boolean = false
     @Volatile
@@ -181,6 +184,10 @@ class RemoteDeviceHubManager(
                 handleIncomingMessage(text)
             }
 
+            override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
+                handleIncomingBinaryH264(bytes.toByteArray())
+            }
+
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (this@RemoteDeviceHubManager.webSocket === webSocket) this@RemoteDeviceHubManager.webSocket = null
                 failAllPending("连接中断: ${t.message ?: "network error"}")
@@ -239,15 +246,45 @@ class RemoteDeviceHubManager(
         }
     }
 
-    fun selectScreenSource(nodeId: String?, fps: Int = 10) {
+    fun selectScreenSource(nodeId: String?, fps: Int = 60) {
         val current = _stateFlow.value
         val validTarget = nodeId?.takeIf { id -> current.nodes.any { it.nodeId == id && it.hasScreen } }
         requestedStreamFps = fps
-        _stateFlow.update { it.copy(activeScreenNodeId = validTarget) }
+        _stateFlow.update { it.copy(activeScreenNodeId = validTarget, h264Active = false) }
         if (validTarget == null) {
             _remoteFrameFlow.value = null
+            h264Decoder.detachSurface()
         }
         syncStreamSubscription(force = true)
+    }
+
+    fun attachH264Surface(surface: android.view.Surface, width: Int, height: Int) {
+        h264Decoder.attachSurface(surface, width, height)
+        if (_stateFlow.value.activeScreenNodeId != null) {
+            syncStreamSubscription(force = true)
+        }
+    }
+
+    fun detachH264Surface() {
+        h264Decoder.detachSurface()
+    }
+
+    private fun handleIncomingBinaryH264(raw: ByteArray) {
+        if (raw.size < 6 || raw[0] != 0x48.toByte()) return
+        val flags = raw[1].toInt() and 0xFF
+        val idLen = ((raw[2].toInt() and 0xFF) shl 8) or (raw[3].toInt() and 0xFF)
+        if (4 + idLen >= raw.size) return
+        val nodeId = String(raw, 4, idLen, Charsets.UTF_8)
+        if (_stateFlow.value.activeScreenNodeId != nodeId) return
+        val nal = raw.copyOfRange(4 + idLen, raw.size)
+        if (!_stateFlow.value.h264Active) {
+            _stateFlow.update { it.copy(h264Active = true) }
+        }
+        h264Decoder.feedNalUnit(
+            nalBytes = nal,
+            isConfig = (flags and 0x01) != 0,
+            isKeyFrame = (flags and 0x02) != 0
+        )
     }
 
     fun setAppForeground(inForeground: Boolean) {
@@ -281,6 +318,7 @@ class RemoteDeviceHubManager(
             put("type", "stream_subscribe")
             put("node_id", desiredTarget)
             put("fps", requestedStreamFps)
+            put("codec", "h264")
         }
         webSocket?.send(payload.toString())
     }
