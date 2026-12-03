@@ -173,7 +173,13 @@ class SessionAgentRuntime(
         scope.launch { persistCheckpoint() }
     }
 
-    fun isBusy(): Boolean = activeJob?.isActive == true
+    private fun isTerminalOrPausedPhase(phase: LoopPhase): Boolean =
+        phase == LoopPhase.IDLE ||
+            phase == LoopPhase.COMPLETED ||
+            phase == LoopPhase.FAILED ||
+            phase == LoopPhase.PAUSED
+
+    fun isBusy(): Boolean = activeJob?.isActive == true && !isTerminalOrPausedPhase(_liveState.value.phase)
 
     /** Cancels the active job and releases this runtime's coroutine scope. */
     fun shutdown() {
@@ -564,22 +570,29 @@ class SessionAgentRuntime(
         val cleanPrompt = prompt.trim()
         if (cleanPrompt.isBlank() && attachments.isEmpty()) return
 
-        // A run is already active. Keep the queue semantics: new instructions wait in the
-        // pending list. The user can tap a queued item to "insert" it, which interrupts
-        // the current run and starts that item immediately.
+        // A run is already active. If its phase is already terminal/paused (zombie job stuck
+        // winding down on IO), detach & cancel it immediately instead of trapping new user messages!
         if (activeJob?.isActive == true) {
-            val queued = PendingPrompt(
-                prompt = cleanPrompt,
-                attachments = attachments,
-                profile = activeProfile
-            )
-            _liveState.update {
-                it.copy(
-                    pendingPrompts = it.pendingPrompts + queued,
-                    statusHeadline = "已加入队列 · ${it.pendingPrompts.size + 1} 条待执行"
+            if (isTerminalOrPausedPhase(_liveState.value.phase)) {
+                val zombie = activeJob
+                activeJob = null
+                pendingApprovalDeferred?.complete(ApprovalDecision.DENY)
+                pendingApprovalDeferred = null
+                zombie?.cancel()
+            } else {
+                val queued = PendingPrompt(
+                    prompt = cleanPrompt,
+                    attachments = attachments,
+                    profile = activeProfile
                 )
+                _liveState.update {
+                    it.copy(
+                        pendingPrompts = it.pendingPrompts + queued,
+                        statusHeadline = "已加入队列 · ${it.pendingPrompts.size + 1} 条待执行"
+                    )
+                }
+                return
             }
-            return
         }
 
         startRun(cleanPrompt, attachments, activeProfile)
@@ -835,6 +848,7 @@ class SessionAgentRuntime(
         }
         queuePaused = false
         sealNeeded = true
+        pendingApprovalDeferred?.complete(ApprovalDecision.DENY)
         pendingApprovalDeferred = null
         val oldJob = activeJob
         activeJob = null
@@ -882,7 +896,9 @@ class SessionAgentRuntime(
         sealNeeded = true
         pendingApprovalDeferred?.complete(ApprovalDecision.DENY)
         pendingApprovalDeferred = null
-        activeJob?.cancel()
+        val oldJob = activeJob
+        activeJob = null
+        oldJob?.cancel()
         _liveState.update {
             it.copy(
                 phase = LoopPhase.PAUSED,
@@ -1406,17 +1422,17 @@ class SessionAgentRuntime(
             persistCheckpoint()
             refreshSessionsList()
 
-            memoryEngine.recordEpisode(
-                EpisodicRecord(
-                    sessionId = _liveState.value.sessionId,
-                    goal = currentTaskPrompt.take(200),
-                    actionSummary = collectedTraces.joinToString(" -> ") { "${it.toolName}(${if (it.success) "OK" else "ERR"})" }
-                        .ifBlank { "直接推理交付" },
-                    outcome = finalAnswer.take(280),
-                    succeeded = _liveState.value.phase != LoopPhase.FAILED,
-                    toolsUsed = usedToolNames.toList()
-                )
+            val epRecord = EpisodicRecord(
+                sessionId = _liveState.value.sessionId,
+                goal = currentTaskPrompt.take(200),
+                actionSummary = collectedTraces.joinToString(" -> ") { "${it.toolName}(${if (it.success) "OK" else "ERR"})" }
+                    .ifBlank { "直接推理交付" },
+                outcome = finalAnswer.take(280),
+                succeeded = _liveState.value.phase != LoopPhase.FAILED,
+                toolsUsed = usedToolNames.toList()
             )
+            // Fire-and-forget memory indexing so slow cloud embedding never holds activeJob hostage
+            scope.launch { runCatching { memoryEngine.recordEpisode(epRecord) } }
         } catch (_: CancellationException) {
             // Cancelled cleanly
         } catch (t: Throwable) {
@@ -1447,6 +1463,19 @@ class SessionAgentRuntime(
                     },
                     planSeededForRun = false
                 )
+            }
+        } finally {
+            // Guarantee the session never remains stuck in a busy UI phase after runMasterLoop exits
+            // (guarded by job identity so a cancelled older run never clobbers a newly started run).
+            val myJob = currentCoroutineContext()[Job]
+            if (activeJob === myJob && !isTerminalOrPausedPhase(_liveState.value.phase)) {
+                _liveState.update {
+                    it.copy(
+                        phase = LoopPhase.PAUSED,
+                        activeToolNames = emptyList(),
+                        pendingApproval = null
+                    )
+                }
             }
         }
     }

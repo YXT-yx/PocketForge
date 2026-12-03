@@ -180,7 +180,7 @@ class MultiProviderLlmClient(
         }
     }
 
-    private fun executeOpenAiStream(
+    private suspend fun executeOpenAiStream(
         baseUrl: String,
         apiKey: String,
         modelId: String,
@@ -275,7 +275,7 @@ class MultiProviderLlmClient(
         var inputTokens = estimateTokens(messages)
         var outputTokens = 0
 
-        httpClient.newCall(request).execute().use { response ->
+        executeCancellable(request) { response ->
             if (!response.isSuccessful) {
                 val errBody = response.body?.string()?.take(500) ?: ""
                 throw IllegalStateException("HTTP ${response.code}: $errBody")
@@ -348,7 +348,7 @@ class MultiProviderLlmClient(
         )
     }
 
-    private fun executeAnthropicStream(
+    private suspend fun executeAnthropicStream(
         baseUrl: String,
         apiKey: String,
         modelId: String,
@@ -475,7 +475,7 @@ class MultiProviderLlmClient(
         var inputTokens = estimateTokens(messages)
         var outputTokens = 0
 
-        httpClient.newCall(request).execute().use { response ->
+        executeCancellable(request) { response ->
             if (!response.isSuccessful) {
                 val errBody = response.body?.string()?.take(500) ?: ""
                 throw IllegalStateException("Claude HTTP ${response.code}: $errBody")
@@ -560,7 +560,7 @@ class MultiProviderLlmClient(
         )
     }
 
-    private fun executeGeminiStream(
+    private suspend fun executeGeminiStream(
         baseUrl: String,
         apiKey: String,
         modelId: String,
@@ -668,7 +668,7 @@ class MultiProviderLlmClient(
         var inputTokens = estimateTokens(messages)
         var outputTokens = 0
 
-        httpClient.newCall(request).execute().use { response ->
+        executeCancellable(request) { response ->
             if (!response.isSuccessful) {
                 val errBody = response.body?.string()?.take(500) ?: ""
                 throw IllegalStateException("Gemini HTTP ${response.code}: $errBody")
@@ -772,6 +772,22 @@ class MultiProviderLlmClient(
                 estimatedCostUsd = 0.0
             )
         )
+    }
+
+    private suspend inline fun <T> executeCancellable(
+        request: Request,
+        block: (okhttp3.Response) -> T
+    ): T {
+        val call = httpClient.newCall(request)
+        val job = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+        val handle = job?.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { call.cancel() }
+        }
+        return try {
+            call.execute().use(block)
+        } finally {
+            handle?.dispose()
+        }
     }
 
     private fun estimateTokens(messages: List<ChatMessagePayload>): Int =
