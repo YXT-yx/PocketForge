@@ -2323,7 +2323,7 @@ private fun RemoteH264TextureSurface(
     AndroidView(
         factory = { ctx ->
             android.view.TextureView(ctx).apply {
-                isOpaque = false
+                isOpaque = true
                 surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
                     private var boundSurface: android.view.Surface? = null
                     override fun onSurfaceTextureAvailable(st: android.graphics.SurfaceTexture, w: Int, h: Int) {

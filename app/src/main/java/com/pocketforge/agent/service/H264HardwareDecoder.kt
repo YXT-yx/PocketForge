@@ -86,7 +86,9 @@ class H264HardwareDecoder {
             return
         }
         if (!running.get() || codec == null) return
-        if (queue.size > 25 && !isKeyFrame) {
+        if (queue.size > 40 && !isKeyFrame) {
+            // If we must drop a P-frame, wait cleanly for the next IDR keyframe to prevent flicker artifacts
+            waitingForKeyFrame = true
             return
         }
         if (isKeyFrame) {

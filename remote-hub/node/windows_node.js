@@ -99,15 +99,16 @@ class H264HardwareStreamer {
     return Buffer.concat([header, nalBytes]);
   }
 
-  start(ws, fps = 60) {
+  start(ws, fps = 30) {
     this.stop();
     if (!this.ffmpegBin) return false;
-    const targetFps = Math.max(24, Math.min(60, Number(fps || 60)));
+    // Steady 30fps @ 2.2Mbps CBR prevents cloud-relay bandwidth saturation & P-frame drop flicker
+    const targetFps = Math.max(24, Math.min(30, Number(fps || 30)));
     const encArgs = this.encoder === "h264_nvenc"
-      ? ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-rc", "cbr", "-b:v", "3500k", "-maxrate", "4000k", "-bufsize", "1000k", "-g", String(targetFps), "-bf", "0", "-zerolatency", "1", "-profile:v", "baseline"]
+      ? ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-rc", "cbr", "-b:v", "2200k", "-maxrate", "2500k", "-bufsize", "1200k", "-g", String(targetFps), "-bf", "0", "-zerolatency", "1", "-profile:v", "baseline"]
       : this.encoder === "h264_qsv"
-        ? ["-c:v", "h264_qsv", "-preset", "veryfast", "-b:v", "3500k", "-maxrate", "4000k", "-bufsize", "1000k", "-g", String(targetFps), "-bf", "0"]
-        : ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-b:v", "3000k", "-maxrate", "3600k", "-bufsize", "1000k", "-g", String(targetFps), "-bf", "0", "-profile:v", "baseline", "-x264-params", `repeat-headers=1:annexb=1:keyint=${targetFps}:min-keyint=${targetFps}:scenecut=0:slices=1:sliced-threads=0`];
+        ? ["-c:v", "h264_qsv", "-preset", "veryfast", "-b:v", "2200k", "-maxrate", "2500k", "-bufsize", "1200k", "-g", String(targetFps), "-bf", "0"]
+        : ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-b:v", "2200k", "-maxrate", "2500k", "-bufsize", "1200k", "-g", String(targetFps), "-bf", "0", "-profile:v", "baseline", "-x264-params", `repeat-headers=1:annexb=1:keyint=${targetFps}:min-keyint=${targetFps}:scenecut=0:slices=1:sliced-threads=0`];
 
     const args = [
       "-hide_banner", "-loglevel", "error",
@@ -386,29 +387,30 @@ async function executeRpc(action, params) {
     const ny = Math.max(0, Math.min(1, Number(params.y ?? 0.5)));
     const button = String(params.button || "left").toLowerCase();
     const clicks = Math.max(1, Math.min(3, Number(params.clicks || 1)));
-    const px = Math.round(nx * screenW);
-    const py = Math.round(ny * screenH);
+    // MOUSEEVENTF_ABSOLUTE (0..65535) is 100% immune to 2K/4K resolution & Windows DPI scaling!
+    const absX = Math.round(nx * 65535);
+    const absY = Math.round(ny * 65535);
     const downFlag = button === "right" ? "0x0008" : "0x0002";
     const upFlag = button === "right" ? "0x0010" : "0x0004";
     const ps = `
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
-public class PFMouse {
-  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+public class PFMouseAbs {
   [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, int dwData, UIntPtr dwExtraInfo);
 }
 "@
-[PFMouse]::SetCursorPos(${px}, ${py})
+[PFMouseAbs]::mouse_event(0x8001, ${absX}, ${absY}, 0, [UIntPtr]::Zero)
+Start-Sleep -Milliseconds 15
 for ($i = 0; $i -lt ${clicks}; $i++) {
-  [PFMouse]::mouse_event(${downFlag}, 0, 0, 0, [UIntPtr]::Zero)
+  [PFMouseAbs]::mouse_event(${downFlag}, 0, 0, 0, [UIntPtr]::Zero)
   Start-Sleep -Milliseconds 30
-  [PFMouse]::mouse_event(${upFlag}, 0, 0, 0, [UIntPtr]::Zero)
+  [PFMouseAbs]::mouse_event(${upFlag}, 0, 0, 0, [UIntPtr]::Zero)
   Start-Sleep -Milliseconds 50
 }
 `;
     const res = await runPowerShell(ps, 8000);
-    return { success: res.ok, output: res.ok ? `Clicked (${px}, ${py}) [${button} x${clicks}]` : res.stderr || res.err };
+    return { success: res.ok, output: res.ok ? `Clicked (${(nx * 100).toFixed(1)}%, ${(ny * 100).toFixed(1)}%) [${button} x${clicks}]` : res.stderr || res.err };
   }
 
   if (action === "scroll") {
