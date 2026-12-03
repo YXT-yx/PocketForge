@@ -2474,26 +2474,28 @@ private fun FullScreenRemoteDesktopDialog(
                 )
             } else {
                 val aspect = (frameWidth.coerceAtLeast(1).toFloat() / frameHeight.coerceAtLeast(1).toFloat()).coerceIn(1.1f, 2.4f)
-                // Single stable TextureView slot so MediaCodec surface never tears down on first frame!
+                val decoderStatus by vm.container.remoteDeviceHub.h264Decoder.statusFlow.collectAsState()
+                val surfaceMod = if (isLandscape) {
+                    Modifier.fillMaxHeight().aspectRatio(aspect, matchHeightConstraintsFirst = true)
+                } else {
+                    Modifier.fillMaxWidth().aspectRatio(aspect)
+                }
                 RemoteH264TextureSurface(
                     frameWidth = frameWidth,
                     frameHeight = frameHeight,
                     vm = vm,
-                    modifier = Modifier
-                        .aspectRatio(aspect)
-                        .fillMaxSize()
-                        .graphicsLayer(
-                            scaleX = scale,
-                            scaleY = scale,
-                            translationX = panOffset.x,
-                            translationY = panOffset.y
-                        )
+                    modifier = surfaceMod.graphicsLayer(
+                        scaleX = scale,
+                        scaleY = scale,
+                        translationX = panOffset.x,
+                        translationY = panOffset.y
+                    )
                 )
-                if (!h264Active) {
+                if (decoderStatus != "60fps 硬件解码运行中") {
                     Text(
-                        "正在建立 $nodeName 60fps 硬件视频流...",
-                        color = Color.White.copy(alpha = 0.8f),
-                        fontSize = V5Tokens.TypeSize.body
+                        "$nodeName · $decoderStatus",
+                        color = Color.White.copy(alpha = 0.85f),
+                        fontSize = V5Tokens.TypeSize.caption
                     )
                 }
             }

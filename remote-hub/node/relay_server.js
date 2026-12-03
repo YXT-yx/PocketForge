@@ -219,19 +219,30 @@ wss.on("connection", (ws) => {
         ws.send(JSON.stringify({ type: "rpc_result", req_id: reqId, success: false, output: `Node offline: ${target}` }));
       }
     } else if (msg.type === "stream_subscribe") {
-      unsubscribeController(ws);
       const target = msg.node_id;
       const fps = Number(msg.fps || 60);
       const codec = String(msg.codec || "h264");
-      if (target && nodes.has(target)) {
-        if (!streamSubscribers.has(target)) streamSubscribers.set(target, new Set());
-        streamSubscribers.get(target).add(ws);
-        // Send cached SPS/PPS immediately if available so hardware decoder initializes instantly
+      const alreadyStreamingTarget = target && streamSubscribers.get(target)?.has(ws);
+      if (alreadyStreamingTarget) {
+        // Already subscribed: just re-send cached SPS/PPS without restarting ffmpeg!
         const cachedCfg = h264ConfigCache.get(target);
         if (codec === "h264" && cachedCfg && ws.readyState === 1) {
           ws.send(cachedCfg, { binary: true });
         }
-        nodes.get(target).ws.send(JSON.stringify({ type: "stream_start", fps, codec }));
+        return;
+      }
+      unsubscribeController(ws);
+      if (target && nodes.has(target)) {
+        if (!streamSubscribers.has(target)) streamSubscribers.set(target, new Set());
+        const wasEmpty = streamSubscribers.get(target).size === 0;
+        streamSubscribers.get(target).add(ws);
+        const cachedCfg = h264ConfigCache.get(target);
+        if (codec === "h264" && cachedCfg && ws.readyState === 1) {
+          ws.send(cachedCfg, { binary: true });
+        }
+        if (wasEmpty) {
+          nodes.get(target).ws.send(JSON.stringify({ type: "stream_start", fps, codec }));
+        }
       }
     } else if (msg.type === "ping") {
       ws.send(JSON.stringify({ type: "pong" }));
