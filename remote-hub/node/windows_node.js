@@ -107,7 +107,7 @@ class H264HardwareStreamer {
       ? ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-rc", "cbr", "-b:v", "3500k", "-maxrate", "4000k", "-bufsize", "1000k", "-g", String(targetFps), "-bf", "0", "-zerolatency", "1", "-profile:v", "baseline"]
       : this.encoder === "h264_qsv"
         ? ["-c:v", "h264_qsv", "-preset", "veryfast", "-b:v", "3500k", "-maxrate", "4000k", "-bufsize", "1000k", "-g", String(targetFps), "-bf", "0"]
-        : ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-b:v", "3000k", "-maxrate", "3600k", "-bufsize", "1000k", "-g", String(targetFps), "-bf", "0", "-profile:v", "baseline", "-x264-params", `repeat-headers=1:annexb=1:keyint=${targetFps}:min-keyint=${targetFps}:scenecut=0`];
+        : ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-b:v", "3000k", "-maxrate", "3600k", "-bufsize", "1000k", "-g", String(targetFps), "-bf", "0", "-profile:v", "baseline", "-x264-params", `repeat-headers=1:annexb=1:keyint=${targetFps}:min-keyint=${targetFps}:scenecut=0:slices=1:sliced-threads=0`];
 
     const args = [
       "-hide_banner", "-loglevel", "error",
