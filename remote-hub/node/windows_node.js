@@ -60,7 +60,12 @@ function detectBestH264Encoder(ffmpegBin) {
         return "h264_qsv";
       } catch {}
     }
-    if (encoders.includes("h264_amf")) return "h264_amf";
+    if (encoders.includes("h264_amf")) {
+      try {
+        execFileSync(ffmpegBin, ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.05", "-c:v", "h264_amf", "-f", "null", "-"], { timeout: 6000 });
+        return "h264_amf";
+      } catch {}
+    }
   } catch {}
   return "libx264";
 }
@@ -102,7 +107,7 @@ class H264HardwareStreamer {
       ? ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-rc", "cbr", "-b:v", "3500k", "-maxrate", "4000k", "-bufsize", "1000k", "-g", String(targetFps), "-bf", "0", "-zerolatency", "1", "-profile:v", "baseline"]
       : this.encoder === "h264_qsv"
         ? ["-c:v", "h264_qsv", "-preset", "veryfast", "-b:v", "3500k", "-maxrate", "4000k", "-bufsize", "1000k", "-g", String(targetFps), "-bf", "0"]
-        : ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-b:v", "3200k", "-maxrate", "3800k", "-bufsize", "1000k", "-g", String(targetFps), "-bf", "0", "-profile:v", "baseline"];
+        : ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-b:v", "3000k", "-maxrate", "3600k", "-bufsize", "1000k", "-g", String(targetFps), "-bf", "0", "-profile:v", "baseline", "-x264-params", `repeat-headers=1:annexb=1:keyint=${targetFps}:min-keyint=${targetFps}:scenecut=0`];
 
     const args = [
       "-hide_banner", "-loglevel", "error",
@@ -115,6 +120,7 @@ class H264HardwareStreamer {
     console.log(`[H264] Starting ${this.encoder} @ ${targetFps}fps -> binary WebSocket`);
     this.buf = Buffer.alloc(0);
     this.spsPpsAcc = [];
+    this.sentFirstIdr = false;
     this.proc = spawn(this.ffmpegBin, args, { stdio: ["ignore", "pipe", "pipe"] });
 
     this.proc.stderr.on("data", (d) => {
@@ -122,24 +128,37 @@ class H264HardwareStreamer {
       if (msg) console.error("[H264 stderr]", msg);
     });
 
-    const startCode = Buffer.from([0x00, 0x00, 0x00, 0x01]);
+    // Find next Annex-B start code (supports both 4-byte 00 00 00 01 and 3-byte 00 00 01)
+    const findStartCode = (buffer, fromIdx) => {
+      for (let i = fromIdx; i <= buffer.length - 3; i++) {
+        if (buffer[i] === 0 && buffer[i + 1] === 0) {
+          if (buffer[i + 2] === 1) return { idx: i, len: 3 };
+          if (i <= buffer.length - 4 && buffer[i + 2] === 0 && buffer[i + 3] === 1) return { idx: i, len: 4 };
+        }
+      }
+      return null;
+    };
+    const sc4 = Buffer.from([0x00, 0x00, 0x00, 0x01]);
+
     this.proc.stdout.on("data", (chunk) => {
       if (!ws || ws.readyState !== 1) return;
       this.buf = Buffer.concat([this.buf, chunk]);
-      let firstIdx = this.buf.indexOf(startCode);
-      if (firstIdx < 0) return;
-      if (firstIdx > 0) this.buf = this.buf.subarray(firstIdx);
+      const first = findStartCode(this.buf, 0);
+      if (!first) return;
+      if (first.idx > 0) this.buf = this.buf.subarray(first.idx);
 
       while (true) {
-        const nextIdx = this.buf.indexOf(startCode, 4);
-        if (nextIdx < 0) break;
-        const nal = this.buf.subarray(0, nextIdx);
-        this.buf = this.buf.subarray(nextIdx);
-        if (nal.length < 5) continue;
-        const nalType = nal[4] & 0x1f;
+        const curSc = findStartCode(this.buf, 0);
+        if (!curSc) break;
+        const nextSc = findStartCode(this.buf, curSc.idx + curSc.len);
+        if (!nextSc) break;
+        const rawPayload = this.buf.subarray(curSc.idx + curSc.len, nextSc.idx);
+        this.buf = this.buf.subarray(nextSc.idx);
+        if (rawPayload.length < 1) continue;
+        const nal = Buffer.concat([sc4, rawPayload]);
+        const nalType = rawPayload[0] & 0x1f;
         if (nalType === 7 || nalType === 8) {
-          // Accumulate SPS (7) + PPS (8) and send together as config packet
-          this.spsPpsAcc.push(Buffer.from(nal));
+          this.spsPpsAcc.push(nal);
           if (nalType === 8) {
             const cfg = Buffer.concat(this.spsPpsAcc);
             this.spsPpsAcc = [];
@@ -152,7 +171,10 @@ class H264HardwareStreamer {
             ws.send(this.packBinaryNal(0x01, cfg), { binary: true });
           }
           const isIdr = nalType === 5;
-          // Backpressure drop on sender side too: never queue stale P-frames!
+          if (isIdr && !this.sentFirstIdr) {
+            this.sentFirstIdr = true;
+            console.log(`[H264] First IDR keyframe streamed (${nal.length} bytes)!`);
+          }
           if (!isIdr && ws.bufferedAmount > 262144) continue;
           ws.send(this.packBinaryNal(isIdr ? 0x02 : 0x00, nal), { binary: true });
         }

@@ -1601,33 +1601,30 @@ private fun V5VirtualCockpitSheet(vm: MainViewModel) {
                             },
                         contentAlignment = Alignment.Center
                     ) {
-                        if (remoteHub.h264Active) {
-                            RemoteH264TextureSurface(
-                                frameWidth = remoteHub.frameWidth,
-                                frameHeight = remoteHub.frameHeight,
-                                vm = vm,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        } else if (remoteBmp != null) {
-                            Image(
-                                bitmap = remoteBmp!!.asImageBitmap(),
-                                contentDescription = "远程桌面实时画面",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        } else {
-                            // Mount TextureView immediately so H.264 surface is ready for first IDR frame!
-                            RemoteH264TextureSurface(
-                                frameWidth = remoteHub.frameWidth,
-                                frameHeight = remoteHub.frameHeight,
-                                vm = vm,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                            Text(
-                                "正在建立 ${activeRemoteNode.name} 60fps 硬件视频流...",
-                                fontSize = V5Tokens.TypeSize.caption,
-                                color = V5Tokens.Colors.TextMuted
-                            )
+                        if (!showFullScreenRemote) {
+                            if (remoteBmp != null && !remoteHub.h264Active) {
+                                Image(
+                                    bitmap = remoteBmp!!.asImageBitmap(),
+                                    contentDescription = "远程桌面实时画面",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                // Single stable TextureView slot (never recreated when h264Active flips true!)
+                                RemoteH264TextureSurface(
+                                    frameWidth = remoteHub.frameWidth,
+                                    frameHeight = remoteHub.frameHeight,
+                                    vm = vm,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                if (!remoteHub.h264Active) {
+                                    Text(
+                                        "正在建立 ${activeRemoteNode.name} 60fps 硬件视频流...",
+                                        fontSize = V5Tokens.TypeSize.caption,
+                                        color = V5Tokens.Colors.TextMuted
+                                    )
+                                }
+                            }
                         }
                     }
                     Row(
@@ -2461,23 +2458,7 @@ private fun FullScreenRemoteDesktopDialog(
                 },
             contentAlignment = Alignment.Center
         ) {
-            if (h264Active) {
-                val aspect = (frameWidth.coerceAtLeast(1).toFloat() / frameHeight.coerceAtLeast(1).toFloat()).coerceIn(1.1f, 2.4f)
-                RemoteH264TextureSurface(
-                    frameWidth = frameWidth,
-                    frameHeight = frameHeight,
-                    vm = vm,
-                    modifier = Modifier
-                        .aspectRatio(aspect)
-                        .fillMaxSize()
-                        .graphicsLayer(
-                            scaleX = scale,
-                            scaleY = scale,
-                            translationX = panOffset.x,
-                            translationY = panOffset.y
-                        )
-                )
-            } else if (bitmap != null) {
+            if (bitmap != null && !h264Active) {
                 Image(
                     bitmap = bitmap.asImageBitmap(),
                     contentDescription = "全屏远程桌面",
@@ -2493,17 +2474,28 @@ private fun FullScreenRemoteDesktopDialog(
                 )
             } else {
                 val aspect = (frameWidth.coerceAtLeast(1).toFloat() / frameHeight.coerceAtLeast(1).toFloat()).coerceIn(1.1f, 2.4f)
+                // Single stable TextureView slot so MediaCodec surface never tears down on first frame!
                 RemoteH264TextureSurface(
                     frameWidth = frameWidth,
                     frameHeight = frameHeight,
                     vm = vm,
-                    modifier = Modifier.aspectRatio(aspect).fillMaxSize()
+                    modifier = Modifier
+                        .aspectRatio(aspect)
+                        .fillMaxSize()
+                        .graphicsLayer(
+                            scaleX = scale,
+                            scaleY = scale,
+                            translationX = panOffset.x,
+                            translationY = panOffset.y
+                        )
                 )
-                Text(
-                    "正在建立 $nodeName 60fps 硬件视频流...",
-                    color = Color.White.copy(alpha = 0.8f),
-                    fontSize = V5Tokens.TypeSize.body
-                )
+                if (!h264Active) {
+                    Text(
+                        "正在建立 $nodeName 60fps 硬件视频流...",
+                        color = Color.White.copy(alpha = 0.8f),
+                        fontSize = V5Tokens.TypeSize.body
+                    )
+                }
             }
 
             // Collapsible Floating Mini-Toolbar (Top-Right)
