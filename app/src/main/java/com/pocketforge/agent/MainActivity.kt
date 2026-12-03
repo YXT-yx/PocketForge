@@ -208,6 +208,7 @@ class MainActivity : ComponentActivity() {
                 )
 
                 val isFullscreen = fullscreenSub != FullscreenSubScreen.NONE
+                val usageSnapshot by vm.usageSnapshot.collectAsState()
                 val currentSpace = remember(spaces, activeSpaceId) {
                     spaces.find { it.id == activeSpaceId }
                 }
@@ -292,6 +293,7 @@ class MainActivity : ComponentActivity() {
                                                 sessionTitle = loopState.sessionTitle,
                                                 modelName = activeProfile.name,
                                                 contextBreakdown = contextBreakdown,
+                                                cacheHitPercent = if (usageSnapshot.lastCacheHitPercent > 0) usageSnapshot.lastCacheHitPercent else usageSnapshot.overallCacheHitPercent,
                                                 onOpenContextStudio = { vm.openModal(CommercialModalType.CONTEXT_STUDIO) },
                                                 onOpenDrawer = { scope.launch { drawerState.open() } },
                                                 onOpenModelPicker = { vm.openModal(CommercialModalType.QUICK_MODEL_PICKER) },
@@ -530,6 +532,7 @@ private fun MuseMinimalChatTopBar(
     sessionTitle: String,
     modelName: String,
     contextBreakdown: ContextBreakdownSnapshot,
+    cacheHitPercent: Int,
     onOpenContextStudio: () -> Unit,
     onOpenDrawer: () -> Unit,
     onOpenModelPicker: () -> Unit,
@@ -569,7 +572,7 @@ private fun MuseMinimalChatTopBar(
             )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
                     text = modelName,
@@ -583,6 +586,21 @@ private fun MuseMinimalChatTopBar(
                     tint = V5Tokens.Colors.TextMuted,
                     modifier = Modifier.size(13.dp)
                 )
+                if (cacheHitPercent > 0) {
+                    Surface(
+                        color = V5Tokens.Colors.Success.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(999.dp)
+                    ) {
+                        Text(
+                            text = "⚡缓存 $cacheHitPercent%",
+                            color = V5Tokens.Colors.Success,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                            maxLines = 1
+                        )
+                    }
+                }
             }
         }
 

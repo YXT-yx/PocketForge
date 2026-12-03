@@ -1194,6 +1194,7 @@ private fun MuseDeepAuditSheet(vm: MainViewModel) {
 private fun V5ContextStudioSheet(vm: MainViewModel) {
     val breakdown by vm.contextBreakdownFlow.collectAsState()
     val cfg by vm.contextConfigFlow.collectAsState()
+    val usage by vm.usageSnapshot.collectAsState()
 
     Column(
         modifier = Modifier
@@ -1228,6 +1229,50 @@ private fun V5ContextStudioSheet(vm: MainViewModel) {
             Spacer(Modifier.height(8.dp))
             Text(
                 "指令 ${breakdown.systemTokens / 1000.0}K · 记忆 ${breakdown.memoryTokens / 1000.0}K · 对话 ${breakdown.conversationTokens / 1000.0}K · 工具 ${breakdown.toolRawOutputTokens / 1000.0}K",
+                color = V5Tokens.Colors.TextSecondary,
+                fontSize = V5Tokens.TypeSize.micro,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+
+        // Prompt Cache Hit Rate & TTFT Telemetry Card
+        V5SurfaceCard(color = V5Tokens.Colors.S1) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "⚡ Prompt 缓存命中率",
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = V5Tokens.TypeSize.body
+                )
+                Text(
+                    if (usage.totalRequests > 0) "本轮 ${usage.lastCacheHitPercent}% · 累计 ${usage.overallCacheHitPercent}%"
+                    else "待首轮请求",
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = V5Tokens.TypeSize.caption,
+                    color = if (usage.lastCacheHitPercent > 0 || usage.overallCacheHitPercent > 0) {
+                        V5Tokens.Colors.Success
+                    } else {
+                        V5Tokens.Colors.TextSecondary
+                    }
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            LinearProgressIndicator(
+                progress = { (usage.overallCacheHitPercent / 100f).coerceIn(0.02f, 1f) },
+                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(999.dp)),
+                color = if (usage.overallCacheHitPercent > 0) V5Tokens.Colors.Success else V5Tokens.Colors.TextMuted,
+                trackColor = V5Tokens.Colors.S2
+            )
+            Spacer(Modifier.height(8.dp))
+            val cachedK = String.format("%.1f", usage.totalCachedInputTokens / 1000.0)
+            val totalInK = String.format("%.1f", usage.totalInputTokens / 1000.0)
+            val ttftText = if (usage.lastTtftMs > 0L) "${usage.lastTtftMs}ms" else "--"
+            Text(
+                "命中 ${cachedK}K / ${totalInK}K 输入 · 首字延迟 $ttftText · 累计 ${usage.totalRequests} 次请求",
                 color = V5Tokens.Colors.TextSecondary,
                 fontSize = V5Tokens.TypeSize.micro,
                 fontFamily = FontFamily.Monospace

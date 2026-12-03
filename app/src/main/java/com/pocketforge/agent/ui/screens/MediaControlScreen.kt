@@ -546,12 +546,33 @@ fun MediaControlScreen(
                             }
 
                             V5SurfaceCard(color = V5Tokens.Colors.S1) {
-                                Text("累计 Token 统计", fontWeight = FontWeight.SemiBold, fontSize = V5Tokens.TypeSize.body)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("累计 Token 与缓存命中", fontWeight = FontWeight.SemiBold, fontSize = V5Tokens.TypeSize.body)
+                                    Text(
+                                        "缓存 ${usage.overallCacheHitPercent}%",
+                                        color = if (usage.overallCacheHitPercent > 0) V5Tokens.Colors.Success else V5Tokens.Colors.TextSecondary,
+                                        fontSize = V5Tokens.TypeSize.caption,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
                                 Spacer(Modifier.height(6.dp))
                                 Text(
                                     "请求 ${usage.totalRequests} 次 · 输入 ${usage.totalInputTokens} · 输出 ${usage.totalOutputTokens}",
                                     color = V5Tokens.Colors.TextSecondary,
                                     fontSize = V5Tokens.TypeSize.caption,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                val ttftLabel = if (usage.lastTtftMs > 0L) "${usage.lastTtftMs}ms" else "--"
+                                Text(
+                                    "Prompt 缓存：本轮 ${usage.lastCacheHitPercent}% · 累计命中 ${usage.totalCachedInputTokens} · 首字 $ttftLabel",
+                                    color = if (usage.totalCachedInputTokens > 0L) V5Tokens.Colors.Success else V5Tokens.Colors.TextSecondary,
+                                    fontSize = V5Tokens.TypeSize.micro,
                                     fontFamily = FontFamily.Monospace
                                 )
                                 Spacer(Modifier.height(10.dp))

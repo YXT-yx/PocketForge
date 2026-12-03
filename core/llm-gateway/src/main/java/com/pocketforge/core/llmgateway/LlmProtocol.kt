@@ -53,7 +53,10 @@ sealed class LlmStreamEvent {
     data class UsageReported(
         val inputTokens: Int,
         val outputTokens: Int,
-        val estimatedUsd: Double
+        val estimatedUsd: Double,
+        val cachedInputTokens: Int = 0,
+        val cacheWriteTokens: Int = 0,
+        val ttftMs: Long = 0L
     ) : LlmStreamEvent()
 }
 
@@ -63,7 +66,10 @@ data class LlmTurnResponse(
     val toolCalls: List<ToolCallSpec>,
     val inputTokens: Int,
     val outputTokens: Int,
-    val estimatedCostUsd: Double
+    val estimatedCostUsd: Double,
+    val cachedInputTokens: Int = 0,
+    val cacheWriteTokens: Int = 0,
+    val ttftMs: Long = 0L
 )
 
 @Serializable
@@ -71,21 +77,50 @@ data class UsageSnapshot(
     val totalRequests: Int = 0,
     val totalInputTokens: Long = 0L,
     val totalOutputTokens: Long = 0L,
-    val totalCostUsd: Double = 0.0
-)
+    val totalCostUsd: Double = 0.0,
+    val totalCachedInputTokens: Long = 0L,
+    val totalCacheWriteTokens: Long = 0L,
+    val lastInputTokens: Int = 0,
+    val lastCachedInputTokens: Int = 0,
+    val lastTtftMs: Long = 0L
+) {
+    val overallCacheHitPercent: Int
+        get() = if (totalInputTokens > 0L) {
+            ((totalCachedInputTokens * 100.0) / totalInputTokens).toInt().coerceIn(0, 100)
+        } else 0
+
+    val lastCacheHitPercent: Int
+        get() = if (lastInputTokens > 0) {
+            ((lastCachedInputTokens * 100.0) / lastInputTokens).toInt().coerceIn(0, 100)
+        } else 0
+}
 
 class UsageMeter {
     private val _snapshot = MutableStateFlow(UsageSnapshot())
     val snapshot: StateFlow<UsageSnapshot> = _snapshot.asStateFlow()
 
     @Synchronized
-    fun record(inputTokens: Int, outputTokens: Int, costUsd: Double) {
+    fun record(
+        inputTokens: Int,
+        outputTokens: Int,
+        costUsd: Double,
+        cachedInputTokens: Int = 0,
+        cacheWriteTokens: Int = 0,
+        ttftMs: Long = 0L
+    ) {
         val cur = _snapshot.value
+        val safeCached = cachedInputTokens.coerceIn(0, inputTokens.coerceAtLeast(0))
+        val safeWrite = cacheWriteTokens.coerceAtLeast(0)
         _snapshot.value = cur.copy(
             totalRequests = cur.totalRequests + 1,
             totalInputTokens = cur.totalInputTokens + inputTokens,
             totalOutputTokens = cur.totalOutputTokens + outputTokens,
-            totalCostUsd = cur.totalCostUsd + costUsd
+            totalCostUsd = cur.totalCostUsd + costUsd,
+            totalCachedInputTokens = cur.totalCachedInputTokens + safeCached,
+            totalCacheWriteTokens = cur.totalCacheWriteTokens + safeWrite,
+            lastInputTokens = inputTokens,
+            lastCachedInputTokens = safeCached,
+            lastTtftMs = if (ttftMs > 0L) ttftMs else cur.lastTtftMs
         )
     }
 }

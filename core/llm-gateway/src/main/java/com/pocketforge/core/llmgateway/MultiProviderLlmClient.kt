@@ -194,6 +194,9 @@ class MultiProviderLlmClient(
         val bodyJson = buildJsonObject {
             put("model", modelId)
             put("stream", true)
+            put("stream_options", buildJsonObject {
+                put("include_usage", true)
+            })
             put("temperature", temperature)
             put("messages", buildJsonArray {
                 for (msg in messages) {
@@ -241,8 +244,9 @@ class MultiProviderLlmClient(
                 }
             })
             if (tools.isNotEmpty() && profile.supportsTools) {
+                val sortedTools = tools.sortedBy { it.name }
                 put("tools", buildJsonArray {
-                    for (tool in tools) {
+                    for (tool in sortedTools) {
                         add(buildJsonObject {
                             put("type", "function")
                             put("function", buildJsonObject {
@@ -274,6 +278,10 @@ class MultiProviderLlmClient(
         val toolMap = linkedMapOf<Int, PartialTool>()
         var inputTokens = estimateTokens(messages)
         var outputTokens = 0
+        var cachedInputTokens = 0
+        var cacheWriteTokens = 0
+        val reqStartMs = System.currentTimeMillis()
+        var ttftMs = 0L
 
         executeCancellable(request) { response ->
             if (!response.isSuccessful) {
@@ -292,6 +300,17 @@ class MultiProviderLlmClient(
                 root["usage"]?.safeObject()?.let { usage ->
                     usage["prompt_tokens"]?.safePrimitive()?.intOrNull?.let { inputTokens = it }
                     usage["completion_tokens"]?.safePrimitive()?.intOrNull?.let { outputTokens = it }
+                    val detailsCached = usage["prompt_tokens_details"]?.safeObject()
+                        ?.get("cached_tokens")?.safePrimitive()?.intOrNull
+                    val deepseekCached = usage["prompt_cache_hit_tokens"]?.safePrimitive()?.intOrNull
+                    val directCached = usage["cached_tokens"]?.safePrimitive()?.intOrNull
+                    val anthropicRead = usage["cache_read_input_tokens"]?.safePrimitive()?.intOrNull
+                    val resolvedCached = detailsCached ?: deepseekCached ?: directCached ?: anthropicRead
+                    if (resolvedCached != null && resolvedCached >= 0) cachedInputTokens = resolvedCached
+                    val writeTok = usage["cache_creation_input_tokens"]?.safePrimitive()?.intOrNull
+                        ?: usage["prompt_tokens_details"]?.safeObject()
+                            ?.get("cache_creation_tokens")?.safePrimitive()?.intOrNull
+                    if (writeTok != null && writeTok >= 0) cacheWriteTokens = writeTok
                 }
 
                 val choices = root["choices"]?.safeArray() ?: continue
@@ -299,18 +318,21 @@ class MultiProviderLlmClient(
 
                 delta["reasoning_content"]?.safePrimitive()?.contentOrNull?.let { rDelta ->
                     if (rDelta.isNotEmpty()) {
+                        if (ttftMs == 0L) ttftMs = (System.currentTimeMillis() - reqStartMs).coerceAtLeast(1L)
                         thinkingBuilder.append(rDelta)
                         onEvent(LlmStreamEvent.ThinkingDelta(rDelta))
                     }
                 }
                 delta["content"]?.safePrimitive()?.contentOrNull?.let { cDelta ->
                     if (cDelta.isNotEmpty()) {
+                        if (ttftMs == 0L) ttftMs = (System.currentTimeMillis() - reqStartMs).coerceAtLeast(1L)
                         textBuilder.append(cDelta)
                         onEvent(LlmStreamEvent.TextDelta(cDelta))
                     }
                 }
                 delta["tool_calls"]?.safeArray()?.forEach { tcElem ->
                     val tcObj = tcElem.safeObject() ?: return@forEach
+                    if (ttftMs == 0L) ttftMs = (System.currentTimeMillis() - reqStartMs).coerceAtLeast(1L)
                     val idx = tcObj["index"]?.safePrimitive()?.intOrNull ?: 0
                     val partial = toolMap.getOrPut(idx) { PartialTool() }
                     tcObj["id"]?.safePrimitive()?.contentOrNull?.let { if (it.isNotBlank()) partial.id = it }
@@ -335,8 +357,8 @@ class MultiProviderLlmClient(
 
         if (outputTokens == 0) outputTokens = maxOf(1, (textBuilder.length + thinkingBuilder.length) / 4)
         val cost = computeCost(profile, inputTokens, outputTokens)
-        usageMeter.record(inputTokens, outputTokens, cost)
-        onEvent(LlmStreamEvent.UsageReported(inputTokens, outputTokens, cost))
+        usageMeter.record(inputTokens, outputTokens, cost, cachedInputTokens, cacheWriteTokens, ttftMs)
+        onEvent(LlmStreamEvent.UsageReported(inputTokens, outputTokens, cost, cachedInputTokens, cacheWriteTokens, ttftMs))
 
         return LlmTurnResponse(
             assistantText = textBuilder.toString(),
@@ -344,7 +366,10 @@ class MultiProviderLlmClient(
             toolCalls = resolvedCalls,
             inputTokens = inputTokens,
             outputTokens = outputTokens,
-            estimatedCostUsd = cost
+            estimatedCostUsd = cost,
+            cachedInputTokens = cachedInputTokens,
+            cacheWriteTokens = cacheWriteTokens,
+            ttftMs = ttftMs
         )
     }
 
@@ -439,13 +464,14 @@ class MultiProviderLlmClient(
                 }
             })
             if (tools.isNotEmpty() && profile.supportsTools) {
+                val sortedTools = tools.sortedBy { it.name }
                 put("tools", buildJsonArray {
-                    tools.forEachIndexed { idx, tool ->
+                    sortedTools.forEachIndexed { idx, tool ->
                         add(buildJsonObject {
                             put("name", tool.name)
                             put("description", tool.description)
                             put("input_schema", tool.parametersSchema)
-                            if (enableAnthropicCache && idx == tools.lastIndex) {
+                            if (enableAnthropicCache && idx == sortedTools.lastIndex) {
                                 put("cache_control", buildJsonObject { put("type", "ephemeral") })
                             }
                         })
@@ -474,6 +500,10 @@ class MultiProviderLlmClient(
         val toolBlocks = linkedMapOf<Int, ClaudeBlock>()
         var inputTokens = estimateTokens(messages)
         var outputTokens = 0
+        var cachedInputTokens = 0
+        var cacheWriteTokens = 0
+        val reqStartMs = System.currentTimeMillis()
+        var ttftMs = 0L
 
         executeCancellable(request) { response ->
             if (!response.isSuccessful) {
@@ -491,13 +521,20 @@ class MultiProviderLlmClient(
                 when (root["type"]?.safePrimitive()?.contentOrNull) {
                     "message_start" -> {
                         root["message"]?.safeObject()?.get("usage")?.safeObject()?.let { u ->
-                            u["input_tokens"]?.safePrimitive()?.intOrNull?.let { inputTokens = it }
+                            val rawIn = u["input_tokens"]?.safePrimitive()?.intOrNull ?: 0
+                            val cacheRead = u["cache_read_input_tokens"]?.safePrimitive()?.intOrNull ?: 0
+                            val cacheCreate = u["cache_creation_input_tokens"]?.safePrimitive()?.intOrNull ?: 0
+                            cachedInputTokens = cacheRead.coerceAtLeast(0)
+                            cacheWriteTokens = cacheCreate.coerceAtLeast(0)
+                            val totalIn = rawIn + cachedInputTokens + cacheWriteTokens
+                            if (totalIn > 0) inputTokens = totalIn
                         }
                     }
                     "content_block_start" -> {
                         val idx = root["index"]?.safePrimitive()?.intOrNull ?: 0
                         val cb = root["content_block"]?.safeObject() ?: continue
                         if (cb["type"]?.safePrimitive()?.contentOrNull == "tool_use") {
+                            if (ttftMs == 0L) ttftMs = (System.currentTimeMillis() - reqStartMs).coerceAtLeast(1L)
                             toolBlocks[idx] = ClaudeBlock(
                                 id = cb["id"]?.safePrimitive()?.contentOrNull ?: "toolu_${UUID.randomUUID().toString().take(8)}",
                                 name = cb["name"]?.safePrimitive()?.contentOrNull ?: ""
@@ -511,6 +548,7 @@ class MultiProviderLlmClient(
                             "text_delta" -> {
                                 val t = delta["text"]?.safePrimitive()?.contentOrNull.orEmpty()
                                 if (t.isNotEmpty()) {
+                                    if (ttftMs == 0L) ttftMs = (System.currentTimeMillis() - reqStartMs).coerceAtLeast(1L)
                                     textBuilder.append(t)
                                     onEvent(LlmStreamEvent.TextDelta(t))
                                 }
@@ -518,6 +556,7 @@ class MultiProviderLlmClient(
                             "thinking_delta" -> {
                                 val th = delta["thinking"]?.safePrimitive()?.contentOrNull.orEmpty()
                                 if (th.isNotEmpty()) {
+                                    if (ttftMs == 0L) ttftMs = (System.currentTimeMillis() - reqStartMs).coerceAtLeast(1L)
                                     thinkingBuilder.append(th)
                                     onEvent(LlmStreamEvent.ThinkingDelta(th))
                                 }
@@ -547,8 +586,8 @@ class MultiProviderLlmClient(
         if (resolvedCalls.isNotEmpty()) onEvent(LlmStreamEvent.ToolCallsReady(resolvedCalls))
         if (outputTokens == 0) outputTokens = maxOf(1, textBuilder.length / 4)
         val cost = computeCost(profile, inputTokens, outputTokens)
-        usageMeter.record(inputTokens, outputTokens, cost)
-        onEvent(LlmStreamEvent.UsageReported(inputTokens, outputTokens, cost))
+        usageMeter.record(inputTokens, outputTokens, cost, cachedInputTokens, cacheWriteTokens, ttftMs)
+        onEvent(LlmStreamEvent.UsageReported(inputTokens, outputTokens, cost, cachedInputTokens, cacheWriteTokens, ttftMs))
 
         return LlmTurnResponse(
             assistantText = textBuilder.toString(),
@@ -556,7 +595,10 @@ class MultiProviderLlmClient(
             toolCalls = resolvedCalls,
             inputTokens = inputTokens,
             outputTokens = outputTokens,
-            estimatedCostUsd = cost
+            estimatedCostUsd = cost,
+            cachedInputTokens = cachedInputTokens,
+            cacheWriteTokens = cacheWriteTokens,
+            ttftMs = ttftMs
         )
     }
 
@@ -639,10 +681,11 @@ class MultiProviderLlmClient(
                 }
             })
             if (tools.isNotEmpty() && profile.supportsTools) {
+                val sortedTools = tools.sortedBy { it.name }
                 put("tools", buildJsonArray {
                     add(buildJsonObject {
                         put("functionDeclarations", buildJsonArray {
-                            for (tool in tools) {
+                            for (tool in sortedTools) {
                                 add(buildJsonObject {
                                     put("name", tool.name)
                                     put("description", tool.description)
@@ -667,6 +710,9 @@ class MultiProviderLlmClient(
         val resolvedCalls = mutableListOf<ToolCallSpec>()
         var inputTokens = estimateTokens(messages)
         var outputTokens = 0
+        var cachedInputTokens = 0
+        val reqStartMs = System.currentTimeMillis()
+        var ttftMs = 0L
 
         executeCancellable(request) { response ->
             if (!response.isSuccessful) {
@@ -685,6 +731,7 @@ class MultiProviderLlmClient(
                 root["usageMetadata"]?.safeObject()?.let { usage ->
                     usage["promptTokenCount"]?.safePrimitive()?.intOrNull?.let { inputTokens = it }
                     usage["candidatesTokenCount"]?.safePrimitive()?.intOrNull?.let { outputTokens = it }
+                    usage["cachedContentTokenCount"]?.safePrimitive()?.intOrNull?.let { cachedInputTokens = it.coerceAtLeast(0) }
                 }
 
                 val parts = root["candidates"]?.safeArray()
@@ -697,9 +744,11 @@ class MultiProviderLlmClient(
                     val isThought = part["thought"]?.safePrimitive()?.contentOrNull == "true"
                     part["text"]?.safePrimitive()?.contentOrNull?.let { txt ->
                         if (isThought) {
+                            if (txt.isNotEmpty() && ttftMs == 0L) ttftMs = (System.currentTimeMillis() - reqStartMs).coerceAtLeast(1L)
                             thinkingBuilder.append(txt)
                             onEvent(LlmStreamEvent.ThinkingDelta(txt))
                         } else if (txt.isNotEmpty()) {
+                            if (ttftMs == 0L) ttftMs = (System.currentTimeMillis() - reqStartMs).coerceAtLeast(1L)
                             textBuilder.append(txt)
                             onEvent(LlmStreamEvent.TextDelta(txt))
                         }
@@ -708,6 +757,7 @@ class MultiProviderLlmClient(
                         val fnName = fc["name"]?.safePrimitive()?.contentOrNull.orEmpty()
                         val fnArgs = fc["args"]?.toString() ?: "{}"
                         if (fnName.isNotBlank()) {
+                            if (ttftMs == 0L) ttftMs = (System.currentTimeMillis() - reqStartMs).coerceAtLeast(1L)
                             resolvedCalls += ToolCallSpec(
                                 id = "gem_${UUID.randomUUID().toString().take(8)}",
                                 name = fnName,
@@ -722,8 +772,8 @@ class MultiProviderLlmClient(
         if (resolvedCalls.isNotEmpty()) onEvent(LlmStreamEvent.ToolCallsReady(resolvedCalls))
         if (outputTokens == 0) outputTokens = maxOf(1, textBuilder.length / 4)
         val cost = computeCost(profile, inputTokens, outputTokens)
-        usageMeter.record(inputTokens, outputTokens, cost)
-        onEvent(LlmStreamEvent.UsageReported(inputTokens, outputTokens, cost))
+        usageMeter.record(inputTokens, outputTokens, cost, cachedInputTokens, 0, ttftMs)
+        onEvent(LlmStreamEvent.UsageReported(inputTokens, outputTokens, cost, cachedInputTokens, 0, ttftMs))
 
         return LlmTurnResponse(
             assistantText = textBuilder.toString(),
@@ -731,7 +781,10 @@ class MultiProviderLlmClient(
             toolCalls = resolvedCalls,
             inputTokens = inputTokens,
             outputTokens = outputTokens,
-            estimatedCostUsd = cost
+            estimatedCostUsd = cost,
+            cachedInputTokens = cachedInputTokens,
+            cacheWriteTokens = 0,
+            ttftMs = ttftMs
         )
     }
 
