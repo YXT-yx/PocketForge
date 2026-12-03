@@ -378,8 +378,12 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
         container.remoteDeviceHub.setScreenSurfaceVisible(pipVisible || cockpitOpen)
     }
 
-    fun sendRemoteDesktopClick(nodeId: String, normX: Float, normY: Float, clicks: Int = 1) {
-        container.remoteDeviceHub.sendQuickClick(nodeId, normX, normY, clicks = clicks)
+    fun sendRemoteDesktopClick(nodeId: String, normX: Float, normY: Float, clicks: Int = 1, button: String = "left") {
+        container.remoteDeviceHub.sendQuickClick(nodeId, normX, normY, button = button, clicks = clicks)
+    }
+
+    fun sendRemoteDesktopScroll(nodeId: String, amount: Int) {
+        container.remoteDeviceHub.sendQuickScroll(nodeId, amount)
     }
 
     fun sendRemoteDesktopType(nodeId: String, text: String, pressEnter: Boolean = false) {

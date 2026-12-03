@@ -10,6 +10,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -1432,6 +1436,7 @@ private fun V5VirtualCockpitSheet(vm: MainViewModel) {
     var webUrlInput by remember { mutableStateOf("https://news.ycombinator.com") }
     var virtualTextInput by remember { mutableStateOf("") }
     var remoteTextInput by remember { mutableStateOf("") }
+    var showFullScreenRemote by remember { mutableStateOf(false) }
     var showWebBar by remember { mutableStateOf(false) }
     var lastTapCoord by remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
@@ -1550,16 +1555,23 @@ private fun V5VirtualCockpitSheet(vm: MainViewModel) {
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            "${activeRemoteNode.name} · ${remoteHub.frameWidth}×${remoteHub.frameHeight}",
-                            fontSize = V5Tokens.TypeSize.caption,
-                            fontWeight = FontWeight.SemiBold,
-                            color = V5Tokens.Colors.TextPrimary
-                        )
-                        Text(
-                            "直接点按画面即可远程点击",
-                            fontSize = V5Tokens.TypeSize.micro,
-                            color = V5Tokens.Colors.TextMuted
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "${activeRemoteNode.name} · ${remoteHub.frameWidth}×${remoteHub.frameHeight}",
+                                fontSize = V5Tokens.TypeSize.caption,
+                                fontWeight = FontWeight.SemiBold,
+                                color = V5Tokens.Colors.TextPrimary
+                            )
+                            Text(
+                                "单击左键 · 双击打开 · 长按右键",
+                                fontSize = V5Tokens.TypeSize.micro,
+                                color = V5Tokens.Colors.TextMuted
+                            )
+                        }
+                        V5Button(
+                            text = "全屏横屏操控",
+                            icon = Icons.Rounded.OpenInFull,
+                            onClick = { showFullScreenRemote = true }
                         )
                     }
                     Box(
@@ -1573,12 +1585,17 @@ private fun V5VirtualCockpitSheet(vm: MainViewModel) {
                                     onTap = { offset ->
                                         val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                                         val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                        vm.sendRemoteDesktopClick(activeRemoteNode.nodeId, nx, ny, clicks = 1)
+                                        vm.sendRemoteDesktopClick(activeRemoteNode.nodeId, nx, ny, clicks = 1, button = "left")
                                     },
                                     onDoubleTap = { offset ->
                                         val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                                         val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                        vm.sendRemoteDesktopClick(activeRemoteNode.nodeId, nx, ny, clicks = 2)
+                                        vm.sendRemoteDesktopClick(activeRemoteNode.nodeId, nx, ny, clicks = 2, button = "left")
+                                    },
+                                    onLongPress = { offset ->
+                                        val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                        val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                        vm.sendRemoteDesktopClick(activeRemoteNode.nodeId, nx, ny, clicks = 1, button = "right")
                                     }
                                 )
                             },
@@ -1646,6 +1663,17 @@ private fun V5VirtualCockpitSheet(vm: MainViewModel) {
                         )
                     }
                 }
+            }
+            if (showFullScreenRemote) {
+                FullScreenRemoteDesktopDialog(
+                    nodeId = activeRemoteNode.nodeId,
+                    nodeName = activeRemoteNode.name,
+                    frameWidth = remoteHub.frameWidth,
+                    frameHeight = remoteHub.frameHeight,
+                    bitmap = remoteBmp,
+                    vm = vm,
+                    onDismiss = { showFullScreenRemote = false }
+                )
             }
             return
         }
@@ -2261,5 +2289,252 @@ private fun V5PersonaSheet(vm: MainViewModel) {
             }
         }
         Spacer(Modifier.height(V5Tokens.Space.md))
+    }
+}
+
+/**
+ * Full-Screen Landscape-Capable Remote Desktop Controller
+ * Supports: 1-tap landscape/portrait toggle, 1x..4x pinch-to-zoom & pan,
+ * exact zoomed tap/double-tap/long-press-right-click coordinate mapping,
+ * scroll up/down, and a collapsible floating mini-toolbar + keyboard input bar.
+ */
+@Composable
+private fun FullScreenRemoteDesktopDialog(
+    nodeId: String,
+    nodeName: String,
+    frameWidth: Int,
+    frameHeight: Int,
+    bitmap: android.graphics.Bitmap?,
+    vm: MainViewModel,
+    onDismiss: () -> Unit
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val activity = remember(context) {
+        var ctx = context
+        while (ctx is android.content.ContextWrapper) {
+            if (ctx is android.app.Activity) break
+            ctx = ctx.baseContext
+        }
+        ctx as? android.app.Activity
+    }
+    var isLandscape by remember { mutableStateOf(true) }
+    var toolbarExpanded by remember { mutableStateOf(true) }
+    var showKeyboardBar by remember { mutableStateOf(false) }
+    var textInput by remember { mutableStateOf("") }
+
+    var scale by remember { mutableFloatStateOf(1f) }
+    var panOffset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+    var boxSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+
+    androidx.compose.runtime.DisposableEffect(isLandscape) {
+        activity?.requestedOrientation = if (isLandscape) {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        onDispose {
+            activity?.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
+    fun mapTapToNormalized(tap: androidx.compose.ui.geometry.Offset): Pair<Float, Float>? {
+        val bw = boxSize.width.toFloat()
+        val bh = boxSize.height.toFloat()
+        if (bw <= 1f || bh <= 1f) return null
+        val cx = bw / 2f
+        val cy = bh / 2f
+        val unzoomedX = (tap.x - cx - panOffset.x) / scale + cx
+        val unzoomedY = (tap.y - cy - panOffset.y) / scale + cy
+        val imgAspect = frameWidth.coerceAtLeast(1).toFloat() / frameHeight.coerceAtLeast(1).toFloat()
+        val boxAspect = bw / bh
+        val (dispW, dispH) = if (imgAspect > boxAspect) {
+            bw to (bw / imgAspect)
+        } else {
+            (bh * imgAspect) to bh
+        }
+        val left = (bw - dispW) / 2f
+        val top = (bh - dispH) / 2f
+        val nx = ((unzoomedX - left) / dispW).coerceIn(0f, 1f)
+        val ny = ((unzoomedY - top) / dispH).coerceIn(0f, 1f)
+        return nx to ny
+    }
+
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .onSizeChanged { boxSize = it }
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        val nextScale = (scale * zoom).coerceIn(1f, 4f)
+                        scale = nextScale
+                        if (nextScale <= 1.01f) {
+                            panOffset = androidx.compose.ui.geometry.Offset.Zero
+                        } else {
+                            val maxX = (boxSize.width * (nextScale - 1f)) / 2f
+                            val maxY = (boxSize.height * (nextScale - 1f)) / 2f
+                            panOffset = androidx.compose.ui.geometry.Offset(
+                                x = (panOffset.x + pan.x).coerceIn(-maxX, maxX),
+                                y = (panOffset.y + pan.y).coerceIn(-maxY, maxY)
+                            )
+                        }
+                    }
+                }
+                .pointerInput(nodeId, frameWidth, frameHeight) {
+                    detectTapGestures(
+                        onTap = { tap ->
+                            mapTapToNormalized(tap)?.let { (nx, ny) ->
+                                vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 1, button = "left")
+                            }
+                        },
+                        onDoubleTap = { tap ->
+                            mapTapToNormalized(tap)?.let { (nx, ny) ->
+                                vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 2, button = "left")
+                            }
+                        },
+                        onLongPress = { tap ->
+                            mapTapToNormalized(tap)?.let { (nx, ny) ->
+                                vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 1, button = "right")
+                                vm.showToastMessage("已发送右键点击")
+                            }
+                        }
+                    )
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = "全屏远程桌面",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer(
+                            scaleX = scale,
+                            scaleY = scale,
+                            translationX = panOffset.x,
+                            translationY = panOffset.y
+                        )
+                )
+            } else {
+                Text(
+                    "正在接收 $nodeName 实时画面...",
+                    color = Color.White.copy(alpha = 0.8f),
+                    fontSize = V5Tokens.TypeSize.body
+                )
+            }
+
+            // Collapsible Floating Mini-Toolbar (Top-Right)
+            Surface(
+                color = Color(0xCC12141A),
+                shape = RoundedCornerShape(V5Tokens.Radius.pill),
+                border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.18f)),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 18.dp, end = 16.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (toolbarExpanded) {
+                        @Composable
+                        fun MiniChip(label: String, highlight: Boolean = false, onClick: () -> Unit) {
+                            Surface(
+                                color = if (highlight) V5Tokens.Colors.Brand else Color.White.copy(alpha = 0.12f),
+                                shape = RoundedCornerShape(V5Tokens.Radius.pill),
+                                modifier = Modifier.v5Pressable(onClick = onClick)
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                        MiniChip(if (isLandscape) "竖屏" else "横屏") { isLandscape = !isLandscape }
+                        MiniChip("上滚") { vm.sendRemoteDesktopScroll(nodeId, 420) }
+                        MiniChip("下滚") { vm.sendRemoteDesktopScroll(nodeId, -420) }
+                        MiniChip("键盘", highlight = showKeyboardBar) { showKeyboardBar = !showKeyboardBar }
+                        if (scale > 1.05f) {
+                            MiniChip("${String.format("%.1f", scale)}x 复位") {
+                                scale = 1f
+                                panOffset = androidx.compose.ui.geometry.Offset.Zero
+                            }
+                        }
+                        MiniChip("退出") { onDismiss() }
+                    }
+                    Surface(
+                        color = Color.White.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(V5Tokens.Radius.pill),
+                        modifier = Modifier.v5Pressable { toolbarExpanded = !toolbarExpanded }
+                    ) {
+                        Text(
+                            text = if (toolbarExpanded) "收起" else "操控",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+
+            if (showKeyboardBar) {
+                Surface(
+                    color = Color(0xE6151820),
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.18f)),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = textInput,
+                            onValueChange = { textInput = it },
+                            placeholder = { Text("输入文字并回车发送...", color = Color.White.copy(alpha = 0.55f), fontSize = 12.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(V5Tokens.Radius.md),
+                            modifier = Modifier.weight(1f)
+                        )
+                        V5Button(
+                            text = "发送",
+                            onClick = {
+                                if (textInput.isNotBlank()) {
+                                    vm.sendRemoteDesktopType(nodeId, textInput, pressEnter = true)
+                                    textInput = ""
+                                }
+                            }
+                        )
+                        V5Button(
+                            text = "Esc",
+                            primary = false,
+                            onClick = { vm.sendRemoteDesktopHotkey(nodeId, listOf("esc")) }
+                        )
+                        V5Button(
+                            text = "Alt+Tab",
+                            primary = false,
+                            onClick = { vm.sendRemoteDesktopHotkey(nodeId, listOf("alt", "tab")) }
+                        )
+                    }
+                }
+            }
+        }
     }
 }

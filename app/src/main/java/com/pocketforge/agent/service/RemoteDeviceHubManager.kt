@@ -328,6 +328,19 @@ class RemoteDeviceHubManager(
         }
     }
 
+    fun sendQuickScroll(nodeId: String, amount: Int) {
+        scope.launch {
+            requestRpc(
+                nodeId = nodeId,
+                action = "scroll",
+                params = buildJsonObject {
+                    put("amount", amount)
+                },
+                timeoutMs = 8_000L
+            )
+        }
+    }
+
     suspend fun requestRpc(
         nodeId: String,
         action: String,
