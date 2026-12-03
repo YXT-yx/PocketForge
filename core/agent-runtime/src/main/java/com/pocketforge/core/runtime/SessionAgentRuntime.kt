@@ -114,6 +114,7 @@ class SessionAgentRuntime(
     private var lastPlanUpdateStep: Int = 0
     @Volatile
     private var lastReportedPromptTokens: Int = 0
+    private val approvalMutex = Mutex()
     private var pendingApprovalDeferred: CompletableDeferred<ApprovalDecision>? = null
 
     init {
@@ -879,11 +880,12 @@ class SessionAgentRuntime(
                 "工具 ${currentReq?.toolName ?: "unknown"} 人工决策: $decision"
             )
         }
+        val hadPending = pendingApprovalDeferred != null
         _liveState.update {
             it.copy(
                 pendingApproval = null,
-                phase = if (pendingApprovalDeferred == null) LoopPhase.IDLE else it.phase,
-                statusHeadline = if (decision == ApprovalDecision.DENY) "已驳回高危动作，切换安全分支策略" else "已授权继续执行"
+                phase = if (hadPending) LoopPhase.ACTING else LoopPhase.IDLE,
+                statusHeadline = if (decision == ApprovalDecision.DENY) "已驳回高危动作，切换安全分支策略" else "已授权，正在执行 ${currentReq?.toolName ?: "工具"}..."
             )
         }
         pendingApprovalDeferred?.complete(decision)
@@ -1632,22 +1634,31 @@ class SessionAgentRuntime(
                 }
 
                 if (requiresApproval) {
-                    val approvalReq = ApprovalRequest(
-                        toolName = call.name,
-                        summary = tool.description,
-                        argumentsPreview = call.argumentsJson.take(300),
-                        riskLevel = tool.riskLevel
-                    )
-                    val deferred = CompletableDeferred<ApprovalDecision>()
-                    pendingApprovalDeferred = deferred
-                    _liveState.update {
-                        it.copy(
-                            phase = LoopPhase.AWAITING_APPROVAL,
-                            statusHeadline = "等待高危操作授权: ${call.name}",
-                            pendingApproval = approvalReq
-                        )
+                    // Serialize parallel high-risk approvals so concurrent tool calls (e.g. querying
+                    // home-pc and cloud-linux simultaneously) never overwrite each other's Deferred
+                    // and deadlock awaitAll()! Also re-check sessionApprovedTools after acquiring lock.
+                    val decision = approvalMutex.withLock {
+                        if (call.name in sessionApprovedTools) {
+                            ApprovalDecision.APPROVE_SESSION
+                        } else {
+                            val approvalReq = ApprovalRequest(
+                                toolName = call.name,
+                                summary = tool.description,
+                                argumentsPreview = call.argumentsJson.take(300),
+                                riskLevel = tool.riskLevel
+                            )
+                            val deferred = CompletableDeferred<ApprovalDecision>()
+                            pendingApprovalDeferred = deferred
+                            _liveState.update {
+                                it.copy(
+                                    phase = LoopPhase.AWAITING_APPROVAL,
+                                    statusHeadline = "等待高危操作授权: ${call.name}",
+                                    pendingApproval = approvalReq
+                                )
+                            }
+                            deferred.await()
+                        }
                     }
-                    val decision = deferred.await()
                     if (decision == ApprovalDecision.DENY) {
                         val deniedOut = ToolOutput(false, "用户拒绝执行高危操作 `${call.name}`。")
                         val deniedTrace = ToolExecutionTrace(
