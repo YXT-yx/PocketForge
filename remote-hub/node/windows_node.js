@@ -18,6 +18,8 @@ const os = require("os");
 const path = require("path");
 
 function findFfmpegPath() {
+  const localBin = path.join(__dirname, "bin", "ffmpeg.exe");
+  if (fs.existsSync(localBin)) return localBin;
   try {
     const out = execFileSync("where", ["ffmpeg"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
     const first = out.split(/\r?\n/)[0]?.trim();
@@ -136,6 +138,19 @@ while ($true) {
     $ax = [uint32]$p[1]; $ay = [uint32]$p[2]
     [PFTouchInput]::mouse_event([uint32]0x8001, $ax, $ay, 0, [UIntPtr]::Zero)
     [PFTouchInput]::mouse_event([uint32]0x0004, $ax, $ay, 0, [UIntPtr]::Zero)
+  } elseif ($cmd -eq 'REL' -and $p.Length -ge 3) {
+    $dx = [int]$p[1]; $dy = [int]$p[2]
+    [PFTouchInput]::mouse_event([uint32]0x0001, $dx, $dy, 0, [UIntPtr]::Zero)
+  } elseif ($cmd -eq 'CURCLICK' -and $p.Length -ge 3) {
+    $btn = $p[1]; $cnt = [int]$p[2]
+    $down = if ($btn -eq 'right') { [uint32]0x0008 } elseif ($btn -eq 'middle') { [uint32]0x0020 } else { [uint32]0x0002 }
+    $up   = if ($btn -eq 'right') { [uint32]0x0010 } elseif ($btn -eq 'middle') { [uint32]0x0040 } else { [uint32]0x0004 }
+    for ($i = 0; $i -lt $cnt; $i++) {
+      [PFTouchInput]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
+      Start-Sleep -Milliseconds 18
+      [PFTouchInput]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
+      if ($i -lt ($cnt - 1)) { Start-Sleep -Milliseconds 35 }
+    }
   } elseif ($cmd -eq 'SCROLL' -and $p.Length -ge 2) {
     $amt = [int]$p[1]
     if ($p.Length -ge 4) {
@@ -193,33 +208,55 @@ class H264HardwareStreamer {
     return Buffer.concat([header, nalBytes]);
   }
 
-  start(ws, fps = 30) {
+  start(ws, fps = 60, quality = "hd", forceGdi = false) {
     this.stop();
     if (!this.ffmpegBin) return false;
-    // Steady 30fps @ 2.2Mbps CBR prevents cloud-relay bandwidth saturation & P-frame drop flicker
-    const targetFps = Math.max(24, Math.min(30, Number(fps || 30)));
-    const encArgs = this.encoder === "h264_nvenc"
-      ? ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-rc", "cbr", "-b:v", "2200k", "-maxrate", "2500k", "-bufsize", "1200k", "-g", String(targetFps), "-bf", "0", "-zerolatency", "1", "-profile:v", "baseline"]
+    const isNvenc = this.encoder === "h264_nvenc";
+    const preset = quality === "smooth"
+      ? { maxW: 1280, fps: isNvenc ? 60 : 30, bitrate: "1800k", maxrate: "2200k" }
+      : quality === "ultra"
+        ? { maxW: 1920, fps: isNvenc ? 60 : 45, bitrate: "4500k", maxrate: "5200k" }
+        : { maxW: 1920, fps: isNvenc ? 60 : 30, bitrate: "2600k", maxrate: "3200k" };
+    const targetFps = Math.max(24, Math.min(preset.fps, Number(fps || preset.fps)));
+    const encArgs = isNvenc
+      ? ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-rc", "cbr", "-b:v", preset.bitrate, "-maxrate", preset.maxrate, "-bufsize", "1200k", "-g", String(targetFps), "-bf", "0", "-zerolatency", "1", "-forced-idr", "1", "-profile:v", "baseline"]
       : this.encoder === "h264_qsv"
-        ? ["-c:v", "h264_qsv", "-preset", "veryfast", "-b:v", "2200k", "-maxrate", "2500k", "-bufsize", "1200k", "-g", String(targetFps), "-bf", "0"]
-        : ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-b:v", "2200k", "-maxrate", "2500k", "-bufsize", "1200k", "-g", String(targetFps), "-bf", "0", "-profile:v", "baseline", "-x264-params", `repeat-headers=1:annexb=1:keyint=${targetFps}:min-keyint=${targetFps}:scenecut=0:slices=1:sliced-threads=0`];
+        ? ["-c:v", "h264_qsv", "-preset", "veryfast", "-b:v", preset.bitrate, "-maxrate", preset.maxrate, "-bufsize", "1200k", "-g", String(targetFps), "-bf", "0"]
+        : ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-b:v", preset.bitrate, "-maxrate", preset.maxrate, "-bufsize", "1200k", "-g", String(targetFps), "-bf", "0", "-profile:v", "baseline", "-x264-params", `repeat-headers=1:annexb=1:keyint=${targetFps}:min-keyint=${targetFps}:scenecut=0:slices=1:sliced-threads=0`];
 
-    // Capture exact Primary Monitor bounds (0,0 .. screenW x screenH) so MOUSEEVENTF_ABSOLUTE (0..65535) maps 1:1!
+    // Use DXGI GPU Desktop Duplication (ddagrab) when NVENC is active for true 60fps <3ms capture!
+    const useDda = isNvenc && !forceGdi;
+    const inputArgs = useDda
+      ? [
+          "-filter_complex",
+          `ddagrab=framerate=${targetFps}:draw_mouse=1,hwdownload,format=bgra,scale='min(${preset.maxW},iw)':-2:flags=fast_bilinear,format=yuv420p`,
+        ]
+      : [
+          "-f", "gdigrab", "-framerate", String(targetFps), "-draw_mouse", "1",
+          "-offset_x", "0", "-offset_y", "0", "-video_size", `${screenW}x${screenH}`,
+          "-i", "desktop",
+          "-vf", `scale='min(${preset.maxW},iw)':-2:flags=fast_bilinear,format=yuv420p`,
+        ];
+
     const args = [
       "-hide_banner", "-loglevel", "error",
-      "-f", "gdigrab", "-framerate", String(targetFps), "-draw_mouse", "1",
-      "-offset_x", "0", "-offset_y", "0", "-video_size", `${screenW}x${screenH}`,
-      "-i", "desktop",
-      "-vf", "scale='min(1920,iw)':-2:flags=fast_bilinear,format=yuv420p",
+      ...inputArgs,
       ...encArgs,
       "-f", "h264", "pipe:1",
     ];
 
-    console.log(`[H264] Starting ${this.encoder} @ ${targetFps}fps -> binary WebSocket`);
+    console.log(`[H264] Starting ${this.encoder} (${useDda ? "DXGI ddagrab" : "gdigrab"}) @ ${targetFps}fps [${quality} ${preset.maxW}p ${preset.bitrate}]`);
     this.buf = Buffer.alloc(0);
     this.spsPpsAcc = [];
     this.sentFirstIdr = false;
     this.proc = spawn(this.ffmpegBin, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const startedAt = Date.now();
+    this.proc.on("exit", (code) => {
+      if (useDda && !this.sentFirstIdr && Date.now() - startedAt < 5000 && ws && ws.readyState === 1 && streaming) {
+        console.log("[H264] ddagrab unavailable, falling back to gdigrab...");
+        this.start(ws, fps, quality, true);
+      }
+    });
 
     this.proc.stderr.on("data", (d) => {
       const msg = d.toString("utf8").trim();
@@ -513,6 +550,20 @@ async function executeRpc(action, params) {
     return { success: true, output: "mouse_up" };
   }
 
+  if (action === "mouse_move_rel") {
+    const dx = Math.round(Number(params.dx || 0));
+    const dy = Math.round(Number(params.dy || 0));
+    if (dx !== 0 || dy !== 0) inputWorker.send(`REL ${dx} ${dy}`);
+    return { success: true, output: "mouse_move_rel" };
+  }
+
+  if (action === "mouse_click_cur") {
+    const button = String(params.button || "left").toLowerCase();
+    const clicks = Math.max(1, Math.min(3, Number(params.clicks || 1)));
+    inputWorker.send(`CURCLICK ${button} ${clicks}`);
+    return { success: true, output: "mouse_click_cur" };
+  }
+
   if (action === "scroll") {
     const amount = Number(params.amount || -360);
     if (params.x !== undefined && params.y !== undefined) {
@@ -654,9 +705,10 @@ function connectLoop() {
       }
     } else if (msg.type === "stream_start") {
       const wantCodec = String(msg.codec || "h264").toLowerCase();
+      const quality = String(msg.quality || "hd").toLowerCase();
       streaming = true;
       if (wantCodec === "h264" && h264Streamer.isAvailable()) {
-        useH264Stream = h264Streamer.start(ws, Number(msg.fps || 60));
+        useH264Stream = h264Streamer.start(ws, Number(msg.fps || 60), quality);
       } else {
         useH264Stream = false;
         streamFps = Math.max(8, Math.min(12, Number(msg.fps || 10)));

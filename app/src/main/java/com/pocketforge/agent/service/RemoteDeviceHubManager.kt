@@ -66,7 +66,8 @@ data class RemoteHubUiState(
     val activeScreenNodeId: String? = null, // null = 本机离屏虚拟副屏
     val frameWidth: Int = 1920,
     val frameHeight: Int = 1080,
-    val h264Active: Boolean = false
+    val h264Active: Boolean = false,
+    val streamQuality: String = "hd"
 )
 
 /**
@@ -306,19 +307,27 @@ class RemoteDeviceHubManager(
         syncStreamSubscription(force = false)
     }
 
-    private fun syncStreamSubscription(force: Boolean) {
+    fun setStreamQuality(quality: String) {
+        val q = quality.lowercase()
+        _stateFlow.update { it.copy(streamQuality = q) }
+        syncStreamSubscription(force = true, forceRestart = true)
+    }
+
+    private fun syncStreamSubscription(force: Boolean, forceRestart: Boolean = false) {
         val desiredTarget = if (appInForeground && screenSurfaceVisible) {
             _stateFlow.value.activeScreenNodeId.orEmpty()
         } else {
             ""
         }
-        if (!force && desiredTarget == activeSubscribedTarget) return
+        if (!force && !forceRestart && desiredTarget == activeSubscribedTarget) return
         activeSubscribedTarget = desiredTarget
         val payload = buildJsonObject {
             put("type", "stream_subscribe")
             put("node_id", desiredTarget)
             put("fps", requestedStreamFps)
             put("codec", "h264")
+            put("quality", _stateFlow.value.streamQuality)
+            if (forceRestart) put("force_restart", true)
         }
         webSocket?.send(payload.toString())
     }
@@ -397,6 +406,38 @@ class RemoteDeviceHubManager(
             put("params", buildJsonObject {
                 put("x", normX.coerceIn(0f, 1f).toDouble())
                 put("y", normY.coerceIn(0f, 1f).toDouble())
+            })
+        }
+        ws.send(payload.toString())
+    }
+
+    fun sendQuickMouseRelative(nodeId: String, dx: Int, dy: Int) {
+        val ws = webSocket ?: return
+        if (!_stateFlow.value.connected) return
+        val payload = buildJsonObject {
+            put("type", "rpc")
+            put("req_id", "q_${System.nanoTime()}")
+            put("node_id", nodeId)
+            put("action", "mouse_move_rel")
+            put("params", buildJsonObject {
+                put("dx", dx)
+                put("dy", dy)
+            })
+        }
+        ws.send(payload.toString())
+    }
+
+    fun sendQuickCurrentClick(nodeId: String, button: String = "left", clicks: Int = 1) {
+        val ws = webSocket ?: return
+        if (!_stateFlow.value.connected) return
+        val payload = buildJsonObject {
+            put("type", "rpc")
+            put("req_id", "q_${System.nanoTime()}")
+            put("node_id", nodeId)
+            put("action", "mouse_click_cur")
+            put("params", buildJsonObject {
+                put("button", button)
+                put("clicks", clicks)
             })
         }
         ws.send(payload.toString())

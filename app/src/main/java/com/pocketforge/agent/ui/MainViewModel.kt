@@ -390,6 +390,30 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
         container.remoteDeviceHub.sendQuickMouseEvent(nodeId, action, normX, normY)
     }
 
+    fun sendRemoteDesktopRelativeMove(nodeId: String, dx: Int, dy: Int) {
+        container.remoteDeviceHub.sendQuickMouseRelative(nodeId, dx, dy)
+    }
+
+    fun sendRemoteDesktopCurrentClick(nodeId: String, button: String = "left", clicks: Int = 1) {
+        container.remoteDeviceHub.sendQuickCurrentClick(nodeId, button, clicks)
+    }
+
+    fun cycleRemoteStreamQuality() {
+        val cur = container.remoteDeviceHub.stateFlow.value.streamQuality
+        val next = when (cur) {
+            "smooth" -> "hd"
+            "hd" -> "ultra"
+            else -> "smooth"
+        }
+        container.remoteDeviceHub.setStreamQuality(next)
+        val label = when (next) {
+            "smooth" -> "流畅 720p60"
+            "ultra" -> "超清 1080p60"
+            else -> "高清 1080p"
+        }
+        showToastMessage("已切换画质：$label")
+    }
+
     fun attachRemoteH264Surface(surface: android.view.Surface, width: Int, height: Int) {
         container.remoteDeviceHub.attachH264Surface(surface, width, height)
     }

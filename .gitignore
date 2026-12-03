@@ -19,3 +19,4 @@ Thumbs.db
 
 node_modules/
 remote-hub/node/start_home_pc.bat
+remote-hub/node/bin/

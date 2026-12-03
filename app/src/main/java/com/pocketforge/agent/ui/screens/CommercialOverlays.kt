@@ -2370,9 +2370,18 @@ private fun FullScreenRemoteDesktopDialog(
     var toolbarExpanded by remember { mutableStateOf(true) }
     var showKeyboardBar by remember { mutableStateOf(false) }
     var textInput by remember { mutableStateOf("") }
-    // Tablet touch drag mode: false = 1-finger swipe scrolls page like an iPad; true = 1-finger drag holds left mouse button
-    var dragHoldMode by remember { mutableStateOf(false) }
-    var lastTouchNorm by remember { mutableStateOf<Pair<Float, Float>?>(null) }
+    // Control modes: 0 = 直触滑屏 (iPad touch), 1 = 直触拖拽 (hold-drag), 2 = 触控板 (MacBook relative cursor)
+    var controlMode by remember { mutableStateOf(0) }
+    var ripplePoint by remember { mutableStateOf<Triple<Float, Float, Boolean>?>(null) } // (nx, ny, isRight)
+    val liveFps by vm.container.remoteDeviceHub.h264Decoder.fpsFlow.collectAsState()
+    val remoteState by vm.remoteHubFlow.collectAsState()
+
+    androidx.compose.runtime.LaunchedEffect(ripplePoint) {
+        if (ripplePoint != null) {
+            kotlinx.coroutines.delay(260)
+            ripplePoint = null
+        }
+    }
 
     var scale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
@@ -2443,51 +2452,66 @@ private fun FullScreenRemoteDesktopDialog(
                         translationX = panOffset.x,
                         translationY = panOffset.y
                     )
-                    .pointerInput(nodeId) {
+                    .pointerInput(nodeId, controlMode) {
                         detectTapGestures(
                             onTap = { tap ->
                                 val nx = (tap.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                                 val ny = (tap.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                lastTouchNorm = nx to ny
-                                vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 1, button = "left")
+                                ripplePoint = Triple(nx, ny, false)
+                                if (controlMode == 2) {
+                                    vm.sendRemoteDesktopCurrentClick(nodeId, button = "left", clicks = 1)
+                                } else {
+                                    vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 1, button = "left")
+                                }
                             },
                             onDoubleTap = { tap ->
                                 val nx = (tap.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                                 val ny = (tap.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                lastTouchNorm = nx to ny
-                                vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 2, button = "left")
+                                ripplePoint = Triple(nx, ny, false)
+                                if (controlMode == 2) {
+                                    vm.sendRemoteDesktopCurrentClick(nodeId, button = "left", clicks = 2)
+                                } else {
+                                    vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 2, button = "left")
+                                }
                             },
                             onLongPress = { tap ->
                                 val nx = (tap.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                                 val ny = (tap.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                lastTouchNorm = nx to ny
-                                vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 1, button = "right")
-                                vm.showToastMessage("已发送右键")
+                                ripplePoint = Triple(nx, ny, true)
+                                if (controlMode == 2) {
+                                    vm.sendRemoteDesktopCurrentClick(nodeId, button = "right", clicks = 1)
+                                } else {
+                                    vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 1, button = "right")
+                                }
                             }
                         )
                     }
-                    .pointerInput(nodeId, dragHoldMode, scale) {
+                    .pointerInput(nodeId, controlMode, scale) {
                         if (scale <= 1.02f) {
                             var lastMoveSentMs = 0L
                             var lastDragNx = 0.5f
                             var lastDragNy = 0.5f
                             var scrollAccumY = 0f
+                            var relAccumX = 0f
+                            var relAccumY = 0f
                             detectDragGestures(
                                 onDragStart = { start ->
                                     lastDragNx = (start.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                                     lastDragNy = (start.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
                                     scrollAccumY = 0f
-                                    if (dragHoldMode) {
+                                    relAccumX = 0f
+                                    relAccumY = 0f
+                                    if (controlMode == 1) {
                                         vm.sendRemoteDesktopMouse(nodeId, "mouse_down", lastDragNx, lastDragNy)
                                     }
                                 },
                                 onDragEnd = {
-                                    if (dragHoldMode) {
+                                    if (controlMode == 1) {
                                         vm.sendRemoteDesktopMouse(nodeId, "mouse_up", lastDragNx, lastDragNy)
                                     }
                                 },
                                 onDragCancel = {
-                                    if (dragHoldMode) {
+                                    if (controlMode == 1) {
                                         vm.sendRemoteDesktopMouse(nodeId, "mouse_up", lastDragNx, lastDragNy)
                                     }
                                 },
@@ -2498,19 +2522,36 @@ private fun FullScreenRemoteDesktopDialog(
                                     lastDragNx = nx
                                     lastDragNy = ny
                                     val nowMs = System.currentTimeMillis()
-                                    if (dragHoldMode) {
-                                        if (nowMs - lastMoveSentMs >= 32L) {
-                                            lastMoveSentMs = nowMs
-                                            vm.sendRemoteDesktopMouse(nodeId, "mouse_move", nx, ny)
+                                    when (controlMode) {
+                                        2 -> {
+                                            // MacBook-style Trackpad relative cursor with subtle speed acceleration
+                                            val speed = kotlin.math.hypot(dragAmount.x.toDouble(), dragAmount.y.toDouble()).toFloat()
+                                            val gain = (1.35f + (speed / 30f).coerceAtMost(1.4f))
+                                            relAccumX += dragAmount.x * gain
+                                            relAccumY += dragAmount.y * gain
+                                            if (nowMs - lastMoveSentMs >= 18L && (kotlin.math.abs(relAccumX) >= 1f || kotlin.math.abs(relAccumY) >= 1f)) {
+                                                val dx = relAccumX.roundToInt()
+                                                val dy = relAccumY.roundToInt()
+                                                relAccumX -= dx
+                                                relAccumY -= dy
+                                                lastMoveSentMs = nowMs
+                                                vm.sendRemoteDesktopRelativeMove(nodeId, dx, dy)
+                                            }
                                         }
-                                    } else {
-                                        // Natural tablet touch scroll: swipe up = scroll page down
-                                        scrollAccumY += dragAmount.y
-                                        if (kotlin.math.abs(scrollAccumY) >= 24f && nowMs - lastMoveSentMs >= 45L) {
-                                            val delta = (scrollAccumY * 3.5f).toInt().coerceIn(-480, 480)
-                                            scrollAccumY = 0f
-                                            lastMoveSentMs = nowMs
-                                            vm.sendRemoteDesktopScroll(nodeId, delta, nx, ny)
+                                        1 -> {
+                                            if (nowMs - lastMoveSentMs >= 28L) {
+                                                lastMoveSentMs = nowMs
+                                                vm.sendRemoteDesktopMouse(nodeId, "mouse_move", nx, ny)
+                                            }
+                                        }
+                                        else -> {
+                                            scrollAccumY += dragAmount.y
+                                            if (kotlin.math.abs(scrollAccumY) >= 20f && nowMs - lastMoveSentMs >= 40L) {
+                                                val delta = (scrollAccumY * 3.5f).toInt().coerceIn(-480, 480)
+                                                scrollAccumY = 0f
+                                                lastMoveSentMs = nowMs
+                                                vm.sendRemoteDesktopScroll(nodeId, delta, nx, ny)
+                                            }
                                         }
                                     }
                                 }
@@ -2540,6 +2581,64 @@ private fun FullScreenRemoteDesktopDialog(
                             color = Color.White.copy(alpha = 0.85f),
                             fontSize = V5Tokens.TypeSize.caption
                         )
+                    }
+                }
+                // Crisp Touch Ripple Indicator
+                ripplePoint?.let { (rx, ry, isRight) ->
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .offset(
+                                x = videoW * rx - 14.dp,
+                                y = videoH * ry - 14.dp
+                            )
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .border(
+                                2.dp,
+                                if (isRight) V5Tokens.Colors.Warning else V5Tokens.Colors.Brand,
+                                CircleShape
+                            )
+                            .background((if (isRight) V5Tokens.Colors.Warning else V5Tokens.Colors.Brand).copy(alpha = 0.25f))
+                    )
+                }
+            }
+
+            // Trackpad Mode Bottom-Left Thumb Mouse Buttons (effortless 1-handed clicking!)
+            if (controlMode == 2 && !showKeyboardBar) {
+                Surface(
+                    color = Color(0xCC12141A),
+                    shape = RoundedCornerShape(V5Tokens.Radius.pill),
+                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.18f)),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 16.dp, bottom = 16.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(
+                            "左键" to { vm.sendRemoteDesktopCurrentClick(nodeId, "left", 1) },
+                            "双击" to { vm.sendRemoteDesktopCurrentClick(nodeId, "left", 2) },
+                            "右键" to { vm.sendRemoteDesktopCurrentClick(nodeId, "right", 1) },
+                            "上滚" to { vm.sendRemoteDesktopScroll(nodeId, 360) },
+                            "下滚" to { vm.sendRemoteDesktopScroll(nodeId, -360) }
+                        ).forEach { (lbl, act) ->
+                            Surface(
+                                color = Color.White.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(V5Tokens.Radius.pill),
+                                modifier = Modifier.v5Pressable(onClick = act)
+                            ) {
+                                Text(
+                                    lbl,
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -2575,7 +2674,18 @@ private fun FullScreenRemoteDesktopDialog(
                                 )
                             }
                         }
-                        MiniChip(if (dragHoldMode) "拖拽中" else "滑屏滚动", highlight = dragHoldMode) { dragHoldMode = !dragHoldMode }
+                        val modeLabel = when (controlMode) {
+                            1 -> "直触拖拽"
+                            2 -> "触控板"
+                            else -> "直触滑屏"
+                        }
+                        MiniChip(modeLabel, highlight = controlMode != 0) { controlMode = (controlMode + 1) % 3 }
+                        val qLabel = when (remoteState.streamQuality) {
+                            "smooth" -> "流畅"
+                            "ultra" -> "超清"
+                            else -> "高清"
+                        }
+                        MiniChip(if (liveFps > 0) "${liveFps}fps·$qLabel" else qLabel) { vm.cycleRemoteStreamQuality() }
                         MiniChip(if (isLandscape) "竖屏" else "横屏") { isLandscape = !isLandscape }
                         MiniChip("键盘", highlight = showKeyboardBar) { showKeyboardBar = !showKeyboardBar }
                         if (scale > 1.05f) {
@@ -2612,38 +2722,68 @@ private fun FullScreenRemoteDesktopDialog(
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 14.dp)
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        OutlinedTextField(
-                            value = textInput,
-                            onValueChange = { textInput = it },
-                            placeholder = { Text("输入文字并回车发送...", color = Color.White.copy(alpha = 0.55f), fontSize = 12.sp) },
-                            singleLine = true,
-                            shape = RoundedCornerShape(V5Tokens.Radius.md),
-                            modifier = Modifier.weight(1f)
-                        )
-                        V5Button(
-                            text = "发送",
-                            onClick = {
-                                if (textInput.isNotBlank()) {
-                                    vm.sendRemoteDesktopType(nodeId, textInput, pressEnter = true)
-                                    textInput = ""
+                        // Pro Desktop Hotkey Strip
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                "Ctrl+C" to listOf("ctrl", "c"),
+                                "Ctrl+V" to listOf("ctrl", "v"),
+                                "Ctrl+Z" to listOf("ctrl", "z"),
+                                "Ctrl+S" to listOf("ctrl", "s"),
+                                "Alt+Tab" to listOf("alt", "tab"),
+                                "←" to listOf("left"),
+                                "↑" to listOf("up"),
+                                "↓" to listOf("down"),
+                                "→" to listOf("right"),
+                                "退格" to listOf("backspace"),
+                                "Esc" to listOf("esc"),
+                                "回车" to listOf("enter")
+                            ).forEach { (lbl, keys) ->
+                                Surface(
+                                    color = Color.White.copy(alpha = 0.14f),
+                                    shape = RoundedCornerShape(V5Tokens.Radius.pill),
+                                    modifier = Modifier.v5Pressable { vm.sendRemoteDesktopHotkey(nodeId, keys) }
+                                ) {
+                                    Text(
+                                        lbl,
+                                        color = Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
                                 }
                             }
-                        )
-                        V5Button(
-                            text = "Esc",
-                            primary = false,
-                            onClick = { vm.sendRemoteDesktopHotkey(nodeId, listOf("esc")) }
-                        )
-                        V5Button(
-                            text = "Alt+Tab",
-                            primary = false,
-                            onClick = { vm.sendRemoteDesktopHotkey(nodeId, listOf("alt", "tab")) }
-                        )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = textInput,
+                                onValueChange = { textInput = it },
+                                placeholder = { Text("输入中英文并回车发送...", color = Color.White.copy(alpha = 0.55f), fontSize = 12.sp) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(V5Tokens.Radius.md),
+                                modifier = Modifier.weight(1f)
+                            )
+                            V5Button(
+                                text = "发送",
+                                onClick = {
+                                    if (textInput.isNotBlank()) {
+                                        vm.sendRemoteDesktopType(nodeId, textInput, pressEnter = true)
+                                        textInput = ""
+                                    }
+                                }
+                            )
+                        }
                     }
                 }
             }

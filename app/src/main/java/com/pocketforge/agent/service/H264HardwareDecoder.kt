@@ -29,6 +29,9 @@ class H264HardwareDecoder {
     private val _statusFlow = MutableStateFlow("等待视频流...")
     val statusFlow: StateFlow<String> = _statusFlow.asStateFlow()
 
+    private val _fpsFlow = MutableStateFlow(0)
+    val fpsFlow: StateFlow<Int> = _fpsFlow.asStateFlow()
+
     @Volatile
     private var surface: Surface? = null
     @Volatile
@@ -226,12 +229,21 @@ class H264HardwareDecoder {
 
     private fun outputLoop(dec: MediaCodec) {
         val bufInfo = MediaCodec.BufferInfo()
+        var windowFrames = 0
+        var windowStartMs = System.currentTimeMillis()
         while (running.get() && !Thread.currentThread().isInterrupted) {
             try {
                 val outIdx = dec.dequeueOutputBuffer(bufInfo, 10_000L)
                 if (outIdx >= 0) {
                     dec.releaseOutputBuffer(outIdx, true)
                     decodedFrameCount++
+                    windowFrames++
+                    val now = System.currentTimeMillis()
+                    if (now - windowStartMs >= 1000L) {
+                        _fpsFlow.value = windowFrames
+                        windowFrames = 0
+                        windowStartMs = now
+                    }
                     if (decodedFrameCount == 1L) {
                         _statusFlow.value = "60fps 硬件解码运行中"
                     }
@@ -242,6 +254,7 @@ class H264HardwareDecoder {
                 if (!running.get()) break
             }
         }
+        _fpsFlow.value = 0
     }
 
     private fun releaseCodecLocked() {
