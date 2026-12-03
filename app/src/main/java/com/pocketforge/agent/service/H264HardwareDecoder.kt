@@ -23,7 +23,8 @@ class H264HardwareDecoder {
 
     private val queue = LinkedBlockingQueue<NalPacket>(90)
     private val running = AtomicBoolean(false)
-    private var workerThread: Thread? = null
+    private var inputThread: Thread? = null
+    private var outputThread: Thread? = null
 
     private val _statusFlow = MutableStateFlow("等待视频流...")
     val statusFlow: StateFlow<String> = _statusFlow.asStateFlow()
@@ -64,8 +65,10 @@ class H264HardwareDecoder {
     @Synchronized
     fun detachSurface() {
         running.set(false)
-        workerThread?.interrupt()
-        workerThread = null
+        inputThread?.interrupt()
+        outputThread?.interrupt()
+        inputThread = null
+        outputThread = null
         releaseCodecLocked()
         surface = null
         queue.clear()
@@ -175,7 +178,13 @@ class H264HardwareDecoder {
             codec = dec
             running.set(true)
             _statusFlow.value = "硬解已启动，等待关键帧..."
-            workerThread = Thread({ decodeLoop(dec) }, "PF-H264-HwDecoder").apply {
+            inputThread = Thread({ inputLoop(dec) }, "PF-H264-In").apply {
+                priority = Thread.MAX_PRIORITY
+                isDaemon = true
+                start()
+            }
+            outputThread = Thread({ outputLoop(dec) }, "PF-H264-Out").apply {
+                priority = Thread.MAX_PRIORITY
                 isDaemon = true
                 start()
             }
@@ -185,47 +194,52 @@ class H264HardwareDecoder {
         }
     }
 
-    private fun decodeLoop(dec: MediaCodec) {
-        val bufInfo = MediaCodec.BufferInfo()
+    private fun inputLoop(dec: MediaCodec) {
         var ptsUs = 0L
         while (running.get() && !Thread.currentThread().isInterrupted) {
             try {
-                val pkt = queue.poll(16, TimeUnit.MILLISECONDS)
-                if (pkt != null) {
-                    if (waitingForKeyFrame && !pkt.isKeyFrame) {
-                        // Wait for first IDR keyframe
+                // Pure blocking take(): zero polling latency!
+                val pkt = queue.take()
+                if (waitingForKeyFrame && !pkt.isKeyFrame) continue
+                if (pkt.isKeyFrame) waitingForKeyFrame = false
+                val inIdx = dec.dequeueInputBuffer(10_000L)
+                if (inIdx >= 0) {
+                    val inBuf = dec.getInputBuffer(inIdx)
+                    if (inBuf != null && inBuf.capacity() >= pkt.data.size) {
+                        inBuf.clear()
+                        inBuf.put(pkt.data)
+                        val flags = if (pkt.isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                        ptsUs += 16_666L
+                        dec.queueInputBuffer(inIdx, 0, pkt.data.size, ptsUs, flags)
                     } else {
-                        if (pkt.isKeyFrame) waitingForKeyFrame = false
-                        val inIdx = dec.dequeueInputBuffer(10_000L)
-                        if (inIdx >= 0) {
-                            val inBuf = dec.getInputBuffer(inIdx)
-                            if (inBuf != null && inBuf.capacity() >= pkt.data.size) {
-                                inBuf.clear()
-                                inBuf.put(pkt.data)
-                                val flags = if (pkt.isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                                ptsUs += 16_666L
-                                dec.queueInputBuffer(inIdx, 0, pkt.data.size, ptsUs, flags)
-                            } else {
-                                dec.queueInputBuffer(inIdx, 0, 0, 0L, 0)
-                            }
-                        }
+                        dec.queueInputBuffer(inIdx, 0, 0, 0L, 0)
                     }
-                }
-
-                var outIdx = dec.dequeueOutputBuffer(bufInfo, 0L)
-                while (outIdx >= 0) {
-                    dec.releaseOutputBuffer(outIdx, true)
-                    decodedFrameCount++
-                    if (decodedFrameCount == 1L) {
-                        _statusFlow.value = "60fps 硬件解码运行中"
-                    }
-                    outIdx = dec.dequeueOutputBuffer(bufInfo, 0L)
                 }
             } catch (_: InterruptedException) {
                 break
             } catch (t: Throwable) {
                 if (!running.get()) break
                 _statusFlow.value = "解码异常: ${t.message?.take(50)}"
+            }
+        }
+    }
+
+    private fun outputLoop(dec: MediaCodec) {
+        val bufInfo = MediaCodec.BufferInfo()
+        while (running.get() && !Thread.currentThread().isInterrupted) {
+            try {
+                val outIdx = dec.dequeueOutputBuffer(bufInfo, 10_000L)
+                if (outIdx >= 0) {
+                    dec.releaseOutputBuffer(outIdx, true)
+                    decodedFrameCount++
+                    if (decodedFrameCount == 1L) {
+                        _statusFlow.value = "60fps 硬件解码运行中"
+                    }
+                }
+            } catch (_: InterruptedException) {
+                break
+            } catch (_: Throwable) {
+                if (!running.get()) break
             }
         }
     }
