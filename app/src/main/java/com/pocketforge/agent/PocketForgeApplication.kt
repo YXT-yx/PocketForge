@@ -161,6 +161,48 @@ class AppContainer(context: Context) {
                 }
             }
         }
+        agentLoop.onAskUserRequested = { req ->
+            runCatching {
+                val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+                if (nm != null) {
+                    val chId = "pf_ask_user_channel"
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        val ch = android.app.NotificationChannel(
+                            chId,
+                            "Agent 决策确认",
+                            android.app.NotificationManager.IMPORTANCE_HIGH
+                        ).apply {
+                            description = "当 Agent 在执行中途需要你确认方案时提醒"
+                        }
+                        nm.createNotificationChannel(ch)
+                    }
+                    val openIntent = android.content.Intent(appContext, MainActivity::class.java).apply {
+                        flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    }
+                    val pi = android.app.PendingIntent.getActivity(
+                        appContext,
+                        req.requestId.hashCode(),
+                        openIntent,
+                        android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+                    )
+                    val firstQ = req.questions.firstOrNull()?.question.orEmpty()
+                    val builder = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        android.app.Notification.Builder(appContext, chId)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        android.app.Notification.Builder(appContext)
+                    }
+                    val notif = builder
+                        .setSmallIcon(android.R.drawable.ic_dialog_info)
+                        .setContentTitle("PocketForge 需要你确认：${req.title}")
+                        .setContentText(firstQ.ifBlank { "点击返回对话做出选择" })
+                        .setAutoCancel(true)
+                        .setContentIntent(pi)
+                        .build()
+                    nm.notify(req.requestId.hashCode(), notif)
+                }
+            }
+        }
         FloatingCapsuleService.boundLoop = agentLoop
         FloatingCapsuleService.boundPhantomEngine = phantomVirtualEngine
     }

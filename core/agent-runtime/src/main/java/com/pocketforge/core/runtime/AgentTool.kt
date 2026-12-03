@@ -331,6 +331,78 @@ object BuiltInCoreTools {
                     generatedFilePath = if (isProjectSource) null else file.absolutePath
                 )
             }
+        },
+        object : AgentTool {
+            override val name = "ask_user_question"
+            override val category = "Interaction"
+            override val description = "在执行中途遇到关键需求歧义、互斥架构方案或缺少用户偏好时，弹出移动端交互式选择卡片向用户确认（支持单选、多选、推荐项与自定义补充）。提交后任务无缝续跑。简单细节或可自查事项请勿打扰用户。"
+            override val riskLevel = RiskLevel.SAFE
+            override val parametersSchema: JsonObject = buildJsonObject {
+                put("type", "object")
+                put("properties", buildJsonObject {
+                    put("title", buildJsonObject {
+                        put("type", "string")
+                        put("description", "卡片标题（4~12字），如「确认实现方向」")
+                    })
+                    put("context_note", buildJsonObject {
+                        put("type", "string")
+                        put("description", "一句话背景说明，告诉用户为何需要做这个决策")
+                    })
+                    put("questions", buildJsonObject {
+                        put("type", "array")
+                        put("description", "1~4 个结构化问题")
+                        put("items", buildJsonObject {
+                            put("type", "object")
+                            put("properties", buildJsonObject {
+                                put("question", buildJsonObject {
+                                    put("type", "string")
+                                    put("description", "清晰简洁的问题描述")
+                                })
+                                put("multi_select", buildJsonObject {
+                                    put("type", "boolean")
+                                    put("description", "是否允许多选，默认 false")
+                                })
+                                put("allow_custom", buildJsonObject {
+                                    put("type", "boolean")
+                                    put("description", "是否允许用户自由补充输入，默认 true")
+                                })
+                                put("options", buildJsonObject {
+                                    put("type", "array")
+                                    put("description", "2~5 个选项，请将推荐项置顶并标记 recommended=true")
+                                    put("items", buildJsonObject {
+                                        put("type", "object")
+                                        put("properties", buildJsonObject {
+                                            put("label", buildJsonObject {
+                                                put("type", "string")
+                                                put("description", "简短选项名（2~14字）")
+                                            })
+                                            put("description", buildJsonObject {
+                                                put("type", "string")
+                                                put("description", "该选项的一句话利弊或效果说明")
+                                            })
+                                            put("recommended", buildJsonObject {
+                                                put("type", "boolean")
+                                                put("description", "是否为 AI 推荐方案")
+                                            })
+                                        })
+                                        put("required", buildJsonArray { add(JsonPrimitive("label")) })
+                                    })
+                                })
+                            })
+                            put("required", buildJsonArray {
+                                add(JsonPrimitive("question"))
+                                add(JsonPrimitive("options"))
+                            })
+                        })
+                    })
+                })
+                put("required", buildJsonArray { add(JsonPrimitive("questions")) })
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                // Handled directly by SessionAgentRuntime for mid-loop coroutine suspension.
+                return ToolOutput(false, "ask_user_question 需在交互式会话运行时中执行。")
+            }
         }
     )
 }

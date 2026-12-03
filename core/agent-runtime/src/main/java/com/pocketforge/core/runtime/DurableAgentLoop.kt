@@ -82,6 +82,12 @@ class DurableAgentLoop(
             runtimes.values.forEach { it.hitlPolicyResolver = value }
         }
 
+    var onAskUserRequested: ((AskUserRequest) -> Unit)? = null
+        set(value) {
+            field = value
+            runtimes.values.forEach { it.onAskUserRequested = value }
+        }
+
     init {
         // Low-cost busy poller: drives animated "running" indicators in the
         // session drawer, Space list and left rail.
@@ -144,6 +150,7 @@ class DurableAgentLoop(
         )
         runtime.updateContextConfig(_contextConfigFlow.value)
         runtime.updateGuardrailConfig(_guardrailConfigFlow.value)
+        runtime.onAskUserRequested = onAskUserRequested
         runtime.loadSession(record)
         runtimes[record.sessionId] = runtime
         return runtime
@@ -379,6 +386,10 @@ class DurableAgentLoop(
 
     fun resolveApproval(decision: ApprovalDecision) {
         activeRuntime()?.resolveApproval(decision)
+    }
+
+    fun resolveAskUser(response: AskUserResponse) {
+        activeRuntime()?.resolveAskUser(response)
     }
 
     fun removePendingPrompt(id: String) = activeRuntime()?.removePendingPrompt(id)

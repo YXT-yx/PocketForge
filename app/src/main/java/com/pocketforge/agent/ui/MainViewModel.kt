@@ -2017,6 +2017,9 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
 
     fun approveOrDeny(decision: ApprovalDecision) = container.agentLoop.resolveApproval(decision)
 
+    fun resolveAskUser(response: com.pocketforge.core.runtime.AskUserResponse) =
+        container.agentLoop.resolveAskUser(response)
+
     fun removeQueuedPrompt(id: String) = container.agentLoop.removePendingPrompt(id)
 
     fun runQueuedPromptNow(id: String) = container.agentLoop.runPendingPromptNow(id)

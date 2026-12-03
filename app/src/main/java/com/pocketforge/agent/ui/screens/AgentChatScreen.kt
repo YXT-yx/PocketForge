@@ -19,6 +19,9 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -391,6 +394,19 @@ fun AgentChatScreen(
                         }
                     }
 
+                    // Muse Interactive Ask-User Decision Card (Mid-Loop Clarification)
+                    loopState.pendingAskUser?.let { askReq ->
+                        item(key = "muse_ask_user_${askReq.requestId}") {
+                            MuseAskUserDecisionCard(
+                                request = askReq,
+                                onSubmit = { response ->
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    vm.resolveAskUser(response)
+                                }
+                            )
+                        }
+                    }
+
                     // Live Streaming Turn with Muse Three-Layer Status System
                     if (isBusy) {
                         item(key = "muse_live_turn") {
@@ -470,7 +486,7 @@ fun AgentChatScreen(
         MuseComposerDock(
             inputText = inputText,
             onInputChange = { inputText = it },
-            isBusy = isBusy || loopState.pendingApproval != null,
+            isBusy = isBusy || loopState.pendingApproval != null || loopState.pendingAskUser != null,
             pendingPrompts = loopState.pendingPrompts,
             queuePaused = loopState.queuePaused,
             onRemoveQueued = { vm.removeQueuedPrompt(it) },
@@ -1691,6 +1707,365 @@ private fun MusePausePointApprovalCard(
                 danger = true,
                 onClick = onDeny,
                 modifier = Modifier.weight(0.75f)
+            )
+        }
+    }
+}
+
+/**
+ * Industry-leading Mobile-First Interactive Ask-User Decision Card.
+ * Supports 1~4 stepped questions, single/multi-select, AI recommended badges,
+ * optional custom free-text input, 1-tap "Use Recommended", and skip.
+ */
+@Composable
+private fun MuseAskUserDecisionCard(
+    request: com.pocketforge.core.runtime.AskUserRequest,
+    onSubmit: (com.pocketforge.core.runtime.AskUserResponse) -> Unit
+) {
+    val haptic = LocalHapticFeedback.current
+    val questions = request.questions
+    if (questions.isEmpty()) return
+
+    var stepIndex by remember(request.requestId) { mutableStateOf(0) }
+    val selectedMap = remember(request.requestId) {
+        mutableStateMapOf<String, List<String>>()
+    }
+    val customTextMap = remember(request.requestId) {
+        mutableStateMapOf<String, String>()
+    }
+
+    val safeIdx = stepIndex.coerceIn(0, questions.lastIndex)
+    val currentQ = questions[safeIdx]
+    val selectedForCurrent = selectedMap[currentQ.id].orEmpty()
+    val customForCurrent = customTextMap[currentQ.id].orEmpty()
+    val hasAnsweredCurrent = selectedForCurrent.isNotEmpty() || customForCurrent.isNotBlank()
+
+    fun buildResponse(useRecommendedDefaults: Boolean, cancelled: Boolean): com.pocketforge.core.runtime.AskUserResponse {
+        if (cancelled) {
+            return com.pocketforge.core.runtime.AskUserResponse(
+                requestId = request.requestId,
+                cancelled = true
+            )
+        }
+        val answers = questions.map { q ->
+            if (useRecommendedDefaults) {
+                val rec = q.options.firstOrNull { it.recommended } ?: q.options.firstOrNull()
+                com.pocketforge.core.runtime.AskUserAnswerItem(
+                    questionId = q.id,
+                    question = q.question,
+                    selectedOptions = listOfNotNull(rec?.label),
+                    customText = ""
+                )
+            } else {
+                val picked = selectedMap[q.id].orEmpty()
+                val custom = customTextMap[q.id].orEmpty().trim()
+                val fallback = if (picked.isEmpty() && custom.isBlank()) {
+                    listOfNotNull((q.options.firstOrNull { it.recommended } ?: q.options.firstOrNull())?.label)
+                } else picked
+                com.pocketforge.core.runtime.AskUserAnswerItem(
+                    questionId = q.id,
+                    question = q.question,
+                    selectedOptions = fallback,
+                    customText = custom
+                )
+            }
+        }
+        return com.pocketforge.core.runtime.AskUserResponse(
+            requestId = request.requestId,
+            cancelled = false,
+            usedRecommendedDefaults = useRecommendedDefaults,
+            answers = answers
+        )
+    }
+
+    V5SurfaceCard(
+        color = V5Tokens.Colors.S1,
+        radius = V5Tokens.Radius.lg,
+        selected = true,
+        padding = PaddingValues(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(animationSpec = V5Motion.standardSpring())
+    ) {
+        // Header Row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(V5Tokens.Colors.BrandSoft),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = V5Tokens.Colors.Brand,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = request.title,
+                    color = V5Tokens.Colors.TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = V5Tokens.TypeSize.title,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (request.contextNote.isNotBlank()) {
+                    Text(
+                        text = request.contextNote,
+                        color = V5Tokens.Colors.TextSecondary,
+                        fontSize = V5Tokens.TypeSize.micro,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (questions.size > 1) {
+                Surface(
+                    color = V5Tokens.Colors.BrandSoft,
+                    shape = RoundedCornerShape(999.dp)
+                ) {
+                    Text(
+                        text = "${safeIdx + 1} / ${questions.size}",
+                        color = V5Tokens.Colors.Brand,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
+
+        if (questions.size > 1) {
+            Spacer(Modifier.height(10.dp))
+            LinearProgressIndicator(
+                progress = { (safeIdx + 1).toFloat() / questions.size.toFloat() },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+                color = V5Tokens.Colors.Brand,
+                trackColor = V5Tokens.Colors.S2
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // Question Prompt + Mode Tag
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = currentQ.question,
+                color = V5Tokens.Colors.TextPrimary,
+                fontSize = V5Tokens.TypeSize.body,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f)
+            )
+            Surface(
+                color = V5Tokens.Colors.S2,
+                shape = RoundedCornerShape(6.dp)
+            ) {
+                Text(
+                    text = if (currentQ.multiSelect) "可多选" else "单选",
+                    color = V5Tokens.Colors.TextSecondary,
+                    fontSize = 10.sp,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // Tactile Option Cards
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            currentQ.options.forEach { opt ->
+                val isSelected = opt.label in selectedForCurrent
+                Surface(
+                    color = if (isSelected) V5Tokens.Colors.BrandSoft else V5Tokens.Colors.S2,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(
+                        width = if (isSelected) 1.4.dp else 0.8.dp,
+                        color = if (isSelected) V5Tokens.Colors.Brand else V5Tokens.Colors.CardBorder
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .v5Pressable(hapticOnTap = true) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (currentQ.multiSelect) {
+                                val next = selectedForCurrent.toMutableList()
+                                if (opt.label in next) next.remove(opt.label) else next.add(opt.label)
+                                selectedMap[currentQ.id] = next
+                            } else {
+                                selectedMap[currentQ.id] = listOf(opt.label)
+                            }
+                        }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        // Selection Indicator (Radio / Checkbox)
+                        Box(
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clip(if (currentQ.multiSelect) RoundedCornerShape(5.dp) else CircleShape)
+                                .background(if (isSelected) V5Tokens.Colors.Brand else Color.Transparent)
+                                .border(
+                                    width = 1.5.dp,
+                                    color = if (isSelected) V5Tokens.Colors.Brand else V5Tokens.Colors.TextMuted,
+                                    shape = if (currentQ.multiSelect) RoundedCornerShape(5.dp) else CircleShape
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                        }
+
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = opt.label,
+                                    color = V5Tokens.Colors.TextPrimary,
+                                    fontSize = V5Tokens.TypeSize.body,
+                                    fontWeight = if (isSelected || opt.recommended) FontWeight.SemiBold else FontWeight.Medium
+                                )
+                                if (opt.recommended) {
+                                    Surface(
+                                        color = V5Tokens.Colors.Success.copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(999.dp)
+                                    ) {
+                                        Text(
+                                            text = "推荐",
+                                            color = V5Tokens.Colors.Success,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            if (opt.description.isNotBlank()) {
+                                Text(
+                                    text = opt.description,
+                                    color = V5Tokens.Colors.TextSecondary,
+                                    fontSize = V5Tokens.TypeSize.micro,
+                                    lineHeight = 16.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Optional Free-Text Custom Input
+        if (currentQ.allowCustomInput) {
+            Spacer(Modifier.height(10.dp))
+            Surface(
+                color = V5Tokens.Colors.S2,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(0.8.dp, V5Tokens.Colors.CardBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                BasicTextField(
+                    value = customForCurrent,
+                    onValueChange = { customTextMap[currentQ.id] = it },
+                    textStyle = androidx.compose.ui.text.TextStyle(
+                        color = V5Tokens.Colors.TextPrimary,
+                        fontSize = V5Tokens.TypeSize.caption
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    decorationBox = { inner ->
+                        if (customForCurrent.isEmpty()) {
+                            Text(
+                                text = "其他要求或补充说明（可选）...",
+                                color = V5Tokens.Colors.TextMuted,
+                                fontSize = V5Tokens.TypeSize.caption
+                            )
+                        }
+                        inner()
+                    }
+                )
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        // Action Bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (safeIdx > 0) {
+                V5Button(
+                    text = "上一题",
+                    primary = false,
+                    onClick = { stepIndex = (safeIdx - 1).coerceAtLeast(0) },
+                    modifier = Modifier.weight(0.85f)
+                )
+            } else {
+                V5Button(
+                    text = "按推荐继续",
+                    primary = false,
+                    onClick = { onSubmit(buildResponse(useRecommendedDefaults = true, cancelled = false)) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            if (safeIdx < questions.lastIndex) {
+                V5Button(
+                    text = "下一题 (${safeIdx + 2}/${questions.size})",
+                    onClick = { stepIndex = safeIdx + 1 },
+                    modifier = Modifier.weight(1.2f)
+                )
+            } else {
+                V5Button(
+                    text = if (hasAnsweredCurrent) "确认并继续" else "按默认继续",
+                    onClick = { onSubmit(buildResponse(useRecommendedDefaults = false, cancelled = false)) },
+                    modifier = Modifier.weight(1.2f)
+                )
+            }
+        }
+
+        Spacer(Modifier.height(4.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End
+        ) {
+            Text(
+                text = "跳过本次提问",
+                color = V5Tokens.Colors.TextMuted,
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .v5Pressable { onSubmit(buildResponse(useRecommendedDefaults = false, cancelled = true)) }
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
             )
         }
     }

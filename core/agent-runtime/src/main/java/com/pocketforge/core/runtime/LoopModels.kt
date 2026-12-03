@@ -14,6 +14,7 @@ enum class LoopPhase(val label: String) {
     PLANNING("规划与推理"),
     ACTING("并行执行工具"),
     AWAITING_APPROVAL("等待高危授权"),
+    AWAITING_USER_INPUT("等待用户决策"),
     VERIFYING("结果自检闭环"),
     REFLECTING("反思与策略转向"),
     COMPACTING("长程上下文自动压缩"),
@@ -126,6 +127,46 @@ data class PendingPrompt(
 )
 
 @Serializable
+data class AskUserOption(
+    val label: String,
+    val description: String = "",
+    val recommended: Boolean = false
+)
+
+@Serializable
+data class AskUserQuestionItem(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val question: String,
+    val options: List<AskUserOption> = emptyList(),
+    val multiSelect: Boolean = false,
+    val allowCustomInput: Boolean = true
+)
+
+@Serializable
+data class AskUserRequest(
+    val requestId: String = UUID.randomUUID().toString().take(8),
+    val title: String = "需要你确认决策",
+    val contextNote: String = "",
+    val questions: List<AskUserQuestionItem>
+)
+
+@Serializable
+data class AskUserAnswerItem(
+    val questionId: String,
+    val question: String,
+    val selectedOptions: List<String> = emptyList(),
+    val customText: String = ""
+)
+
+@Serializable
+data class AskUserResponse(
+    val requestId: String,
+    val cancelled: Boolean = false,
+    val usedRecommendedDefaults: Boolean = false,
+    val answers: List<AskUserAnswerItem> = emptyList()
+)
+
+@Serializable
 data class LiveLoopState(
     val sessionId: String = "sess_default",
     val sessionTitle: String = "新对话",
@@ -145,6 +186,7 @@ data class LiveLoopState(
     val planSeededForRun: Boolean = false,
     val recentTraces: List<ToolExecutionTrace> = emptyList(),
     val pendingApproval: ApprovalRequest? = null,
+    val pendingAskUser: AskUserRequest? = null,
     val pendingPrompts: List<PendingPrompt> = emptyList(),
     val queuePaused: Boolean = false
 )

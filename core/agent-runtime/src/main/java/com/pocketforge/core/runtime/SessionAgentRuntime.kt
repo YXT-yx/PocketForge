@@ -46,8 +46,13 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -116,6 +121,10 @@ class SessionAgentRuntime(
     private var lastReportedPromptTokens: Int = 0
     private val approvalMutex = Mutex()
     private var pendingApprovalDeferred: CompletableDeferred<ApprovalDecision>? = null
+    private val askUserMutex = Mutex()
+    private var pendingAskUserDeferred: CompletableDeferred<AskUserResponse>? = null
+    @Volatile
+    var onAskUserRequested: ((AskUserRequest) -> Unit)? = null
 
     init {
         registerOrchestrationTools()
@@ -186,6 +195,8 @@ class SessionAgentRuntime(
     fun shutdown() {
         pendingApprovalDeferred?.complete(ApprovalDecision.DENY)
         pendingApprovalDeferred = null
+        pendingAskUserDeferred?.complete(AskUserResponse(requestId = "shutdown", cancelled = true))
+        pendingAskUserDeferred = null
         activeJob?.cancel()
         scope.cancel()
     }
@@ -851,6 +862,8 @@ class SessionAgentRuntime(
         sealNeeded = true
         pendingApprovalDeferred?.complete(ApprovalDecision.DENY)
         pendingApprovalDeferred = null
+        pendingAskUserDeferred?.complete(AskUserResponse(requestId = "preempted", cancelled = true))
+        pendingAskUserDeferred = null
         val oldJob = activeJob
         activeJob = null
         oldJob?.cancel()
@@ -892,12 +905,31 @@ class SessionAgentRuntime(
         pendingApprovalDeferred = null
     }
 
+    fun resolveAskUser(response: AskUserResponse) {
+        val hadPending = pendingAskUserDeferred != null
+        _liveState.update {
+            it.copy(
+                pendingAskUser = null,
+                phase = if (hadPending) LoopPhase.ACTING else LoopPhase.IDLE,
+                statusHeadline = when {
+                    response.cancelled -> "用户跳过提问，按安全默认值继续..."
+                    response.usedRecommendedDefaults -> "已采纳 AI 推荐方案，继续执行..."
+                    else -> "已收到你的确认，继续推进任务..."
+                }
+            )
+        }
+        pendingAskUserDeferred?.complete(response)
+        pendingAskUserDeferred = null
+    }
+
     @Synchronized
     fun emergencyStop() {
         queuePaused = true
         sealNeeded = true
         pendingApprovalDeferred?.complete(ApprovalDecision.DENY)
         pendingApprovalDeferred = null
+        pendingAskUserDeferred?.complete(AskUserResponse(requestId = "stopped", cancelled = true))
+        pendingAskUserDeferred = null
         val oldJob = activeJob
         activeJob = null
         oldJob?.cancel()
@@ -912,6 +944,7 @@ class SessionAgentRuntime(
                 },
                 streamingThinking = "",
                 pendingApproval = null,
+                pendingAskUser = null,
                 queuePaused = true
             )
         }
@@ -1475,7 +1508,8 @@ class SessionAgentRuntime(
                     it.copy(
                         phase = LoopPhase.PAUSED,
                         activeToolNames = emptyList(),
-                        pendingApproval = null
+                        pendingApproval = null,
+                        pendingAskUser = null
                     )
                 }
             }
@@ -1692,6 +1726,9 @@ class SessionAgentRuntime(
                 val rawOutput = if (call.name == "delegate_subagent") {
                     // The sub-agent's own tool calls acquire the same gate.
                     runIsolatedSubAgent(parsedArgs, profile)
+                } else if (call.name == "ask_user_question") {
+                    // Mid-loop human clarification: never holds executionGate so other sessions stay unblocked.
+                    executeAskUserQuestion(parsedArgs)
                 } else {
                     // Serialize real tool execution across ALL sessions. LLM streaming/planning
                     // still runs in parallel; this prevents two APK builds, GUI gestures or
@@ -1949,6 +1986,113 @@ class SessionAgentRuntime(
             7. **执行中插入指令与目标重排**：当用户在你执行任务时插入新指令，必须重新编排计划：新增任务加入计划并安排顺序，用户取消的任务从计划中删除，已完成步骤标 DONE、当前步骤标 IN_PROGRESS；不要忽略，也不要等任务结束后才处理。
             8. **受阻自愈与计划回退**：如果某一步连续 2-3 次失败，或连续多步没有进展，禁止死循环：先将该步骤标记 BLOCKED，再插入“调研/学习”子步骤（优先使用 `github_search_repos` / `web_multi_search` / `web_extract_clean_markdown` 查资料或现成做法）；学完后把学习步骤标 DONE，把原步骤恢复 IN_PROGRESS，并用新方法继续原计划。不要因为一次失败就放弃整个目标，也不要原样重复失败做法。
             9. **大输出按需查阅**：当工具返回 `[ARTIFACT_OFFLOADED id=...]` 时，说明完整日志已安全落盘，可按需调用 `artifact_read_range` 或 `artifact_grep` 精准查看关键行，无需重复运行同一命令。
+            10. **智能交互澄清 (`ask_user_question`)**：仅当遇到**多条互斥架构/产品路线、不可逆操作前的偏好确认、或无法自行查证的关键业务需求**时，调用 `ask_user_question` 弹出移动端选择卡片向用户确认（1~4 题，每题把最优解置顶并标 `recommended=true`）。凡是能通过查代码/搜记忆确定的事，或有明显安全默认值的琐碎细节，严禁弹窗打扰用户。
         """.trimIndent()
+    }
+
+    private suspend fun executeAskUserQuestion(parsedArgs: JsonObject): ToolOutput {
+        val title = parsedArgs["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            .ifBlank { "需要你确认决策" }
+        val contextNote = parsedArgs["context_note"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val rawQuestions = parsedArgs["questions"] as? JsonArray
+        val questions = mutableListOf<AskUserQuestionItem>()
+
+        rawQuestions?.forEachIndexed { qIdx, elem ->
+            val qObj = elem as? JsonObject ?: return@forEachIndexed
+            val qText = qObj["question"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (qText.isBlank()) return@forEachIndexed
+            val multiSelect = qObj["multi_select"]?.jsonPrimitive?.booleanOrNull ?: false
+            val allowCustom = qObj["allow_custom"]?.jsonPrimitive?.booleanOrNull ?: true
+            val opts = mutableListOf<AskUserOption>()
+            val rawOpts = qObj["options"] as? JsonArray
+            rawOpts?.forEach { oElem ->
+                when (oElem) {
+                    is JsonObject -> {
+                        val label = oElem["label"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        if (label.isNotBlank()) {
+                            opts += AskUserOption(
+                                label = label,
+                                description = oElem["description"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
+                                recommended = oElem["recommended"]?.jsonPrimitive?.booleanOrNull ?: false
+                            )
+                        }
+                    }
+                    is JsonPrimitive -> {
+                        val label = oElem.contentOrNull?.trim().orEmpty()
+                        if (label.isNotBlank()) opts += AskUserOption(label = label)
+                    }
+                    else -> Unit
+                }
+            }
+            if (opts.isEmpty()) {
+                opts += AskUserOption(label = "按推荐方案执行", description = "由 Agent 采用最佳实践直接推进", recommended = true)
+            }
+            questions += AskUserQuestionItem(
+                id = "q_${qIdx + 1}",
+                question = qText,
+                options = opts.take(6),
+                multiSelect = multiSelect,
+                allowCustomInput = allowCustom
+            )
+        }
+
+        if (questions.isEmpty()) {
+            return ToolOutput(false, "ask_user_question 参数无效：缺少有效的 questions 列表。")
+        }
+
+        val req = AskUserRequest(
+            title = title,
+            contextNote = contextNote,
+            questions = questions.take(4)
+        )
+
+        val response = askUserMutex.withLock {
+            val deferred = CompletableDeferred<AskUserResponse>()
+            pendingAskUserDeferred = deferred
+            _liveState.update {
+                it.copy(
+                    phase = LoopPhase.AWAITING_USER_INPUT,
+                    statusHeadline = "等待你的决策：${req.title}",
+                    pendingAskUser = req
+                )
+            }
+            runCatching { onAskUserRequested?.invoke(req) }
+            try {
+                deferred.await()
+            } finally {
+                if (pendingAskUserDeferred === deferred) {
+                    pendingAskUserDeferred = null
+                }
+                _liveState.update {
+                    if (it.pendingAskUser?.requestId == req.requestId) it.copy(pendingAskUser = null) else it
+                }
+            }
+        }
+
+        if (response.cancelled) {
+            return ToolOutput(
+                success = true,
+                text = "用户跳过本次提问（未做选择）。请采用最稳妥、可逆的推荐默认方案直接继续推进，勿再次重复提问。"
+            )
+        }
+
+        val formatted = buildString {
+            if (response.usedRecommendedDefaults) {
+                appendLine("【用户一键采纳 AI 推荐方案】")
+            } else {
+                appendLine("【用户已完成决策确认】")
+            }
+            response.answers.forEachIndexed { idx, ans ->
+                append("${idx + 1}. ${ans.question}\n")
+                if (ans.selectedOptions.isNotEmpty()) {
+                    append("   - 选择：${ans.selectedOptions.joinToString("、")}\n")
+                }
+                if (ans.customText.isNotBlank()) {
+                    append("   - 补充说明：${ans.customText}\n")
+                }
+            }
+        }.trim()
+
+        return ToolOutput(success = true, text = formatted)
     }
 }
