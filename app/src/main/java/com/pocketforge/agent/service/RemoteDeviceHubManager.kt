@@ -396,9 +396,10 @@ class RemoteDeviceHubManager(
         p2pClient = client
         client.startOffer()
 
-        // Seamless 4.5s fallback to Cloud Relay if strict corporate NAT blocks UDP hole-punching
+        // Seamless 7s fallback to Cloud Relay if strict corporate NAT blocks UDP hole-punching
+        // (keeps P2P alive so if ICE succeeds slightly later, it auto-upgrades to P2P!)
         p2pFallbackJob = scope.launch {
-            delay(4500L)
+            delay(7000L)
             if (p2pClient === client && !client.isP2pActive() &&
                 appInForeground && screenSurfaceVisible &&
                 _stateFlow.value.activeScreenNodeId == targetNodeId
@@ -435,20 +436,22 @@ class RemoteDeviceHubManager(
             return
         }
 
-        // If WebRTC P2P is already connected to this exact node, just switch quality directly over P2P!
+        // Never kill an in-progress or active P2P handshake when TextureView re-attaches (e.g. fullscreen rotation)!
         val existingP2p = p2pClient
-        if (existingP2p != null && p2pTargetNodeId == desiredTarget && existingP2p.isP2pActive()) {
-            if (forceRestart) {
+        if (existingP2p != null && p2pTargetNodeId == desiredTarget && existingP2p.isConnectingOrActive()) {
+            if (existingP2p.isP2pActive() && forceRestart) {
                 val qMsg = buildJsonObject {
                     put("action", "quality")
                     put("quality", _stateFlow.value.streamQuality)
                 }
                 existingP2p.sendControlJson(qMsg.toString())
+            } else if (!existingP2p.isP2pActive() && forceRestart) {
+                sendRelayStreamSubscribe(desiredTarget, forceRestart = true)
             }
             return
         }
 
-        // Initiate WebRTC UDP P2P direct connection (auto-falls back to Cloud Relay after 4.5s if blocked)
+        // Initiate WebRTC UDP P2P direct connection (auto-falls back to Cloud Relay after 7s if blocked)
         startWebRtcP2p(desiredTarget)
     }
 

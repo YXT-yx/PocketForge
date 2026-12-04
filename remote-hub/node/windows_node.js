@@ -566,8 +566,12 @@ class WebRtcP2pManager {
     }
     this.closePeer(ctrlId);
     console.log(`[WebRTC P2P] Handling offer from ${ctrlId} (quality=${quality})`);
-    const pc = new werift.RTCPeerConnection({ iceServers: P2P_ICE_SERVERS });
-    const peer = { pc, videoDc: null, controlDc: null, msgSeq: 0, quality };
+    const pc = new werift.RTCPeerConnection({
+      iceUseIpv4: true,
+      iceUseIpv6: false,
+      iceServers: P2P_ICE_SERVERS,
+    });
+    const peer = { pc, videoDc: null, controlDc: null, msgSeq: 0, quality, remoteDescReady: false, pendingIce: [] };
     this.peers.set(ctrlId, peer);
 
     pc.onIceCandidate.subscribe((cand) => {
@@ -632,6 +636,22 @@ class WebRtcP2pManager {
 
     try {
       await pc.setRemoteDescription({ type: "offer", sdp });
+      peer.remoteDescReady = true;
+      // Flush any ICE candidates that arrived before setRemoteDescription completed!
+      if (peer.pendingIce.length > 0) {
+        const queued = peer.pendingIce.splice(0, peer.pendingIce.length);
+        for (const ic of queued) {
+          try {
+            await pc.addIceCandidate({
+              candidate: ic.candidate,
+              sdpMid: ic.sdpMid || "0",
+              sdpMLineIndex: ic.sdpMLineIndex ?? 0,
+            });
+          } catch (ie) {
+            console.error("[WebRTC P2P] Queued ICE error:", ie.message);
+          }
+        }
+      }
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       if (ws.readyState === 1) {
@@ -651,13 +671,19 @@ class WebRtcP2pManager {
   async handleIce(ctrlId, msg) {
     const peer = this.peers.get(ctrlId);
     if (!peer || !peer.pc) return;
+    if (!peer.remoteDescReady) {
+      peer.pendingIce.push(msg);
+      return;
+    }
     try {
       await peer.pc.addIceCandidate({
         candidate: msg.candidate,
         sdpMid: msg.sdpMid || "0",
         sdpMLineIndex: msg.sdpMLineIndex ?? 0,
       });
-    } catch {}
+    } catch (e) {
+      console.error("[WebRTC P2P] addIceCandidate error:", e.message);
+    }
   }
 
   closePeer(ctrlId) {

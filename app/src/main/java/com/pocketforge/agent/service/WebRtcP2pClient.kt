@@ -40,6 +40,8 @@ class WebRtcP2pClient(
     private val videoOpen = AtomicBoolean(false)
     private val controlOpen = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
+    private val remoteDescSet = AtomicBoolean(false)
+    private val pendingRemoteIce = java.util.concurrent.ConcurrentLinkedQueue<IceCandidate>()
 
     // Reassembly buffer for chunked H.264 NALUs:
     // Packet: [0x50 ('P'), flags(1B), msgId(2B BE), chunkIdx(2B BE), totalChunks(2B BE), payload...]
@@ -50,6 +52,8 @@ class WebRtcP2pClient(
     private var curChunks: Array<ByteArray?> = emptyArray()
 
     fun isP2pActive(): Boolean = !closed.get() && videoOpen.get()
+
+    fun isConnectingOrActive(): Boolean = !closed.get() && peerConnection != null
 
     fun isControlOpen(): Boolean = !closed.get() && controlOpen.get()
 
@@ -181,6 +185,11 @@ class WebRtcP2pClient(
         peerConnection?.setRemoteDescription(object : SdpObserver {
             override fun onSetSuccess() {
                 Log.i(TAG, "Remote SDP Answer set successfully")
+                remoteDescSet.set(true)
+                while (true) {
+                    val queued = pendingRemoteIce.poll() ?: break
+                    runCatching { peerConnection?.addIceCandidate(queued) }
+                }
             }
             override fun onSetFailure(err: String?) {
                 Log.e(TAG, "setRemoteDescription failed: $err")
@@ -192,8 +201,13 @@ class WebRtcP2pClient(
 
     fun handleIceCandidate(candidate: String, sdpMid: String, sdpMLineIndex: Int) {
         if (closed.get()) return
+        val ice = IceCandidate(sdpMid, sdpMLineIndex, candidate)
+        if (!remoteDescSet.get()) {
+            pendingRemoteIce.offer(ice)
+            return
+        }
         runCatching {
-            peerConnection?.addIceCandidate(IceCandidate(sdpMid, sdpMLineIndex, candidate))
+            peerConnection?.addIceCandidate(ice)
         }
     }
 
