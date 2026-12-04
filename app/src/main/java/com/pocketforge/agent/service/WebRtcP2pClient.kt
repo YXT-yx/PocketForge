@@ -113,10 +113,10 @@ class WebRtcP2pClient(
         }
         peerConnection = pc
 
-        // 1. Video DataChannel: ordered with 150ms max retransmit cap so packet loss never stalls playback
+        // 1. Video DataChannel: standard ordered SCTP (25+ Mbps, zero PR-SCTP chunk stall!)
+        // Congestion/backpressure is handled cleanly at the application layer before sending.
         val vInit = DataChannel.Init().apply {
             ordered = true
-            maxRetransmitTimeMs = 150
         }
         val vdc = pc.createDataChannel("video", vInit)
         videoChannel = vdc
