@@ -99,6 +99,23 @@ data class ToolExecutionTrace(
 )
 
 @Serializable
+data class FileEditRecord(
+    val snapshotId: String,
+    val displayPath: String,
+    val deltaSummary: String,
+    val rolledBack: Boolean = false
+)
+
+@Serializable
+data class SubAgentLiveStatus(
+    val id: String,
+    val roleBadge: String,
+    val taskTitle: String,
+    val status: String,
+    val running: Boolean = true
+)
+
+@Serializable
 data class AgentUiMessage(
     val id: String = UUID.randomUUID().toString(),
     val isUser: Boolean,
@@ -108,6 +125,7 @@ data class AgentUiMessage(
     val thinking: String = "",
     val attachments: List<AttachmentItem> = emptyList(),
     val toolTraces: List<ToolExecutionTrace> = emptyList(),
+    val modifiedFiles: List<FileEditRecord> = emptyList(),
     val totalStepsExecuted: Int = 0,
     val elapsedMs: Long = 0L,
     val estimatedTokens: Int = ((content.length + thinking.length) / 3).coerceAtLeast(80),
@@ -183,6 +201,7 @@ data class LiveLoopState(
     val streamingThinking: String = "",
     val streamingAnswer: String = "",
     val progressLog: List<String> = emptyList(),
+    val activeSubAgents: List<SubAgentLiveStatus> = emptyList(),
     val planSteps: List<TaskPlanStep> = emptyList(),
     val planSeededForRun: Boolean = false,
     val recentTraces: List<ToolExecutionTrace> = emptyList(),

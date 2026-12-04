@@ -2020,6 +2020,11 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     fun resolveAskUser(response: com.pocketforge.core.runtime.AskUserResponse) =
         container.agentLoop.resolveAskUser(response)
 
+    fun rollbackTurnFileEdits(messageId: String) {
+        val result = container.agentLoop.rollbackTurnFileEdits(messageId)
+        showToastMessage(result)
+    }
+
     fun removeQueuedPrompt(id: String) = container.agentLoop.removePendingPrompt(id)
 
     fun runQueuedPromptNow(id: String) = container.agentLoop.runPendingPromptNow(id)

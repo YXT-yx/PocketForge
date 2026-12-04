@@ -986,6 +986,121 @@ object RemoteDeviceTools {
                     res["output"]?.jsonPrimitive?.content.orEmpty()
                 )
             }
+        },
+        object : AgentTool {
+            override val name = "remote_file_read"
+            override val category = "remote_devices"
+            override val description = "按行号精准读取远程 Windows 电脑或云服务器上的代码/日志文件（无需拼 Shell 命令）。"
+            override val parametersSchema = buildJsonObject {
+                put("type", "object")
+                put("properties", buildJsonObject {
+                    put("node_id", buildJsonObject { put("type", "string"); put("description", "节点 ID，如 home-pc 或 cloud-linux") })
+                    put("path", buildJsonObject { put("type", "string"); put("description", "远程文件绝对路径，如 d:/AI/Mobile Agent/README.md") })
+                    put("start_line", buildJsonObject { put("type", "integer"); put("description", "起始行号（从 1 开始），默认 1") })
+                    put("end_line", buildJsonObject { put("type", "integer"); put("description", "结束行号，默认读 200 行") })
+                })
+                put("required", buildJsonArray { add(JsonPrimitive("node_id")); add(JsonPrimitive("path")) })
+            }
+            override val riskLevel = RiskLevel.SAFE
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val nodeId = args.optString("node_id")
+                val res = hub.requestRpc(
+                    nodeId = nodeId,
+                    action = "file_read",
+                    params = buildJsonObject {
+                        put("path", args.optString("path"))
+                        put("start_line", args.optInt("start_line", 1))
+                        put("end_line", args.optInt("end_line", args.optInt("start_line", 1) + 199))
+                    },
+                    timeoutMs = 15_000L
+                ) ?: return ToolOutput(false, "远程读取文件超时或未连接")
+                return ToolOutput(
+                    res["success"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    res["output"]?.jsonPrimitive?.content.orEmpty()
+                )
+            }
+        },
+        object : AgentTool {
+            override val name = "remote_file_edit"
+            override val category = "remote_devices"
+            override val description = "对远程 Windows 电脑上的代码/配置文件执行外科手术式精准局部替换（零 PowerShell 转义问题，无需重写整个文件）。"
+            override val parametersSchema = buildJsonObject {
+                put("type", "object")
+                put("properties", buildJsonObject {
+                    put("node_id", buildJsonObject { put("type", "string"); put("description", "节点 ID，如 home-pc") })
+                    put("path", buildJsonObject { put("type", "string"); put("description", "远程文件绝对路径") })
+                    put("target", buildJsonObject { put("type", "string"); put("description", "待替换的精确原始文本块") })
+                    put("replacement", buildJsonObject { put("type", "string"); put("description", "替换后的新文本块") })
+                    put("replace_all", buildJsonObject { put("type", "boolean"); put("description", "是否替换全部匹配项，默认 false") })
+                })
+                put("required", buildJsonArray {
+                    add(JsonPrimitive("node_id"))
+                    add(JsonPrimitive("path"))
+                    add(JsonPrimitive("target"))
+                    add(JsonPrimitive("replacement"))
+                })
+            }
+            override val riskLevel = RiskLevel.MODERATE
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val nodeId = args.optString("node_id")
+                val res = hub.requestRpc(
+                    nodeId = nodeId,
+                    action = "file_edit",
+                    params = buildJsonObject {
+                        put("path", args.optString("path"))
+                        put("target", args["target"]?.jsonPrimitive?.content.orEmpty())
+                        put("replacement", args["replacement"]?.jsonPrimitive?.content.orEmpty())
+                        put("replace_all", args["replace_all"]?.jsonPrimitive?.booleanOrNull ?: false)
+                    },
+                    timeoutMs = 15_000L
+                ) ?: return ToolOutput(false, "远程编辑文件超时或未连接")
+                return ToolOutput(
+                    res["success"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    res["output"]?.jsonPrimitive?.content.orEmpty()
+                )
+            }
+        },
+        object : AgentTool {
+            override val name = "remote_grep_search"
+            override val category = "remote_devices"
+            override val description = "在远程 Windows 电脑的指定项目目录内跨文件极速搜索代码符号、报错关键词或正则表达式。"
+            override val parametersSchema = buildJsonObject {
+                put("type", "object")
+                put("properties", buildJsonObject {
+                    put("node_id", buildJsonObject { put("type", "string"); put("description", "节点 ID，如 home-pc") })
+                    put("path", buildJsonObject { put("type", "string"); put("description", "要搜索的远程目录或文件路径，如 d:/AI/Mobile Agent") })
+                    put("query", buildJsonObject { put("type", "string"); put("description", "搜索关键词或正则表达式") })
+                    put("regex", buildJsonObject { put("type", "boolean"); put("description", "是否正则匹配，默认 false") })
+                    put("max_results", buildJsonObject { put("type", "integer"); put("description", "最大返回条数，默认 40") })
+                })
+                put("required", buildJsonArray {
+                    add(JsonPrimitive("node_id"))
+                    add(JsonPrimitive("path"))
+                    add(JsonPrimitive("query"))
+                })
+            }
+            override val riskLevel = RiskLevel.SAFE
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val nodeId = args.optString("node_id")
+                val res = hub.requestRpc(
+                    nodeId = nodeId,
+                    action = "grep_search",
+                    params = buildJsonObject {
+                        put("path", args.optString("path"))
+                        put("query", args.optString("query"))
+                        put("regex", args["regex"]?.jsonPrimitive?.booleanOrNull ?: false)
+                        put("max_results", args.optInt("max_results", 40))
+                    },
+                    timeoutMs = 20_000L
+                ) ?: return ToolOutput(false, "远程代码搜索超时或未连接")
+                return ToolOutput(
+                    res["success"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    res["output"]?.jsonPrimitive?.content.orEmpty()
+                )
+            }
         }
     )
 }

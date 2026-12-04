@@ -27,7 +27,8 @@ data class ToolExecutionContext(
     val workspace: WorkspaceManager,
     val artifactStore: ArtifactBlobStore,
     val memoryEngine: HybridMemoryEngine,
-    val onProgressLog: (String) -> Unit = {}
+    val onProgressLog: (String) -> Unit = {},
+    val onFileMutated: (FileEditRecord) -> Unit = {}
 )
 
 data class ToolOutput(
@@ -231,6 +232,8 @@ object ToolGroupRouter {
         "github_read_file",
         "remote_list_nodes",
         "remote_desktop_screenshot",
+        "remote_file_read",
+        "remote_grep_search",
         "tool_activate_group"
     )
 
@@ -470,7 +473,14 @@ object BuiltInCoreTools {
                 }
                 file.parentFile?.mkdirs()
                 val content = args.reqString("content")
+                val existed = file.exists()
+                val snap = FileEditCheckpointStore.captureBeforeWrite(
+                    file = file,
+                    displayPath = rawRel,
+                    deltaSummary = if (existed) "覆写 (${content.lines().size} 行)" else "新建 (${content.lines().size} 行)"
+                )
                 file.writeText(content, Charsets.UTF_8)
+                context.onFileMutated(snap)
                 val isProjectSource = file.absolutePath.replace('\\', '/').contains("/projects/")
                 return ToolOutput(
                     success = true,
@@ -537,10 +547,16 @@ object BuiltInCoreTools {
                         normalizedRepl +
                         normalizedOrig.substring(firstMatchIdx + normalizedTarget.length)
                 }
-                file.writeText(updated, Charsets.UTF_8)
                 val startLine = normalizedOrig.substring(0, firstMatchIdx).count { it == '\n' } + 1
                 val deltaLines = normalizedRepl.count { it == '\n' } - normalizedTarget.count { it == '\n' }
                 val deltaStr = if (deltaLines >= 0) "+$deltaLines" else "$deltaLines"
+                val snap = FileEditCheckpointStore.captureBeforeWrite(
+                    file = file,
+                    displayPath = rawRel,
+                    deltaSummary = "第 $startLine 行 ($deltaStr 行)"
+                )
+                file.writeText(updated, Charsets.UTF_8)
+                context.onFileMutated(snap)
                 return ToolOutput(
                     success = true,
                     text = "已精准修改 `$rawRel`（第 $startLine 行起，替换 $matchCount 处，行数变化 $deltaStr 行）"

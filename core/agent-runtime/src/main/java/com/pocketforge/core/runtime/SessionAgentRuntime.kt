@@ -124,6 +124,7 @@ class SessionAgentRuntime(
     private val askUserMutex = Mutex()
     private var pendingAskUserDeferred: CompletableDeferred<AskUserResponse>? = null
     private val activatedToolGroups = java.util.Collections.synchronizedSet(linkedSetOf<String>())
+    private val currentTurnFileEdits = java.util.Collections.synchronizedList(mutableListOf<FileEditRecord>())
     @Volatile
     var onAskUserRequested: ((AskUserRequest) -> Unit)? = null
 
@@ -928,6 +929,25 @@ class SessionAgentRuntime(
         pendingAskUserDeferred = null
     }
 
+    fun rollbackTurnFileEdits(messageId: String): String {
+        val targetMsg = _uiMessages.value.firstOrNull { it.id == messageId }
+            ?: return "未找到对应的消息记录。"
+        val pendingIds = targetMsg.modifiedFiles.filterNot { it.rolledBack }.map { it.snapshotId }
+        if (pendingIds.isEmpty()) return "该轮修改已全部撤回。"
+        val (restored, summary) = FileEditCheckpointStore.rollbackAll(pendingIds)
+        if (restored > 0) {
+            _uiMessages.update { list ->
+                list.map { m ->
+                    if (m.id == messageId) {
+                        m.copy(modifiedFiles = m.modifiedFiles.map { it.copy(rolledBack = true) })
+                    } else m
+                }
+            }
+            scope.launch { persistCheckpoint() }
+        }
+        return summary
+    }
+
     @Synchronized
     fun emergencyStop() {
         queuePaused = true
@@ -983,12 +1003,14 @@ class SessionAgentRuntime(
         val attachmentContext = attachments.filter { it.base64Data == null }
             .joinToString("\n") { "[附件文件: ${it.name} | MIME=${it.mimeType} | 本地路径=${it.localPath}]" }
 
+        currentTurnFileEdits.clear()
         _liveState.update {
             it.copy(
                 phase = LoopPhase.MEMORY_RECALL,
                 activeRole = SubAgentRole.LEAD_ORCHESTRATOR,
                 statusHeadline = "唤醒四层混合记忆与程序性技能...",
                 progressLog = emptyList(),
+                activeSubAgents = emptyList(),
                 currentIteration = 0,
                 startedAtMs = runStartMs,
                 activeToolNames = emptyList(),
@@ -1327,6 +1349,7 @@ class SessionAgentRuntime(
                             streamingAnswer = "",
                             streamingThinking = "",
                             progressLog = emptyList(),
+                            activeSubAgents = emptyList(),
                             planSteps = it.planSteps.map { step ->
                                 if (step.status == PlanStepStatus.FAILED || step.status == PlanStepStatus.BLOCKED) step
                                 else step.copy(status = PlanStepStatus.DONE)
@@ -1466,6 +1489,7 @@ class SessionAgentRuntime(
                 content = finalAnswer,
                 thinking = cumulativeThinking.toString().trim(),
                 toolTraces = collectedTraces,
+                modifiedFiles = synchronized(currentTurnFileEdits) { currentTurnFileEdits.toList() },
                 totalStepsExecuted = step,
                 elapsedMs = totalElapsed,
                 estimatedTokens = ((finalAnswer.length + cumulativeThinking.length) / 3).coerceAtLeast(180) + rawToolTokEst,
@@ -1493,8 +1517,17 @@ class SessionAgentRuntime(
                 succeeded = _liveState.value.phase != LoopPhase.FAILED,
                 toolsUsed = usedToolNames.toList()
             )
-            // Fire-and-forget memory indexing so slow cloud embedding never holds activeJob hostage
+            // Fire-and-forget memory indexing + background Auto-Skill Distillation on complex solved tasks
             scope.launch { runCatching { memoryEngine.recordEpisode(epRecord) } }
+            val hadRecovery = collectedTraces.any { !it.success }
+            if (epRecord.succeeded && (collectedTraces.size >= 4 || (hadRecovery && collectedTraces.size >= 2))) {
+                val promptSnap = currentTaskPrompt
+                val tracesSnap = collectedTraces.toList()
+                val answerSnap = finalAnswer
+                scope.launch(Dispatchers.IO) {
+                    distillSkillInBackground(promptSnap, tracesSnap, answerSnap, profile)
+                }
+            }
         } catch (_: CancellationException) {
             // Cancelled cleanly
         } catch (t: Throwable) {
@@ -1747,6 +1780,9 @@ class SessionAgentRuntime(
                     memoryEngine = memoryEngine,
                     onProgressLog = { msg ->
                         _liveState.update { it.copy(statusHeadline = "[${call.name}] $msg") }
+                    },
+                    onFileMutated = { record ->
+                        currentTurnFileEdits.add(record)
                     }
                 )
 
@@ -1807,10 +1843,19 @@ class SessionAgentRuntime(
             requireVision = (subRole == SubAgentRole.GUI_NAVIGATOR)
         ) ?: fallbackProfile
 
-        _liveState.update {
-            it.copy(
+        val subId = "sub_${UUID.randomUUID().toString().take(6)}"
+        val shortBrief = taskBrief.replace(Regex("\\s+"), " ").trim().take(28)
+        _liveState.update { st ->
+            st.copy(
                 activeRole = subRole,
-                statusHeadline = "子智能体 [${subRole.title} · ${routedProfile.shortBadge}] 闭环执行中..."
+                statusHeadline = "子智能体 [${subRole.title} · ${routedProfile.shortBadge}] 并行执行中...",
+                activeSubAgents = (st.activeSubAgents + SubAgentLiveStatus(
+                    id = subId,
+                    roleBadge = subRole.badge,
+                    taskTitle = shortBrief.ifBlank { subRole.title },
+                    status = "启动中",
+                    running = true
+                )).takeLast(6)
             )
         }
 
@@ -1865,6 +1910,13 @@ class SessionAgentRuntime(
                 toolCalls = turn.toolCalls
             )
             val batch = executeToolBatchParallel(subStep, subRole, turn.toolCalls, routedProfile)
+            _liveState.update { st ->
+                st.copy(
+                    activeSubAgents = st.activeSubAgents.map { sa ->
+                        if (sa.id == subId) sa.copy(status = "第 ${subStep} 步 · ${turn.toolCalls.firstOrNull()?.name ?: "推进中"}") else sa
+                    }
+                )
+            }
             for ((tc, trace, out) in batch) {
                 out.generatedFilePath?.let { p ->
                     val f = File(p)
@@ -1892,12 +1944,82 @@ class SessionAgentRuntime(
             }
         }
 
-        _liveState.update { it.copy(activeRole = SubAgentRole.LEAD_ORCHESTRATOR) }
+        _liveState.update { st ->
+            st.copy(
+                activeRole = SubAgentRole.LEAD_ORCHESTRATOR,
+                activeSubAgents = st.activeSubAgents.map { sa ->
+                    if (sa.id == subId) sa.copy(status = "已完成 (${subStep}步)", running = false) else sa
+                }
+            )
+        }
         return ToolOutput(
             success = true,
             text = "[Sub-Agent ${subRole.badge} (${routedProfile.shortBadge}) 闭环交付 (${subStep} 步)]\n${subFinal.ifBlank { "专项子任务已验证完成。" }}",
             generatedFilePath = lastSubGeneratedPath
         )
+    }
+
+    /**
+     * Background Auto-Skill Distillation:
+     * After a complex or error-recovered task succeeds, distills a concise reusable L3 Skill
+     * asynchronously so PocketForge gets smarter over time with zero user-facing latency.
+     */
+    private suspend fun distillSkillInBackground(
+        taskPrompt: String,
+        traces: List<ToolExecutionTrace>,
+        finalAnswer: String,
+        activeProfile: ModelProfile
+    ) {
+        val distillerProfile = catalogService?.resolveProfileForRole(
+            SubAgentRole.CONTEXT_COMPACTOR,
+            activeProfile
+        ) ?: activeProfile
+        val traceDigest = traces.take(12).joinToString("\n") { t ->
+            "- [${if (t.success) "OK" else "FAIL"}] ${t.toolName}(${t.argsSummary.take(60)}) -> ${t.outputPreview.take(90)}"
+        }
+        val res = withTimeoutOrNull(25_000L) {
+            runCatching {
+                llmClient.streamChatCompletion(
+                    profile = distillerProfile,
+                    messages = listOf(
+                        ChatMessagePayload(
+                            role = ChatRole.SYSTEM,
+                            content = "你是 PocketForge L3 程序性技能蒸馏器。判断以下刚解决的复杂任务是否包含值得复用的排查经验或标准工作流。如值得沉淀，仅输出严格 JSON（不要 Markdown 代码块）：{\"worth\":true,\"name\":\"简短技能名(6-16字)\",\"triggers\":[\"关键词1\",\"关键词2\"],\"steps\":[\"步骤1\",\"步骤2\",\"步骤3\"]}；如无复用价值输出 {\"worth\":false}。"
+                        ),
+                        ChatMessagePayload(
+                            role = ChatRole.USER,
+                            content = "【任务】${taskPrompt.take(300)}\n【执行轨迹】\n$traceDigest\n【结果】${finalAnswer.take(400)}"
+                        )
+                    ),
+                    tools = emptyList(),
+                    sessionId = "skill_distill_${System.currentTimeMillis() % 10000}",
+                    temperature = 0.1
+                ) {}
+            }.getOrNull()
+        }
+        val text = (res as? AppResult.Success)?.data?.assistantText?.trim().orEmpty()
+        val jsonStart = text.indexOf('{')
+        val jsonEnd = text.lastIndexOf('}')
+        if (jsonStart < 0 || jsonEnd <= jsonStart) return
+        val obj = runCatching { json.parseToJsonElement(text.substring(jsonStart, jsonEnd + 1)) as? JsonObject }.getOrNull() ?: return
+        if (obj["worth"]?.jsonPrimitive?.booleanOrNull != true) return
+        val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val triggers = (obj["triggers"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf { s -> s.isNotBlank() } }.orEmpty()
+        val steps = (obj["steps"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf { s -> s.isNotBlank() } }.orEmpty()
+        if (name.length >= 4 && steps.isNotEmpty()) {
+            runCatching {
+                val slug = "auto_${System.currentTimeMillis() % 1_000_000}"
+                memoryEngine.saveProceduralSkill(
+                    com.pocketforge.core.memory.ProceduralSkill(
+                        id = slug,
+                        name = name,
+                        description = "任务实战自动蒸馏经验（共 ${traces.size} 步验证）",
+                        triggers = triggers.ifEmpty { listOf(name) },
+                        markdownBody = steps.mapIndexed { idx, s -> "${idx + 1}. $s" }.joinToString("\n")
+                    )
+                )
+            }
+        }
     }
 
     private fun registerOrchestrationTools() {

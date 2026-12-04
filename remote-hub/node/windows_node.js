@@ -947,6 +947,134 @@ Add-Type -AssemblyName System.Windows.Forms
     return { success: res.ok, output: out || (res.ok ? "OK" : res.err) };
   }
 
+  if (action === "file_read") {
+    const filePath = String(params.path || "").trim();
+    if (!filePath) return { success: false, output: "Missing path" };
+    try {
+      const resolved = path.resolve(filePath);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+        return { success: false, output: `File not found: ${resolved}` };
+      }
+      const lines = fs.readFileSync(resolved, "utf8").split(/\r?\n/);
+      const start = Math.max(1, Number(params.start_line || 1));
+      const end = Math.min(lines.length, Number(params.end_line || (start + 199)));
+      const slice = [];
+      for (let i = start; i <= end; i++) {
+        slice.push(`${i} | ${lines[i - 1]}`);
+      }
+      const header = `[${resolved}] lines ${start}-${end} of ${lines.length}\n`;
+      return { success: true, output: (header + slice.join("\n")).slice(0, 24000) };
+    } catch (e) {
+      return { success: false, output: `file_read error: ${e.message}` };
+    }
+  }
+
+  if (action === "file_edit") {
+    const filePath = String(params.path || "").trim();
+    const target = String(params.target ?? "");
+    const replacement = String(params.replacement ?? "");
+    const replaceAll = Boolean(params.replace_all);
+    if (!filePath || !target) return { success: false, output: "Missing path or target" };
+    try {
+      const resolved = path.resolve(filePath);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+        return { success: false, output: `File not found: ${resolved}` };
+      }
+      const raw = fs.readFileSync(resolved, "utf8");
+      const usesCrlf = raw.includes("\r\n");
+      const normRaw = raw.replace(/\r\n/g, "\n");
+      const normTarget = target.replace(/\r\n/g, "\n");
+      const normRepl = replacement.replace(/\r\n/g, "\n");
+      let count = 0;
+      let idx = 0;
+      let firstIdx = -1;
+      while (true) {
+        const pos = normRaw.indexOf(normTarget, idx);
+        if (pos < 0) break;
+        if (firstIdx < 0) firstIdx = pos;
+        count++;
+        idx = pos + normTarget.length;
+      }
+      if (count === 0) {
+        return { success: false, output: `Target not found in ${resolved}. Use remote_file_read first to inspect exact lines.` };
+      }
+      if (count > 1 && !replaceAll) {
+        return { success: false, output: `Target matched ${count} times in ${resolved}. Provide more context lines or pass replace_all=true.` };
+      }
+      let next = replaceAll
+        ? normRaw.split(normTarget).join(normRepl)
+        : normRaw.slice(0, firstIdx) + normRepl + normRaw.slice(firstIdx + normTarget.length);
+      if (usesCrlf) next = next.replace(/\n/g, "\r\n");
+      fs.writeFileSync(resolved, next, "utf8");
+      const startLine = normRaw.slice(0, firstIdx).split("\n").length;
+      const delta = normRepl.split("\n").length - normTarget.split("\n").length;
+      return { success: true, output: `Edited ${resolved} (line ${startLine}, ${count} match(es), ${delta >= 0 ? "+" : ""}${delta} lines)` };
+    } catch (e) {
+      return { success: false, output: `file_edit error: ${e.message}` };
+    }
+  }
+
+  if (action === "grep_search") {
+    const rootPath = String(params.path || ".").trim();
+    const query = String(params.query || "");
+    const useRegex = Boolean(params.regex);
+    const maxResults = Math.max(1, Math.min(100, Number(params.max_results || 40)));
+    if (!query) return { success: false, output: "Missing query" };
+    try {
+      const resolvedRoot = path.resolve(rootPath);
+      if (!fs.existsSync(resolvedRoot)) return { success: false, output: `Path not found: ${resolvedRoot}` };
+      const re = useRegex ? new RegExp(query, "i") : null;
+      const qLow = query.toLowerCase();
+      const skipDirs = new Set([".git", "node_modules", "build", ".gradle", "bin", "dist", "out", ".idea"]);
+      const binExts = new Set([".png", ".jpg", ".jpeg", ".webp", ".apk", ".jar", ".so", ".dll", ".exe", ".zip", ".pdf", ".mp4", ".mp3"]);
+      const hits = [];
+      const walk = (dir) => {
+        if (hits.length >= maxResults) return;
+        let entries;
+        try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+        for (const ent of entries) {
+          if (hits.length >= maxResults) return;
+          const full = path.join(dir, ent.name);
+          if (ent.isDirectory()) {
+            if (!skipDirs.has(ent.name)) walk(full);
+          } else if (ent.isFile()) {
+            const ext = path.extname(ent.name).toLowerCase();
+            if (binExts.has(ext)) continue;
+            try {
+              const st = fs.statSync(full);
+              if (st.size > 1500000) continue;
+              const lines = fs.readFileSync(full, "utf8").split(/\r?\n/);
+              const rel = path.relative(resolvedRoot, full).replace(/\\/g, "/");
+              for (let i = 0; i < lines.length; i++) {
+                const l = lines[i];
+                const ok = re ? re.test(l) : l.toLowerCase().includes(qLow);
+                if (ok) {
+                  hits.push(`${rel}:${i + 1} | ${l.trim().slice(0, 160)}`);
+                  if (hits.length >= maxResults) break;
+                }
+              }
+            } catch {}
+          }
+        }
+      };
+      if (fs.statSync(resolvedRoot).isFile()) {
+        const lines = fs.readFileSync(resolvedRoot, "utf8").split(/\r?\n/);
+        for (let i = 0; i < lines.length && hits.length < maxResults; i++) {
+          const l = lines[i];
+          if (re ? re.test(l) : l.toLowerCase().includes(qLow)) {
+            hits.push(`${path.basename(resolvedRoot)}:${i + 1} | ${l.trim().slice(0, 160)}`);
+          }
+        }
+      } else {
+        walk(resolvedRoot);
+      }
+      if (hits.length === 0) return { success: true, output: `No matches for '${query}' under ${resolvedRoot}` };
+      return { success: true, output: `Found ${hits.length} match(es):\n` + hits.join("\n") };
+    } catch (e) {
+      return { success: false, output: `grep_search error: ${e.message}` };
+    }
+  }
+
   return { success: false, output: `Unsupported action: ${action}` };
 }
 

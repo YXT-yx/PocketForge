@@ -80,4 +80,26 @@ class EnginePerformanceOptimizationsTest {
         ContextAutoCompactor.stripStaleInjectedContext(history, keepLatestUserTurns = 0)
         assertFalse(history[0].content.contains("<DEFERRED_TOOL_GROUPS>"))
     }
+
+    @Test
+    fun fileEditCheckpointStoreRestoresPreviousContentAndDeletesNewFiles() {
+        val dir = java.nio.file.Files.createTempDirectory("pf_ckpt_test").toFile()
+        try {
+            val existing = java.io.File(dir, "demo.txt")
+            existing.writeText("hello v1", Charsets.UTF_8)
+            val snap1 = FileEditCheckpointStore.captureBeforeWrite(existing, "demo.txt", "第 1 行 (+0 行)")
+            existing.writeText("hello v2", Charsets.UTF_8)
+
+            val created = java.io.File(dir, "new_file.txt")
+            val snap2 = FileEditCheckpointStore.captureBeforeWrite(created, "new_file.txt", "新建 (1 行)")
+            created.writeText("brand new", Charsets.UTF_8)
+
+            val (count, _) = FileEditCheckpointStore.rollbackAll(listOf(snap1.snapshotId, snap2.snapshotId))
+            assertEquals(2, count)
+            assertEquals("hello v1", existing.readText(Charsets.UTF_8))
+            assertFalse(created.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

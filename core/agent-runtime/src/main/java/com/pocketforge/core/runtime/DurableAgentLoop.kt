@@ -392,6 +392,9 @@ class DurableAgentLoop(
         activeRuntime()?.resolveAskUser(response)
     }
 
+    fun rollbackTurnFileEdits(messageId: String): String =
+        activeRuntime()?.rollbackTurnFileEdits(messageId) ?: "当前无活跃会话"
+
     fun removePendingPrompt(id: String) = activeRuntime()?.removePendingPrompt(id)
 
     fun runPendingPromptNow(id: String) = activeRuntime()?.runPendingPromptNow(id) ?: false

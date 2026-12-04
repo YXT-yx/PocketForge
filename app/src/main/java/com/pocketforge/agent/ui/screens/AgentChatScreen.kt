@@ -417,6 +417,7 @@ fun AgentChatScreen(
                                 planSteps = loopState.planSteps,
                                 recentTraces = loopState.recentTraces,
                                 progressLog = loopState.progressLog,
+                                activeSubAgents = loopState.activeSubAgents,
                                 streamingThinking = loopState.streamingThinking,
                                 streamingAnswer = loopState.streamingAnswer,
                                 virtualBitmap = phantomFrame,
@@ -1129,6 +1130,7 @@ private fun MuseLiveStreamingTurn(
     planSteps: List<TaskPlanStep>,
     recentTraces: List<ToolExecutionTrace>,
     progressLog: List<String>,
+    activeSubAgents: List<com.pocketforge.core.runtime.SubAgentLiveStatus>,
     streamingThinking: String,
     streamingAnswer: String,
     virtualBitmap: android.graphics.Bitmap?,
@@ -1335,6 +1337,46 @@ private fun MuseLiveStreamingTurn(
             }
         }
 
+        // Parallel Sub-Agent Live Status Badges (Researcher / Coder / Verifier fan-out)
+        if (activeSubAgents.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                activeSubAgents.forEach { sa ->
+                    Surface(
+                        color = if (sa.running) V5Tokens.Colors.BrandSoft else V5Tokens.Colors.S2,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(
+                            0.8.dp,
+                            if (sa.running) V5Tokens.Colors.BrandBorder else V5Tokens.Colors.CardBorder
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            V5PulseDot(
+                                color = if (sa.running) V5Tokens.Colors.Brand else V5Tokens.Colors.Success,
+                                size = 6.dp,
+                                pulsing = sa.running
+                            )
+                            Text(
+                                text = "${sa.roleBadge} · ${sa.status}",
+                                color = V5Tokens.Colors.TextPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Live Stage Narration Feed (transparent intermediate updates between tool steps!)
         if (progressLog.isNotEmpty()) {
             Surface(
@@ -1399,9 +1441,71 @@ private fun MuseGenerativeUiWidgets(
         msg.toolTraces.any { it.toolName.contains("git", ignoreCase = true) }
     }
 
-    if (generatedFiles.isEmpty() && !hasGitActivity && msg.toolTraces.size < 2) return
+    if (generatedFiles.isEmpty() && msg.modifiedFiles.isEmpty() && !hasGitActivity && msg.toolTraces.size < 2) return
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+        // 0. File Edit Checkpoint & 1-Tap Rollback Card
+        if (msg.modifiedFiles.isNotEmpty()) {
+            val allRolledBack = msg.modifiedFiles.all { it.rolledBack }
+            Surface(
+                color = V5Tokens.Colors.S1,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(0.8.dp, V5Tokens.Colors.CardBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "本轮文件修改 (${msg.modifiedFiles.size} 处快照)",
+                            color = V5Tokens.Colors.TextPrimary,
+                            fontSize = V5Tokens.TypeSize.caption,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (allRolledBack) {
+                            Text(
+                                text = "已撤回",
+                                color = V5Tokens.Colors.TextMuted,
+                                fontSize = 11.sp
+                            )
+                        } else {
+                            Surface(
+                                color = V5Tokens.Colors.WarningSoft,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.v5Pressable(hapticOnTap = true) {
+                                    vm.rollbackTurnFileEdits(msg.id)
+                                }
+                            ) {
+                                Text(
+                                    text = "一键撤回修改",
+                                    color = V5Tokens.Colors.Warning,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                    msg.modifiedFiles.take(5).forEach { rec ->
+                        Text(
+                            text = "• ${rec.displayPath}  ${rec.deltaSummary}",
+                            color = if (rec.rolledBack) V5Tokens.Colors.TextMuted else V5Tokens.Colors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
         // 1. Rich Deliverable Micro-Apps (APK / Images / Video / Docs)
         generatedFiles.forEach { file ->
             val cat = MediaExportShareHelper.classifyFile(file)
