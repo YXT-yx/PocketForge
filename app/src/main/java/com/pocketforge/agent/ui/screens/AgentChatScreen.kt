@@ -416,6 +416,7 @@ fun AgentChatScreen(
                                 activeTools = loopState.activeToolNames,
                                 planSteps = loopState.planSteps,
                                 recentTraces = loopState.recentTraces,
+                                progressLog = loopState.progressLog,
                                 streamingThinking = loopState.streamingThinking,
                                 streamingAnswer = loopState.streamingAnswer,
                                 virtualBitmap = phantomFrame,
@@ -1127,6 +1128,7 @@ private fun MuseLiveStreamingTurn(
     activeTools: List<String>,
     planSteps: List<TaskPlanStep>,
     recentTraces: List<ToolExecutionTrace>,
+    progressLog: List<String>,
     streamingThinking: String,
     streamingAnswer: String,
     virtualBitmap: android.graphics.Bitmap?,
@@ -1328,6 +1330,32 @@ private fun MuseLiveStreamingTurn(
                             )
                             Icon(Icons.Rounded.ChevronRight, null, tint = V5Tokens.Colors.TextMuted, modifier = Modifier.size(15.dp))
                         }
+                    }
+                }
+            }
+        }
+
+        // Live Stage Narration Feed (transparent intermediate updates between tool steps!)
+        if (progressLog.isNotEmpty()) {
+            Surface(
+                color = V5Tokens.Colors.S2.copy(alpha = 0.7f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    progressLog.takeLast(4).forEachIndexed { idx, note ->
+                        val isLatest = idx == progressLog.takeLast(4).lastIndex
+                        Text(
+                            text = "• $note",
+                            color = if (isLatest) V5Tokens.Colors.TextPrimary else V5Tokens.Colors.TextSecondary,
+                            fontSize = V5Tokens.TypeSize.micro,
+                            fontWeight = if (isLatest) FontWeight.Medium else FontWeight.Normal,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }

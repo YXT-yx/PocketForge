@@ -182,6 +182,7 @@ data class LiveLoopState(
     val compactionCount: Int = 0,
     val streamingThinking: String = "",
     val streamingAnswer: String = "",
+    val progressLog: List<String> = emptyList(),
     val planSteps: List<TaskPlanStep> = emptyList(),
     val planSeededForRun: Boolean = false,
     val recentTraces: List<ToolExecutionTrace> = emptyList(),

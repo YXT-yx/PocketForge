@@ -200,6 +200,8 @@ object ToolGroupRouter {
         "workspace_list_files",
         "workspace_read_file",
         "workspace_write_file",
+        "workspace_edit_file",
+        "workspace_grep_search",
         "core_memory_upsert",
         "memory_hybrid_search",
         "memory_store_fact",
@@ -216,6 +218,7 @@ object ToolGroupRouter {
         "web_extract_clean_markdown",
         "workspace_list_files",
         "workspace_read_file",
+        "workspace_grep_search",
         "artifact_read_range",
         "artifact_grep",
         "memory_hybrid_search",
@@ -477,6 +480,150 @@ object BuiltInCoreTools {
             }
         },
         object : AgentTool {
+            override val name = "workspace_edit_file"
+            override val category = "Workspace"
+            override val description = "对已有代码或文本文件执行精准局部替换（无需重写整个文件）。target 必须与文件原文完全匹配（含缩进）；如果文件中出现多次请提供更多上下文行。"
+            override val riskLevel = RiskLevel.MODERATE
+            override val parametersSchema = buildToolSchema {
+                stringParam("path", "相对工作区路径，如 projects/DemoApp/src/MainActivity.java", required = true)
+                stringParam("target", "待替换的原始精确文本块（含缩进与换行）", required = true)
+                stringParam("replacement", "替换后的新文本块（留空表示删除 target）", required = true)
+                booleanParam("replace_all", "是否替换全部匹配项，默认 false（仅唯一匹配时替换以防误伤）")
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val rawRel = args.reqString("path").trim()
+                val file = resolveExistingWorkspaceFile(rawRel, context)
+                if (!file.exists() || !file.isFile) {
+                    return ToolOutput(false, "编辑失败：文件不存在 ($rawRel)。如需新建文件请使用 workspace_write_file。")
+                }
+                val target = (args["target"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val replacement = (args["replacement"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val replaceAll = args.optBoolean("replace_all", false)
+                if (target.isEmpty()) {
+                    return ToolOutput(false, "编辑失败：target 不能为空。")
+                }
+                val original = file.readText(Charsets.UTF_8)
+                val normalizedOrig = original.replace("\r\n", "\n")
+                val normalizedTarget = target.replace("\r\n", "\n")
+                val normalizedRepl = replacement.replace("\r\n", "\n")
+
+                var matchCount = 0
+                var searchFrom = 0
+                var firstMatchIdx = -1
+                while (true) {
+                    val idx = normalizedOrig.indexOf(normalizedTarget, searchFrom)
+                    if (idx < 0) break
+                    if (firstMatchIdx < 0) firstMatchIdx = idx
+                    matchCount++
+                    searchFrom = idx + normalizedTarget.length
+                }
+                if (matchCount == 0) {
+                    return ToolOutput(
+                        false,
+                        "编辑失败：在 `$rawRel` 中未找到完全匹配的 target 块。请先用 workspace_read_file 核对精确行内容与缩进后再修改。"
+                    )
+                }
+                if (matchCount > 1 && !replaceAll) {
+                    return ToolOutput(
+                        false,
+                        "编辑失败：target 在 `$rawRel` 中出现了 $matchCount 次。请补充前后 1-2 行上下文使其唯一，或显式传 replace_all=true。"
+                    )
+                }
+                val updated = if (replaceAll) {
+                    normalizedOrig.replace(normalizedTarget, normalizedRepl)
+                } else {
+                    normalizedOrig.substring(0, firstMatchIdx) +
+                        normalizedRepl +
+                        normalizedOrig.substring(firstMatchIdx + normalizedTarget.length)
+                }
+                file.writeText(updated, Charsets.UTF_8)
+                val startLine = normalizedOrig.substring(0, firstMatchIdx).count { it == '\n' } + 1
+                val deltaLines = normalizedRepl.count { it == '\n' } - normalizedTarget.count { it == '\n' }
+                val deltaStr = if (deltaLines >= 0) "+$deltaLines" else "$deltaLines"
+                return ToolOutput(
+                    success = true,
+                    text = "已精准修改 `$rawRel`（第 $startLine 行起，替换 $matchCount 处，行数变化 $deltaStr 行）"
+                )
+            }
+        },
+        object : AgentTool {
+            override val name = "workspace_grep_search"
+            override val category = "Workspace"
+            override val description = "跨文件极速搜索工作区内的代码符号、报错关键字或正则模式，直接返回 `文件路径:行号 | 内容`，适合先定位再局部阅读。"
+            override val riskLevel = RiskLevel.SAFE
+            override val parametersSchema = buildToolSchema {
+                stringParam("query", "要搜索的关键字或正则表达式", required = true)
+                stringParam("path_prefix", "可选：限定搜索子目录，如 projects/DemoApp", required = false)
+                intParam("max_results", "最大返回条数，默认 40（上限 100）")
+                booleanParam("regex", "是否按正则匹配，默认 false（大小写不敏感子串搜索）")
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val query = args.reqString("query")
+                if (query.isEmpty()) return ToolOutput(false, "搜索失败：query 不能为空。")
+                val prefix = args.optString("path_prefix", "").trim()
+                val maxResults = args.optInt("max_results", 40).coerceIn(1, 100)
+                val useRegex = args.optBoolean("regex", false)
+                val compiledRegex = if (useRegex) {
+                    runCatching { Regex(query, RegexOption.IGNORE_CASE) }.getOrElse {
+                        return ToolOutput(false, "正则表达式无效：${it.message}")
+                    }
+                } else null
+
+                val rootDir = if (prefix.isNotEmpty()) {
+                    context.workspace.resolveSafePath(prefix)
+                } else {
+                    context.workspace.rootDir
+                }
+                if (!rootDir.exists()) return ToolOutput(false, "搜索目录不存在：$prefix")
+
+                val skipDirs = setOf(".git", "build", "node_modules", ".gradle", "bin", "artifacts")
+                val binaryExts = setOf("png", "jpg", "jpeg", "webp", "apk", "jar", "dex", "so", "zip", "pdf", "pptx", "docx", "mp3", "mp4")
+                val hits = mutableListOf<String>()
+                val baseAbs = context.workspace.rootDir.absolutePath.replace('\\', '/').trimEnd('/')
+
+                fun walk(dir: File) {
+                    if (hits.size >= maxResults) return
+                    val children = dir.listFiles() ?: return
+                    for (f in children.sortedBy { it.name }) {
+                        if (hits.size >= maxResults) return
+                        if (f.isDirectory) {
+                            if (f.name in skipDirs) continue
+                            walk(f)
+                        } else if (f.isFile && f.length() <= 1_500_000L) {
+                            val ext = f.extension.lowercase()
+                            if (ext in binaryExts) continue
+                            val relPath = f.absolutePath.replace('\\', '/').removePrefix("$baseAbs/")
+                            runCatching {
+                                f.useLines(Charsets.UTF_8) { seq ->
+                                    var lineNo = 0
+                                    for (line in seq) {
+                                        lineNo++
+                                        val matched = if (compiledRegex != null) {
+                                            compiledRegex.containsMatchIn(line)
+                                        } else {
+                                            line.contains(query, ignoreCase = true)
+                                        }
+                                        if (matched) {
+                                            hits += "$relPath:$lineNo | ${line.trim().take(160)}"
+                                            if (hits.size >= maxResults) break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                walk(rootDir)
+                if (hits.isEmpty()) {
+                    return ToolOutput(true, "未在 `${prefix.ifEmpty { "工作区" }}` 中搜到匹配 `$query` 的内容。")
+                }
+                val suffix = if (hits.size >= maxResults) "\n...（已达上限 $maxResults 条，可缩小 path_prefix 或关键词）" else ""
+                return ToolOutput(true, "共命中 ${hits.size} 处：\n" + hits.joinToString("\n") + suffix)
+            }
+        },
+        object : AgentTool {
             override val name = "ask_user_question"
             override val category = "Interaction"
             override val description = "在执行中途遇到关键需求歧义、互斥架构方案或缺少用户偏好时，弹出移动端交互式选择卡片向用户确认（支持单选、多选、推荐项与自定义补充）。提交后任务无缝续跑。简单细节或可自查事项请勿打扰用户。"
@@ -571,4 +718,14 @@ object BuiltInCoreTools {
             }
         }
     )
+
+    private fun resolveExistingWorkspaceFile(rawRel: String, context: ToolExecutionContext): File {
+        val direct = context.workspace.resolveSafePath(rawRel)
+        if (direct.exists()) return direct
+        if (!File(rawRel).isAbsolute) {
+            val inSession = File(context.workspace.sessionDeliverablesDir(context.sessionId), rawRel.removePrefix("./"))
+            if (inSession.exists()) return inSession
+        }
+        return direct
+    }
 }
