@@ -1490,6 +1490,7 @@ class SessionAgentRuntime(
                 thinking = cumulativeThinking.toString().trim(),
                 toolTraces = collectedTraces,
                 modifiedFiles = synchronized(currentTurnFileEdits) { currentTurnFileEdits.toList() },
+                subAgentSnapshots = _liveState.value.activeSubAgents,
                 totalStepsExecuted = step,
                 elapsedMs = totalElapsed,
                 estimatedTokens = ((finalAnswer.length + cumulativeThinking.length) / 3).coerceAtLeast(180) + rawToolTokEst,
@@ -1844,7 +1845,8 @@ class SessionAgentRuntime(
         ) ?: fallbackProfile
 
         val subId = "sub_${UUID.randomUUID().toString().take(6)}"
-        val shortBrief = taskBrief.replace(Regex("\\s+"), " ").trim().take(28)
+        val subStartMs = System.currentTimeMillis()
+        val shortBrief = taskBrief.replace(Regex("\\s+"), " ").trim().take(48)
         _liveState.update { st ->
             st.copy(
                 activeRole = subRole,
@@ -1853,8 +1855,10 @@ class SessionAgentRuntime(
                     id = subId,
                     roleBadge = subRole.badge,
                     taskTitle = shortBrief.ifBlank { subRole.title },
-                    status = "启动中",
-                    running = true
+                    status = "思考中",
+                    running = true,
+                    modelBadge = routedProfile.shortBadge,
+                    startedAtMs = subStartMs
                 )).takeLast(6)
             )
         }
@@ -1874,6 +1878,7 @@ class SessionAgentRuntime(
         val subSchemas = toolRegistry.schemasForRole(subRole).filter { it.name != "delegate_subagent" }
         var subFinal = ""
         var subStep = 0
+        var subFailed = false
         var lastSubGeneratedPath: String? = null
 
         while (currentCoroutineContext().isActive) {
@@ -1892,10 +1897,22 @@ class SessionAgentRuntime(
                 sessionId = "${_liveState.value.sessionId}_${subRole.name.lowercase()}"
             ) { ev ->
                 if (ev is LlmStreamEvent.ThinkingDelta) {
-                    _liveState.update { s -> s.copy(streamingThinking = (s.streamingThinking + ev.delta).takeLast(2000)) }
+                    _liveState.update { s ->
+                        s.copy(
+                            activeSubAgents = s.activeSubAgents.map { sa ->
+                                if (sa.id == subId) {
+                                    sa.copy(
+                                        thinkingText = (sa.thinkingText + ev.delta).takeLast(3000),
+                                        durationMs = System.currentTimeMillis() - subStartMs
+                                    )
+                                } else sa
+                            }
+                        )
+                    }
                 }
             }
             if (res is AppResult.Error) {
+                subFailed = true
                 subFinal = "子智能体 [${subRole.title}] 网络异常: ${res.message}"
                 break
             }
@@ -1910,10 +1927,17 @@ class SessionAgentRuntime(
                 toolCalls = turn.toolCalls
             )
             val batch = executeToolBatchParallel(subStep, subRole, turn.toolCalls, routedProfile)
+            val calledNames = turn.toolCalls.map { it.name }
             _liveState.update { st ->
                 st.copy(
                     activeSubAgents = st.activeSubAgents.map { sa ->
-                        if (sa.id == subId) sa.copy(status = "第 ${subStep} 步 · ${turn.toolCalls.firstOrNull()?.name ?: "推进中"}") else sa
+                        if (sa.id == subId) {
+                            sa.copy(
+                                status = "第 ${subStep} 步 · ${calledNames.firstOrNull() ?: "推进中"}",
+                                toolCalls = (sa.toolCalls + calledNames).takeLast(16),
+                                durationMs = System.currentTimeMillis() - subStartMs
+                            )
+                        } else sa
                     }
                 )
             }
@@ -1944,11 +1968,19 @@ class SessionAgentRuntime(
             }
         }
 
+        val subElapsed = (System.currentTimeMillis() - subStartMs).coerceAtLeast(1L)
         _liveState.update { st ->
             st.copy(
                 activeRole = SubAgentRole.LEAD_ORCHESTRATOR,
                 activeSubAgents = st.activeSubAgents.map { sa ->
-                    if (sa.id == subId) sa.copy(status = "已完成 (${subStep}步)", running = false) else sa
+                    if (sa.id == subId) {
+                        sa.copy(
+                            status = if (subFailed) "异常中断" else "已交付 (${subStep}步)",
+                            running = false,
+                            failed = subFailed,
+                            durationMs = subElapsed
+                        )
+                    } else sa
                 }
             )
         }

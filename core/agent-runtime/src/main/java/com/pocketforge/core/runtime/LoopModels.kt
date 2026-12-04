@@ -112,7 +112,13 @@ data class SubAgentLiveStatus(
     val roleBadge: String,
     val taskTitle: String,
     val status: String,
-    val running: Boolean = true
+    val running: Boolean = true,
+    val failed: Boolean = false,
+    val modelBadge: String = "",
+    val thinkingText: String = "",
+    val toolCalls: List<String> = emptyList(),
+    val startedAtMs: Long = System.currentTimeMillis(),
+    val durationMs: Long = 0L
 )
 
 @Serializable
@@ -126,6 +132,7 @@ data class AgentUiMessage(
     val attachments: List<AttachmentItem> = emptyList(),
     val toolTraces: List<ToolExecutionTrace> = emptyList(),
     val modifiedFiles: List<FileEditRecord> = emptyList(),
+    val subAgentSnapshots: List<SubAgentLiveStatus> = emptyList(),
     val totalStepsExecuted: Int = 0,
     val elapsedMs: Long = 0L,
     val estimatedTokens: Int = ((content.length + thinking.length) / 3).coerceAtLeast(80),

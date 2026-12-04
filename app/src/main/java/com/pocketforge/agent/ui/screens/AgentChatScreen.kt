@@ -1337,44 +1337,9 @@ private fun MuseLiveStreamingTurn(
             }
         }
 
-        // Parallel Sub-Agent Live Status Badges (Researcher / Coder / Verifier fan-out)
+        // Swarm Deck: Industry-Leading Parallel Sub-Agent Collaboration Card (isolated thinking per agent!)
         if (activeSubAgents.isNotEmpty()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                activeSubAgents.forEach { sa ->
-                    Surface(
-                        color = if (sa.running) V5Tokens.Colors.BrandSoft else V5Tokens.Colors.S2,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(
-                            0.8.dp,
-                            if (sa.running) V5Tokens.Colors.BrandBorder else V5Tokens.Colors.CardBorder
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            V5PulseDot(
-                                color = if (sa.running) V5Tokens.Colors.Brand else V5Tokens.Colors.Success,
-                                size = 6.dp,
-                                pulsing = sa.running
-                            )
-                            Text(
-                                text = "${sa.roleBadge} · ${sa.status}",
-                                color = V5Tokens.Colors.TextPrimary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                }
-            }
+            MuseSwarmDeckCard(subAgents = activeSubAgents, isLive = true)
         }
 
         // Live Stage Narration Feed (transparent intermediate updates between tool steps!)
@@ -1419,6 +1384,224 @@ private fun MuseLiveStreamingTurn(
 }
 
 /**
+ * Industry-Leading Mobile "Swarm Deck" — Parallel Multi-Agent Collaboration Card.
+ * Displays each concurrent sub-agent in its own swimlane card with independent model badge,
+ * live elapsed timer, isolated 1-line thinking preview, and a tap-to-inspect drawer for its
+ * dedicated thinking stream and tool call history.
+ */
+@Composable
+private fun MuseSwarmDeckCard(
+    subAgents: List<com.pocketforge.core.runtime.SubAgentLiveStatus>,
+    isLive: Boolean
+) {
+    var selectedAgentId by remember(subAgents.firstOrNull()?.id) {
+        mutableStateOf<String?>(if (isLive && subAgents.size == 1) subAgents.first().id else null)
+    }
+    val runningCount = subAgents.count { it.running }
+    val doneCount = subAgents.count { !it.running && !it.failed }
+
+    Surface(
+        color = V5Tokens.Colors.S1,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(
+            0.9.dp,
+            if (isLive && runningCount > 0) V5Tokens.Colors.BrandBorder else V5Tokens.Colors.CardBorder
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(animationSpec = V5Motion.standardSpring())
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    V5PulseDot(
+                        color = if (runningCount > 0) V5Tokens.Colors.Brand else V5Tokens.Colors.Success,
+                        size = 7.dp,
+                        pulsing = runningCount > 0
+                    )
+                    Text(
+                        text = if (runningCount > 0) "多智能体并行协作" else "多智能体协作回溯",
+                        color = V5Tokens.Colors.TextPrimary,
+                        fontSize = V5Tokens.TypeSize.caption,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Text(
+                    text = if (runningCount > 0) "$runningCount 运行中 · $doneCount 已完成" else "共 ${subAgents.size} 位专家",
+                    color = V5Tokens.Colors.TextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+
+            // Horizontal Swimlane Cards (1-hand tappable)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                subAgents.forEach { sa ->
+                    val isSelected = selectedAgentId == sa.id
+                    val accent = when {
+                        sa.failed -> V5Tokens.Colors.Danger
+                        sa.running -> V5Tokens.Colors.Brand
+                        else -> V5Tokens.Colors.Success
+                    }
+                    val lastThought = sa.thinkingText.lines().lastOrNull { it.isNotBlank() }.orEmpty().trim()
+                    val elapsedSec = if (sa.durationMs > 0L) {
+                        String.format("%.1fs", sa.durationMs / 1000.0)
+                    } else if (sa.running) {
+                        String.format("%.1fs", ((System.currentTimeMillis() - sa.startedAtMs).coerceAtLeast(100L)) / 1000.0)
+                    } else ""
+
+                    Surface(
+                        color = if (isSelected) V5Tokens.Colors.BrandSoft else V5Tokens.Colors.S2,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(
+                            width = if (isSelected) 1.3.dp else 0.8.dp,
+                            color = if (isSelected) accent else V5Tokens.Colors.CardBorder
+                        ),
+                        modifier = Modifier
+                            .widthIn(min = 156.dp, max = 215.dp)
+                            .v5Pressable(hapticOnTap = true) {
+                                selectedAgentId = if (isSelected) null else sa.id
+                            }
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    V5PulseDot(color = accent, size = 6.dp, pulsing = sa.running)
+                                    Text(
+                                        text = sa.roleBadge,
+                                        color = V5Tokens.Colors.TextPrimary,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1
+                                    )
+                                }
+                                if (sa.modelBadge.isNotBlank()) {
+                                    Surface(
+                                        color = V5Tokens.Colors.S1,
+                                        shape = RoundedCornerShape(999.dp)
+                                    ) {
+                                        Text(
+                                            text = sa.modelBadge,
+                                            color = V5Tokens.Colors.TextSecondary,
+                                            fontSize = 9.5.sp,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = if (elapsedSec.isNotBlank()) "${sa.status} · $elapsedSec" else sa.status,
+                                color = accent,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = lastThought.ifBlank { sa.taskTitle },
+                                color = V5Tokens.Colors.TextMuted,
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Dedicated Isolated Inspector Drawer for the selected sub-agent
+            val selectedAgent = subAgents.firstOrNull { it.id == selectedAgentId }
+            if (selectedAgent != null) {
+                Surface(
+                    color = V5Tokens.Colors.S2,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "任务简报：${selectedAgent.taskTitle}",
+                            color = V5Tokens.Colors.TextPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (selectedAgent.toolCalls.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                selectedAgent.toolCalls.distinct().take(8).forEach { toolName ->
+                                    Surface(
+                                        color = V5Tokens.Colors.S1,
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Text(
+                                            text = toolName,
+                                            color = V5Tokens.Colors.TextSecondary,
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (selectedAgent.thinkingText.isNotBlank()) {
+                            Text(
+                                text = selectedAgent.thinkingText.takeLast(900),
+                                color = V5Tokens.Colors.TextSecondary,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                maxLines = 8,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        } else {
+                            Text(
+                                text = if (selectedAgent.running) "正在独立推理与调用工具..." else "该子智能体已完成交付（无额外思考文本）。",
+                                color = V5Tokens.Colors.TextMuted,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
  * Inline Generative UI Micro-Widgets:
  * Dynamically assembles interactive APK Build Cards, Git Diff Cards, Editorial Document/Media Cards,
  * and a "Pin as a Space" action right inside the chat flow!
@@ -1441,9 +1624,47 @@ private fun MuseGenerativeUiWidgets(
         msg.toolTraces.any { it.toolName.contains("git", ignoreCase = true) }
     }
 
-    if (generatedFiles.isEmpty() && msg.modifiedFiles.isEmpty() && !hasGitActivity && msg.toolTraces.size < 2) return
+    if (generatedFiles.isEmpty() && msg.modifiedFiles.isEmpty() && msg.subAgentSnapshots.isEmpty() && !hasGitActivity && msg.toolTraces.size < 2) return
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+        // -1. Completed Swarm Deck Collapsible Strip (review each sub-agent's independent thinking)
+        if (msg.subAgentSnapshots.isNotEmpty()) {
+            var expandSwarm by remember(msg.id) { mutableStateOf(false) }
+            val totalSec = String.format("%.1f", (msg.subAgentSnapshots.maxOfOrNull { it.durationMs } ?: 0L) / 1000.0)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(
+                    color = V5Tokens.Colors.S1,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(0.8.dp, V5Tokens.Colors.CardBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .v5Pressable(hapticOnTap = true) { expandSwarm = !expandSwarm }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "🤝 ${msg.subAgentSnapshots.size} 个子智能体并行协作交付 · ${totalSec}s",
+                            color = V5Tokens.Colors.TextPrimary,
+                            fontSize = V5Tokens.TypeSize.caption,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = if (expandSwarm) "收起" else "回看思考",
+                            color = V5Tokens.Colors.Brand,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                AnimatedVisibility(visible = expandSwarm) {
+                    MuseSwarmDeckCard(subAgents = msg.subAgentSnapshots, isLive = false)
+                }
+            }
+        }
+
         // 0. File Edit Checkpoint & 1-Tap Rollback Card
         if (msg.modifiedFiles.isNotEmpty()) {
             val allRolledBack = msg.modifiedFiles.all { it.rolledBack }
