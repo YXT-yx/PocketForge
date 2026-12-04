@@ -628,6 +628,15 @@ class WebRtcP2pManager {
               }
               return;
             }
+            if (cmd.action === "keyframe") {
+              if (h264Streamer.lastSpsPps) {
+                this.sendChunkedNal(peer, 0x01, h264Streamer.lastSpsPps);
+              }
+              if (!h264Streamer.proc && h264Streamer.isAvailable()) {
+                h264Streamer.start(ws, 60, peer.quality || "hd");
+              }
+              return;
+            }
             if (cmd.action) {
               await executeRpc(cmd.action, cmd.params || {});
             }

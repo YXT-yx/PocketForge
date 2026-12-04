@@ -32,7 +32,6 @@ class WebRtcP2pClient(
     private val onH264Nal: (flags: Int, data: ByteArray) -> Unit,
     private val onP2pStateChanged: (connected: Boolean) -> Unit
 ) {
-    private var factory: PeerConnectionFactory? = null
     private var peerConnection: PeerConnection? = null
     private var videoChannel: DataChannel? = null
     private var controlChannel: DataChannel? = null
@@ -58,13 +57,12 @@ class WebRtcP2pClient(
     fun isControlOpen(): Boolean = !closed.get() && controlOpen.get()
 
     fun startOffer() {
-        ensureFactoryInitialized(appContext)
+        val f = getSharedFactory(appContext)
         closed.set(false)
         videoOpen.set(false)
         controlOpen.set(false)
-
-        val f = PeerConnectionFactory.builder().createPeerConnectionFactory()
-        factory = f
+        remoteDescSet.set(false)
+        pendingRemoteIce.clear()
 
         val iceServers = listOf(
             PeerConnection.IceServer.builder("stun:stun.miwifi.com:3478").createIceServer(),
@@ -264,33 +262,37 @@ class WebRtcP2pClient(
 
     fun close() {
         if (closed.getAndSet(true)) return
-        val wasOpen = videoOpen.getAndSet(false)
+        videoOpen.set(false)
         controlOpen.set(false)
-        if (wasOpen) onP2pStateChanged(false)
+        remoteDescSet.set(false)
+        pendingRemoteIce.clear()
         runCatching { videoChannel?.unregisterObserver() }
         runCatching { videoChannel?.close() }
         runCatching { controlChannel?.unregisterObserver() }
         runCatching { controlChannel?.close() }
         runCatching { peerConnection?.close() }
-        runCatching { factory?.dispose() }
+        runCatching { peerConnection?.dispose() }
         videoChannel = null
         controlChannel = null
         peerConnection = null
-        factory = null
     }
 
     companion object {
         private const val TAG = "WebRtcP2pClient"
-        private val factoryInitialized = AtomicBoolean(false)
+        @Volatile
+        private var sharedFactory: PeerConnectionFactory? = null
 
-        private fun ensureFactoryInitialized(context: Context) {
-            if (factoryInitialized.compareAndSet(false, true)) {
-                PeerConnectionFactory.initialize(
-                    PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
-                        .setEnableInternalTracer(false)
-                        .createInitializationOptions()
-                )
-            }
+        @Synchronized
+        private fun getSharedFactory(context: Context): PeerConnectionFactory {
+            sharedFactory?.let { return it }
+            PeerConnectionFactory.initialize(
+                PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                    .setEnableInternalTracer(false)
+                    .createInitializationOptions()
+            )
+            return PeerConnectionFactory.builder()
+                .createPeerConnectionFactory()
+                .also { sharedFactory = it }
         }
     }
 }

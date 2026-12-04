@@ -439,14 +439,21 @@ class RemoteDeviceHubManager(
         // Never kill an in-progress or active P2P handshake when TextureView re-attaches (e.g. fullscreen rotation)!
         val existingP2p = p2pClient
         if (existingP2p != null && p2pTargetNodeId == desiredTarget && existingP2p.isConnectingOrActive()) {
-            if (existingP2p.isP2pActive() && forceRestart) {
-                val qMsg = buildJsonObject {
-                    put("action", "quality")
-                    put("quality", _stateFlow.value.streamQuality)
+            if (existingP2p.isP2pActive()) {
+                if (forceRestart) {
+                    val qMsg = buildJsonObject {
+                        put("action", "quality")
+                        put("quality", _stateFlow.value.streamQuality)
+                    }
+                    existingP2p.sendControlJson(qMsg.toString())
+                } else if (force) {
+                    // Surface just re-attached (e.g. entered fullscreen) — request immediate SPS/PPS + IDR!
+                    val kfMsg = buildJsonObject { put("action", "keyframe") }
+                    existingP2p.sendControlJson(kfMsg.toString())
                 }
-                existingP2p.sendControlJson(qMsg.toString())
-            } else if (!existingP2p.isP2pActive() && forceRestart) {
-                sendRelayStreamSubscribe(desiredTarget, forceRestart = true)
+            } else if (forceRestart) {
+                // User tapped quality pill while on relay fallback — re-attempt P2P cleanly!
+                startWebRtcP2p(desiredTarget)
             }
             return
         }
