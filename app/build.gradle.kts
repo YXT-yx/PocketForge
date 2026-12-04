@@ -148,6 +148,7 @@ dependencies {
     implementation(libs.androidx.lifecycle.service)
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.coil.compose)
+    implementation("io.github.webrtc-sdk:android:125.6422.07")
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

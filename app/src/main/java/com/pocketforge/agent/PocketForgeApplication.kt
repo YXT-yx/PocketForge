@@ -74,7 +74,7 @@ class AppContainer(context: Context) {
     val docEngine = DocumentSuiteEngine(appContext)
     val mediaEngine = MediaStudioEngine(appContext, workspace)
     val mcpClientManager = com.pocketforge.core.runtime.McpClientManager(vault)
-    val remoteDeviceHub = com.pocketforge.agent.service.RemoteDeviceHubManager(vault)
+    val remoteDeviceHub = com.pocketforge.agent.service.RemoteDeviceHubManager(appContext, vault)
     val automationStore = com.pocketforge.core.runtime.AutomationRuleStore(
         File(workspace.rootDir, "automations/rules.json")
     )

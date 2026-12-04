@@ -12,6 +12,8 @@
  */
 
 const WebSocket = require("ws");
+let werift = null;
+try { werift = require("werift"); } catch {}
 const { execFile, execFileSync, spawn } = require("child_process");
 const fs = require("fs");
 const os = require("os");
@@ -274,9 +276,23 @@ class H264HardwareStreamer {
       return null;
     };
     const sc4 = Buffer.from([0x00, 0x00, 0x00, 0x01]);
+    const emitNal = (flags, nalBuf) => {
+      if ((flags & 0x01) !== 0) {
+        this.lastSpsPps = nalBuf;
+      }
+      const isImportant = (flags & 0x03) !== 0;
+      const sentViaP2p = typeof this.onP2pNal === "function" ? this.onP2pNal(flags, nalBuf) : false;
+      // Only send over Cloud Relay WebSocket when relay streaming is explicitly requested (and not exclusively P2P)
+      if (streaming && useH264Stream && ws && ws.readyState === 1) {
+        if (!isImportant && ws.bufferedAmount > 262144) return;
+        ws.send(this.packBinaryNal(flags, nalBuf), { binary: true });
+      } else if (!sentViaP2p && ws && ws.readyState === 1 && streaming) {
+        if (!isImportant && ws.bufferedAmount > 262144) return;
+        ws.send(this.packBinaryNal(flags, nalBuf), { binary: true });
+      }
+    };
 
     this.proc.stdout.on("data", (chunk) => {
-      if (!ws || ws.readyState !== 1) return;
       this.buf = Buffer.concat([this.buf, chunk]);
       const first = findStartCode(this.buf, 0);
       if (!first) return;
@@ -297,21 +313,20 @@ class H264HardwareStreamer {
           if (nalType === 8) {
             const cfg = Buffer.concat(this.spsPpsAcc);
             this.spsPpsAcc = [];
-            ws.send(this.packBinaryNal(0x01, cfg), { binary: true });
+            emitNal(0x01, cfg);
           }
         } else {
           if (this.spsPpsAcc.length > 0) {
             const cfg = Buffer.concat(this.spsPpsAcc);
             this.spsPpsAcc = [];
-            ws.send(this.packBinaryNal(0x01, cfg), { binary: true });
+            emitNal(0x01, cfg);
           }
           const isIdr = nalType === 5;
           if (isIdr && !this.sentFirstIdr) {
             this.sentFirstIdr = true;
             console.log(`[H264] First IDR keyframe streamed (${nal.length} bytes)!`);
           }
-          if (!isIdr && ws.bufferedAmount > 262144) continue;
-          ws.send(this.packBinaryNal(isIdr ? 0x02 : 0x00, nal), { binary: true });
+          emitNal(isIdr ? 0x02 : 0x00, nal);
         }
       }
     });
@@ -484,6 +499,188 @@ const screenStreamer = new PersistentScreenStreamer();
 const h264Streamer = new H264HardwareStreamer(cfg.name);
 let useH264Stream = false;
 screenStreamer.ensureStarted();
+
+// WebRTC UDP P2P Manager (Direct LAN + 4G/5G STUN hole-punching, 0 video bandwidth through Cloud Relay!)
+const P2P_CHUNK_MAX = 14000;
+const P2P_ICE_SERVERS = [
+  { urls: "stun:stun.miwifi.com:3478" },
+  { urls: "stun:stun.qq.com:3478" },
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+];
+
+class WebRtcP2pManager {
+  constructor() {
+    this.peers = new Map(); // ctrlId -> { pc, videoDc, controlDc, msgSeq, quality }
+    h264Streamer.onP2pNal = (flags, nalBuf) => this.broadcastNal(flags, nalBuf);
+  }
+
+  isAvailable() {
+    return Boolean(werift && werift.RTCPeerConnection);
+  }
+
+  hasActivePeers() {
+    for (const p of this.peers.values()) {
+      if (p.videoDc && p.videoDc.readyState === "open") return true;
+    }
+    return false;
+  }
+
+  sendChunkedNal(peer, flags, nalBuf) {
+    const dc = peer.videoDc;
+    if (!dc || dc.readyState !== "open") return false;
+    const isImportant = (flags & 0x03) !== 0;
+    if (!isImportant && (dc.bufferedAmount || 0) > 262144) return true; // drop P-frame under congestion
+    const total = Math.max(1, Math.ceil(nalBuf.length / P2P_CHUNK_MAX));
+    const msgId = (peer.msgSeq = (peer.msgSeq + 1) & 0xffff);
+    for (let i = 0; i < total; i++) {
+      const start = i * P2P_CHUNK_MAX;
+      const end = Math.min(nalBuf.length, start + P2P_CHUNK_MAX);
+      const slice = nalBuf.subarray(start, end);
+      const pkt = Buffer.allocUnsafe(8 + slice.length);
+      pkt[0] = 0x50; // 'P' = P2P H.264 chunk
+      pkt[1] = flags;
+      pkt.writeUInt16BE(msgId, 2);
+      pkt.writeUInt16BE(i, 4);
+      pkt.writeUInt16BE(total, 6);
+      slice.copy(pkt, 8);
+      try { dc.send(pkt); } catch { return false; }
+    }
+    return true;
+  }
+
+  broadcastNal(flags, nalBuf) {
+    let anySent = false;
+    for (const peer of this.peers.values()) {
+      if (this.sendChunkedNal(peer, flags, nalBuf)) anySent = true;
+    }
+    return anySent;
+  }
+
+  async handleOffer(ws, ctrlId, sdp, quality = "hd") {
+    if (!this.isAvailable()) {
+      if (ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: "rtc_close", ctrl_id: ctrlId, reason: "werift_unavailable" }));
+      }
+      return;
+    }
+    this.closePeer(ctrlId);
+    console.log(`[WebRTC P2P] Handling offer from ${ctrlId} (quality=${quality})`);
+    const pc = new werift.RTCPeerConnection({ iceServers: P2P_ICE_SERVERS });
+    const peer = { pc, videoDc: null, controlDc: null, msgSeq: 0, quality };
+    this.peers.set(ctrlId, peer);
+
+    pc.onIceCandidate.subscribe((cand) => {
+      if (!cand || !cand.candidate) return;
+      if (ws.readyState === 1) {
+        ws.send(JSON.stringify({
+          type: "rtc_ice",
+          ctrl_id: ctrlId,
+          candidate: cand.candidate,
+          sdpMid: cand.sdpMid || "0",
+          sdpMLineIndex: cand.sdpMLineIndex ?? 0,
+        }));
+      }
+    });
+
+    pc.connectionStateChange.subscribe((state) => {
+      console.log(`[WebRTC P2P] ${ctrlId} state=${state}`);
+      if (state === "failed" || state === "closed" || state === "disconnected") {
+        this.closePeer(ctrlId);
+      }
+    });
+
+    pc.onDataChannel.subscribe((dc) => {
+      const label = dc.label || "";
+      console.log(`[WebRTC P2P] DataChannel received: '${label}' for ${ctrlId}`);
+      if (label === "video") {
+        peer.videoDc = dc;
+        const onVideoOpen = () => {
+          console.log(`[WebRTC P2P] Video DataChannel OPEN for ${ctrlId}! Direct UDP P2P active!`);
+          if (h264Streamer.isAvailable()) {
+            // Start encoder fresh so immediate SPS/PPS + IDR keyframe flows over P2P
+            h264Streamer.start(ws, 60, peer.quality || "hd");
+            if (h264Streamer.lastSpsPps) {
+              this.sendChunkedNal(peer, 0x01, h264Streamer.lastSpsPps);
+            }
+          }
+        };
+        if (dc.readyState === "open") onVideoOpen();
+        else dc.stateChanged.subscribe((s) => { if (s === "open") onVideoOpen(); });
+      } else if (label === "control") {
+        peer.controlDc = dc;
+        dc.onMessage.subscribe(async (raw) => {
+          try {
+            const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
+            const cmd = JSON.parse(text);
+            if (cmd.action === "quality" && cmd.quality) {
+              peer.quality = String(cmd.quality);
+              if (h264Streamer.isAvailable()) {
+                h264Streamer.start(ws, 60, peer.quality);
+              }
+              return;
+            }
+            if (cmd.action) {
+              await executeRpc(cmd.action, cmd.params || {});
+            }
+          } catch (e) {
+            console.error("[WebRTC P2P] Control msg error:", e.message);
+          }
+        });
+      }
+    });
+
+    try {
+      await pc.setRemoteDescription({ type: "offer", sdp });
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      if (ws.readyState === 1) {
+        ws.send(JSON.stringify({
+          type: "rtc_answer",
+          ctrl_id: ctrlId,
+          sdp: pc.localDescription.sdp,
+          sdpType: pc.localDescription.type || "answer",
+        }));
+      }
+    } catch (e) {
+      console.error("[WebRTC P2P] Offer handling failed:", e.message);
+      this.closePeer(ctrlId);
+    }
+  }
+
+  async handleIce(ctrlId, msg) {
+    const peer = this.peers.get(ctrlId);
+    if (!peer || !peer.pc) return;
+    try {
+      await peer.pc.addIceCandidate({
+        candidate: msg.candidate,
+        sdpMid: msg.sdpMid || "0",
+        sdpMLineIndex: msg.sdpMLineIndex ?? 0,
+      });
+    } catch {}
+  }
+
+  closePeer(ctrlId) {
+    const peer = this.peers.get(ctrlId);
+    if (!peer) return;
+    this.peers.delete(ctrlId);
+    try { peer.videoDc?.close(); } catch {}
+    try { peer.controlDc?.close(); } catch {}
+    try { peer.pc?.close(); } catch {}
+    console.log(`[WebRTC P2P] Peer closed: ${ctrlId}`);
+    if (!streaming && this.peers.size === 0) {
+      h264Streamer.stop();
+    }
+  }
+
+  closeAll() {
+    for (const cid of Array.from(this.peers.keys())) {
+      this.closePeer(cid);
+    }
+  }
+}
+
+const p2pManager = new WebRtcP2pManager();
 
 async function captureDesktopJpegB64(maxWidth = 1024, quality = 55) {
   return screenStreamer.capture(maxWidth, quality);
@@ -661,7 +858,7 @@ function connectLoop() {
     try { msg = JSON.parse(rawBuf.toString("utf8")); } catch { return; }
 
     if (msg.type === "auth_ok") {
-      console.log(`[Windows Node] Online! Ready (H264=${h264Streamer.isAvailable() ? h264Streamer.encoder : "fallback-JPEG"}).`);
+      console.log(`[Windows Node] Online! Ready (H264=${h264Streamer.isAvailable() ? h264Streamer.encoder : "fallback-JPEG"}, P2P=${p2pManager.isAvailable() ? "WebRTC-UDP" : "relay-only"}).`);
       const pumpFrames = async () => {
         while (ws.readyState === 1) {
           if (streaming && !useH264Stream) {
@@ -717,14 +914,23 @@ function connectLoop() {
     } else if (msg.type === "stream_stop") {
       streaming = false;
       useH264Stream = false;
-      h264Streamer.stop();
-      console.log("[Windows Node] Screen stream paused");
+      if (!p2pManager.hasActivePeers()) {
+        h264Streamer.stop();
+      }
+      console.log("[Windows Node] Relay screen stream paused");
+    } else if (msg.type === "rtc_offer" && msg.ctrl_id && msg.sdp) {
+      p2pManager.handleOffer(ws, msg.ctrl_id, msg.sdp, String(msg.quality || "hd"));
+    } else if (msg.type === "rtc_ice" && msg.ctrl_id && msg.candidate) {
+      p2pManager.handleIce(msg.ctrl_id, msg);
+    } else if (msg.type === "rtc_close" && msg.ctrl_id) {
+      p2pManager.closePeer(msg.ctrl_id);
     }
   });
 
   ws.on("close", () => {
     streaming = false;
     useH264Stream = false;
+    p2pManager.closeAll();
     h264Streamer.stop();
     if (streamTimer) clearInterval(streamTimer);
     console.log("[Windows Node] Disconnected. Reconnecting in 4s...");

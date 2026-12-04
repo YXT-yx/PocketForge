@@ -27,10 +27,12 @@
 -keep class rikka.shizuku.** { *; }
 -keep class moe.shizuku.** { *; }
 
-# 4. Eclipse JGit, PDFBox & ML Kit OCR
+# 4. Eclipse JGit, PDFBox, ML Kit OCR & WebRTC JNI
 -keep class org.eclipse.jgit.** { *; }
 -keep class com.tom_roush.pdfbox.** { *; }
 -keep class com.google.mlkit.** { *; }
+-keep class org.webrtc.** { *; }
+-dontwarn org.webrtc.**
 
 # 5. WorkManager Workers, Room Databases & Android Services / Receivers
 -keep class * extends androidx.room.RoomDatabase { *; }

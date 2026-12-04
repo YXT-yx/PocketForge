@@ -67,14 +67,17 @@ data class RemoteHubUiState(
     val frameWidth: Int = 1920,
     val frameHeight: Int = 1080,
     val h264Active: Boolean = false,
+    val p2pActive: Boolean = false,
     val streamQuality: String = "hd"
 )
 
 /**
  * WebSocket Client Bridge connecting PocketForge Android to your Linux Cloud Relay Hub
- * and Home Windows Desktop Node(s). Powers both AI remote tools and live Virtual Screen streaming.
+ * and Home Windows Desktop Node(s). Powers both AI remote tools and live Virtual Screen streaming
+ * with WebRTC UDP P2P direct transport (+ automatic Cloud Relay fallback).
  */
 class RemoteDeviceHubManager(
+    private val appContext: android.content.Context,
     private val vault: SecureVault
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -313,17 +316,102 @@ class RemoteDeviceHubManager(
         syncStreamSubscription(force = true, forceRestart = true)
     }
 
-    private fun syncStreamSubscription(force: Boolean, forceRestart: Boolean = false) {
-        val desiredTarget = if (appInForeground && screenSurfaceVisible) {
-            _stateFlow.value.activeScreenNodeId.orEmpty()
-        } else {
-            ""
+    private var p2pClient: WebRtcP2pClient? = null
+    private var p2pTargetNodeId: String? = null
+    private var p2pFallbackJob: Job? = null
+
+    private fun closeWebRtcP2p(sendSignal: Boolean = true) {
+        p2pFallbackJob?.cancel()
+        p2pFallbackJob = null
+        val target = p2pTargetNodeId
+        p2pTargetNodeId = null
+        p2pClient?.close()
+        p2pClient = null
+        _stateFlow.update { it.copy(p2pActive = false) }
+        if (sendSignal && !target.isNullOrBlank()) {
+            val payload = buildJsonObject {
+                put("type", "rtc_close")
+                put("node_id", target)
+            }
+            webSocket?.send(payload.toString())
         }
-        if (!force && !forceRestart && desiredTarget == activeSubscribedTarget) return
-        activeSubscribedTarget = desiredTarget
+    }
+
+    private fun startWebRtcP2p(targetNodeId: String) {
+        closeWebRtcP2p(sendSignal = true)
+        p2pTargetNodeId = targetNodeId
+        val client = WebRtcP2pClient(
+            appContext = appContext,
+            onSendOffer = { sdp ->
+                val payload = buildJsonObject {
+                    put("type", "rtc_offer")
+                    put("node_id", targetNodeId)
+                    put("sdp", sdp)
+                    put("quality", _stateFlow.value.streamQuality)
+                }
+                webSocket?.send(payload.toString())
+            },
+            onSendIce = { cand, sdpMid, sdpMLineIndex ->
+                val payload = buildJsonObject {
+                    put("type", "rtc_ice")
+                    put("node_id", targetNodeId)
+                    put("candidate", cand)
+                    put("sdpMid", sdpMid)
+                    put("sdpMLineIndex", sdpMLineIndex)
+                }
+                webSocket?.send(payload.toString())
+            },
+            onH264Nal = { flags, nal ->
+                if (_stateFlow.value.activeScreenNodeId != targetNodeId) return@WebRtcP2pClient
+                if (!_stateFlow.value.h264Active) {
+                    _stateFlow.update { it.copy(h264Active = true) }
+                }
+                h264Decoder.feedNalUnit(
+                    nalBytes = nal,
+                    isConfig = (flags and 0x01) != 0,
+                    isKeyFrame = (flags and 0x02) != 0
+                )
+            },
+            onP2pStateChanged = { connected ->
+                _stateFlow.update { it.copy(p2pActive = connected) }
+                if (connected) {
+                    p2pFallbackJob?.cancel()
+                    p2pFallbackJob = null
+                    // Silence cloud relay video stream so 0 video bytes cross the cloud server!
+                    val silence = buildJsonObject {
+                        put("type", "stream_subscribe")
+                        put("node_id", "")
+                    }
+                    webSocket?.send(silence.toString())
+                } else {
+                    // If user is still watching this screen, seamlessly fall back to Cloud Relay
+                    val stillWatching = appInForeground && screenSurfaceVisible &&
+                        _stateFlow.value.activeScreenNodeId == targetNodeId
+                    if (stillWatching) {
+                        sendRelayStreamSubscribe(targetNodeId, forceRestart = false)
+                    }
+                }
+            }
+        )
+        p2pClient = client
+        client.startOffer()
+
+        // Seamless 4.5s fallback to Cloud Relay if strict corporate NAT blocks UDP hole-punching
+        p2pFallbackJob = scope.launch {
+            delay(4500L)
+            if (p2pClient === client && !client.isP2pActive() &&
+                appInForeground && screenSurfaceVisible &&
+                _stateFlow.value.activeScreenNodeId == targetNodeId
+            ) {
+                sendRelayStreamSubscribe(targetNodeId, forceRestart = false)
+            }
+        }
+    }
+
+    private fun sendRelayStreamSubscribe(targetNodeId: String, forceRestart: Boolean) {
         val payload = buildJsonObject {
             put("type", "stream_subscribe")
-            put("node_id", desiredTarget)
+            put("node_id", targetNodeId)
             put("fps", requestedStreamFps)
             put("codec", "h264")
             put("quality", _stateFlow.value.streamQuality)
@@ -332,52 +420,94 @@ class RemoteDeviceHubManager(
         webSocket?.send(payload.toString())
     }
 
-    fun sendQuickClick(nodeId: String, normX: Float, normY: Float, button: String = "left", clicks: Int = 1) {
-        scope.launch {
-            requestRpc(
-                nodeId = nodeId,
-                action = "click",
-                params = buildJsonObject {
-                    put("x", normX.coerceIn(0f, 1f).toDouble())
-                    put("y", normY.coerceIn(0f, 1f).toDouble())
-                    put("button", button)
-                    put("clicks", clicks)
-                },
-                timeoutMs = 8_000L
-            )
+    private fun syncStreamSubscription(force: Boolean, forceRestart: Boolean = false) {
+        val desiredTarget = if (appInForeground && screenSurfaceVisible) {
+            _stateFlow.value.activeScreenNodeId.orEmpty()
+        } else {
+            ""
         }
+        if (!force && !forceRestart && desiredTarget == activeSubscribedTarget) return
+        activeSubscribedTarget = desiredTarget
+
+        if (desiredTarget.isBlank()) {
+            closeWebRtcP2p(sendSignal = true)
+            sendRelayStreamSubscribe("", forceRestart = false)
+            return
+        }
+
+        // If WebRTC P2P is already connected to this exact node, just switch quality directly over P2P!
+        val existingP2p = p2pClient
+        if (existingP2p != null && p2pTargetNodeId == desiredTarget && existingP2p.isP2pActive()) {
+            if (forceRestart) {
+                val qMsg = buildJsonObject {
+                    put("action", "quality")
+                    put("quality", _stateFlow.value.streamQuality)
+                }
+                existingP2p.sendControlJson(qMsg.toString())
+            }
+            return
+        }
+
+        // Initiate WebRTC UDP P2P direct connection (auto-falls back to Cloud Relay after 4.5s if blocked)
+        startWebRtcP2p(desiredTarget)
+    }
+
+    private fun sendFastControl(nodeId: String, action: String, params: JsonObject): Boolean {
+        val p2p = p2pClient
+        if (p2p != null && p2pTargetNodeId == nodeId && p2p.isControlOpen()) {
+            val directPayload = buildJsonObject {
+                put("action", action)
+                put("params", params)
+            }
+            if (p2p.sendControlJson(directPayload.toString())) return true
+        }
+        val ws = webSocket ?: return false
+        if (!_stateFlow.value.connected) return false
+        val relayPayload = buildJsonObject {
+            put("type", "rpc")
+            put("req_id", "q_${System.nanoTime()}")
+            put("node_id", nodeId)
+            put("action", action)
+            put("params", params)
+        }
+        return ws.send(relayPayload.toString())
+    }
+
+    fun sendQuickClick(nodeId: String, normX: Float, normY: Float, button: String = "left", clicks: Int = 1) {
+        sendFastControl(
+            nodeId = nodeId,
+            action = "click",
+            params = buildJsonObject {
+                put("x", normX.coerceIn(0f, 1f).toDouble())
+                put("y", normY.coerceIn(0f, 1f).toDouble())
+                put("button", button)
+                put("clicks", clicks)
+            }
+        )
     }
 
     fun sendQuickType(nodeId: String, text: String, pressEnter: Boolean = false) {
-        scope.launch {
-            requestRpc(
-                nodeId = nodeId,
-                action = "type",
-                params = buildJsonObject {
-                    put("text", text)
-                    put("press_enter", pressEnter)
-                },
-                timeoutMs = 8_000L
-            )
-        }
+        sendFastControl(
+            nodeId = nodeId,
+            action = "type",
+            params = buildJsonObject {
+                put("text", text)
+                put("press_enter", pressEnter)
+            }
+        )
     }
 
     fun sendQuickHotkey(nodeId: String, keys: List<String>) {
-        scope.launch {
-            requestRpc(
-                nodeId = nodeId,
-                action = "hotkey",
-                params = buildJsonObject {
-                    put("keys", JsonArray(keys.map { JsonPrimitive(it) }))
-                },
-                timeoutMs = 8_000L
-            )
-        }
+        sendFastControl(
+            nodeId = nodeId,
+            action = "hotkey",
+            params = buildJsonObject {
+                put("keys", JsonArray(keys.map { JsonPrimitive(it) }))
+            }
+        )
     }
 
     fun sendQuickScroll(nodeId: String, amount: Int, normX: Float? = null, normY: Float? = null) {
-        val ws = webSocket ?: return
-        if (!_stateFlow.value.connected) return
         val params = buildJsonObject {
             put("amount", amount)
             if (normX != null && normY != null) {
@@ -385,62 +515,40 @@ class RemoteDeviceHubManager(
                 put("y", normY.coerceIn(0f, 1f).toDouble())
             }
         }
-        val payload = buildJsonObject {
-            put("type", "rpc")
-            put("req_id", "q_${System.nanoTime()}")
-            put("node_id", nodeId)
-            put("action", "scroll")
-            put("params", params)
-        }
-        ws.send(payload.toString())
+        sendFastControl(nodeId, "scroll", params)
     }
 
     fun sendQuickMouseEvent(nodeId: String, action: String, normX: Float, normY: Float) {
-        val ws = webSocket ?: return
-        if (!_stateFlow.value.connected) return
-        val payload = buildJsonObject {
-            put("type", "rpc")
-            put("req_id", "q_${System.nanoTime()}")
-            put("node_id", nodeId)
-            put("action", action)
-            put("params", buildJsonObject {
+        sendFastControl(
+            nodeId = nodeId,
+            action = action,
+            params = buildJsonObject {
                 put("x", normX.coerceIn(0f, 1f).toDouble())
                 put("y", normY.coerceIn(0f, 1f).toDouble())
-            })
-        }
-        ws.send(payload.toString())
+            }
+        )
     }
 
     fun sendQuickMouseRelative(nodeId: String, dx: Int, dy: Int) {
-        val ws = webSocket ?: return
-        if (!_stateFlow.value.connected) return
-        val payload = buildJsonObject {
-            put("type", "rpc")
-            put("req_id", "q_${System.nanoTime()}")
-            put("node_id", nodeId)
-            put("action", "mouse_move_rel")
-            put("params", buildJsonObject {
+        sendFastControl(
+            nodeId = nodeId,
+            action = "mouse_move_rel",
+            params = buildJsonObject {
                 put("dx", dx)
                 put("dy", dy)
-            })
-        }
-        ws.send(payload.toString())
+            }
+        )
     }
 
     fun sendQuickCurrentClick(nodeId: String, button: String = "left", clicks: Int = 1) {
-        val ws = webSocket ?: return
-        if (!_stateFlow.value.connected) return
-        val payload = buildJsonObject {
-            put("type", "rpc")
-            put("req_id", "q_${System.nanoTime()}")
-            put("node_id", nodeId)
-            put("action", "mouse_click_cur")
-            put("params", buildJsonObject {
+        sendFastControl(
+            nodeId = nodeId,
+            action = "mouse_click_cur",
+            params = buildJsonObject {
                 put("button", button)
                 put("clicks", clicks)
-            })
-        }
-        ws.send(payload.toString())
+            }
+        )
     }
 
     suspend fun requestRpc(
@@ -511,6 +619,26 @@ class RemoteDeviceHubManager(
             "rpc_result" -> {
                 val reqId = obj["req_id"]?.jsonPrimitive?.content ?: return
                 pendingRpc.remove(reqId)?.complete(obj)
+            }
+            "rtc_answer" -> {
+                val sdp = obj["sdp"]?.jsonPrimitive?.content ?: return
+                p2pClient?.handleAnswer(sdp)
+            }
+            "rtc_ice" -> {
+                val cand = obj["candidate"]?.jsonPrimitive?.content ?: return
+                val sdpMid = obj["sdpMid"]?.jsonPrimitive?.content ?: "0"
+                val mLine = obj["sdpMLineIndex"]?.jsonPrimitive?.intOrNull ?: 0
+                p2pClient?.handleIceCandidate(cand, sdpMid, mLine)
+            }
+            "rtc_close" -> {
+                val fromNode = obj["node_id"]?.jsonPrimitive?.content
+                if (fromNode == null || fromNode == p2pTargetNodeId) {
+                    closeWebRtcP2p(sendSignal = false)
+                    val activeId = _stateFlow.value.activeScreenNodeId
+                    if (appInForeground && screenSurfaceVisible && !activeId.isNullOrBlank()) {
+                        sendRelayStreamSubscribe(activeId, forceRestart = false)
+                    }
+                }
             }
             "frame" -> {
                 val nodeId = obj["node_id"]?.jsonPrimitive?.content ?: return

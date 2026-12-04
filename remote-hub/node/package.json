@@ -4,6 +4,7 @@
   "private": true,
   "description": "PocketForge Zero-Python Node.js Cloud Relay Hub & Windows Desktop Node",
   "dependencies": {
+    "werift": "^0.29.3",
     "ws": "^8.18.0"
   }
 }

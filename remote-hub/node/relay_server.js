@@ -117,10 +117,15 @@ function unsubscribeController(ws) {
 const wss = new WebSocketServer({ host: cfg.host, port: cfg.port, maxPayload: 16 * 1024 * 1024 });
 console.log(`[PocketForge Relay] Listening on ws://${cfg.host}:${cfg.port} (cloud node: ${cfg.name})`);
 
+let nextCtrlSeq = 1;
+const controllerById = new Map(); // ctrlId -> ws
+const controllerRtcNode = new Map(); // ctrlId -> nodeId
+
 wss.on("connection", (ws) => {
   let authed = false;
   let role = null;
   let nodeId = null;
+  let ctrlId = null;
 
   const authTimer = setTimeout(() => {
     if (!authed) ws.close(4001, "Auth timeout");
@@ -178,9 +183,11 @@ wss.on("connection", (ws) => {
         console.log(`[Relay] Node online: ${nodeId} (${info.os}, ${info.width}x${info.height})`);
         broadcastNodes();
       } else {
+        ctrlId = `ctrl_${nextCtrlSeq++}`;
         controllers.add(ws);
-        ws.send(JSON.stringify({ type: "auth_ok", role: "controller", nodes: buildNodeList() }));
-        console.log(`[Relay] Controller connected (total=${controllers.size})`);
+        controllerById.set(ctrlId, ws);
+        ws.send(JSON.stringify({ type: "auth_ok", role: "controller", ctrl_id: ctrlId, nodes: buildNodeList() }));
+        console.log(`[Relay] Controller connected: ${ctrlId} (total=${controllers.size})`);
       }
       return;
     }
@@ -196,6 +203,11 @@ wss.on("connection", (ws) => {
           for (const cws of subs) {
             if (cws.readyState === 1) cws.send(raw);
           }
+        }
+      } else if (msg.type === "rtc_answer" || msg.type === "rtc_ice" || msg.type === "rtc_close") {
+        const targetCtrl = controllerById.get(msg.ctrl_id);
+        if (targetCtrl && targetCtrl.readyState === 1) {
+          targetCtrl.send(JSON.stringify({ ...msg, node_id: nodeId }));
         }
       } else if (msg.type === "ping") {
         ws.send(JSON.stringify({ type: "pong" }));
@@ -245,6 +257,21 @@ wss.on("connection", (ws) => {
           nodes.get(target).ws.send(JSON.stringify({ type: "stream_start", fps, codec, quality }));
         }
       }
+    } else if (msg.type === "rtc_offer" || msg.type === "rtc_ice" || msg.type === "rtc_close") {
+      const target = msg.node_id;
+      if (target && nodes.has(target)) {
+        if (msg.type === "rtc_offer") {
+          controllerRtcNode.set(ctrlId, target);
+        } else if (msg.type === "rtc_close") {
+          controllerRtcNode.delete(ctrlId);
+        }
+        const nws = nodes.get(target).ws;
+        if (nws.readyState === 1) {
+          nws.send(JSON.stringify({ ...msg, ctrl_id: ctrlId }));
+        }
+      } else if (msg.type === "rtc_offer") {
+        ws.send(JSON.stringify({ type: "rtc_close", node_id: target, reason: "node_offline" }));
+      }
     } else if (msg.type === "ping") {
       ws.send(JSON.stringify({ type: "pong" }));
     }
@@ -259,6 +286,17 @@ wss.on("connection", (ws) => {
       broadcastNodes();
     } else if (role === "controller") {
       controllers.delete(ws);
+      if (ctrlId) {
+        controllerById.delete(ctrlId);
+        const rtcTarget = controllerRtcNode.get(ctrlId);
+        controllerRtcNode.delete(ctrlId);
+        if (rtcTarget && nodes.has(rtcTarget)) {
+          const nws = nodes.get(rtcTarget).ws;
+          if (nws.readyState === 1) {
+            nws.send(JSON.stringify({ type: "rtc_close", ctrl_id: ctrlId }));
+          }
+        }
+      }
       unsubscribeController(ws);
     }
   });

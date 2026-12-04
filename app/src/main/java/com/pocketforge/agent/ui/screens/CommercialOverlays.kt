@@ -2730,7 +2730,11 @@ private fun FullScreenRemoteDesktopDialog(
                             "ultra" -> "超清"
                             else -> "高清"
                         }
-                        MiniChip(if (liveFps > 0) "${liveFps}fps·$qLabel" else qLabel) { vm.cycleRemoteStreamQuality() }
+                        val linkTag = if (remoteState.p2pActive) "⚡P2P" else "中继"
+                        MiniChip(
+                            label = if (liveFps > 0) "$linkTag·${liveFps}fps·$qLabel" else "$linkTag·$qLabel",
+                            highlight = remoteState.p2pActive
+                        ) { vm.cycleRemoteStreamQuality() }
                         MiniChip(if (isLandscape) "竖屏" else "横屏") { isLandscape = !isLandscape }
                         MiniChip("键盘", highlight = showKeyboardBar) { showKeyboardBar = !showKeyboardBar }
                         if (scale > 1.05f) {
