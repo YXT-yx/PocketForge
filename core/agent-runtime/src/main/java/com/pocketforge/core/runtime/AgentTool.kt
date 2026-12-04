@@ -280,7 +280,7 @@ object ToolGroupRouter {
         if (Regex("打开|点击|帮我操作|无障碍|虚拟屏|adb|shizuku|shell|截屏|屏幕|微信|抖音|淘宝|美团|设置").containsMatchIn(low)) out += GROUP_GUI
         if (Regex("ppt|pptx|pdf|docx|word|幻灯片|演示文稿|报告|浏览器|网页").containsMatchIn(low)) out += GROUP_DOC
         if (Regex("github|git|仓库|repo|pull request|issue|commit|push|分支").containsMatchIn(low)) out += GROUP_GITHUB
-        if (Regex("图片|画一张|生成图|音频|视频|海报|ocr|识别文字").containsMatchIn(low)) out += GROUP_MEDIA
+        if (Regex("图片|画一张|生成图|音频|视频|海报|ocr|识别文字|配音|解说|短视频|剪辑|字幕|bgm|成片|做个视频|出个视频|出视频").containsMatchIn(low)) out += GROUP_MEDIA
         if (Regex("通知|日程|日历|提醒|电量|设备信息").containsMatchIn(low)) out += GROUP_DEVICE
         if (low.contains("mcp")) out += GROUP_MCP
         return out

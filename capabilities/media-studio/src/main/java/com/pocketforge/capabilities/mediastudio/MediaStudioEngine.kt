@@ -59,6 +59,23 @@ class MediaStudioEngine(
     private val appContext: Context?,
     private val workspace: WorkspaceManager
 ) {
+    val director: VideoDirectorEngine = VideoDirectorEngine(appContext, workspace)
+
+    suspend fun synthesizeSpeech(
+        text: String,
+        outputBaseName: String,
+        voice: String = "xiaoxiao",
+        ratePercent: Int = 0
+    ): TtsSynthesisResult {
+        val baseFile = File(workspace.mediaOutputDir, outputBaseName)
+        return EdgeTtsClient.synthesize(
+            context = appContext,
+            text = text,
+            outputBaseFile = baseFile,
+            voice = voice,
+            ratePercent = ratePercent
+        )
+    }
 
     suspend fun inspectVideoAndExtractKeyframes(
         videoFile: File,
@@ -432,6 +449,137 @@ object MediaStudioTools {
                     )
                 }
                 return ToolOutput(true, "图像处理完成: ${out.absolutePath} (${out.length() / 1024} KB)", generatedFilePath = out.absolutePath)
+            }
+        },
+        object : AgentTool {
+            override val name = "audio_tts_synthesize"
+            override val category = "Media Studio"
+            override val description = "使用微软 Edge-TTS 神经真人语音（免费免 Key，离线自动兜底系统 TTS）合成高拟真中英文配音 .mp3，并自动生成毫秒级对齐的 .srt 字幕文件。可选音色：xiaoxiao(自然女声)/yunxi(阳光男声)/yunjian(电影解说男声)/xiaoyi(活泼女声)/yunyang(新闻播报)/jenny/guy。"
+            override val parametersSchema = buildToolSchema {
+                stringParam("text", "需要朗读配音的完整口播文案", required = true)
+                stringParam("output_name", "输出文件名（不含后缀或 .mp3），如 voice_intro.mp3", required = true)
+                stringParam("voice", "音色别名或完整名：xiaoxiao | yunxi | yunjian | xiaoyi | yunyang | jenny | guy，默认 xiaoxiao")
+                intParam("rate_percent", "语速调整百分比 (-30~+40)，默认 0")
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val res = mediaEngine.synthesizeSpeech(
+                    text = args.reqString("text"),
+                    outputBaseName = args.reqString("output_name"),
+                    voice = args.optString("voice", "xiaoxiao"),
+                    ratePercent = args.optInt("rate_percent", 0)
+                )
+                return ToolOutput(
+                    success = true,
+                    text = "真人配音合成完成（引擎: ${res.engineUsed}）\n" +
+                        "- 音频: `${res.audioFile.absolutePath}` (${res.audioFile.length() / 1024} KB, ${"%.1f".format(res.durationMs / 1000.0)}秒)\n" +
+                        "- 字幕: `${res.srtFile.absolutePath}` (${res.cues.size} 句)",
+                    generatedFilePath = res.audioFile.absolutePath
+                )
+            }
+        },
+        object : AgentTool {
+            override val name = "video_compose_storyboard"
+            override val category = "Media Studio"
+            override val description = "全自动 AI 视频导演工具：按分镜 JSON 自由混排代码/图表/KPI/要点卡/本地图片/实拍视频片段，自动为每个分镜合成真人神经配音并按真实语速精准卡点对齐画面时长，自动烧录电影感底部字幕并支持混入背景音乐 BGM，一键输出成片 MP4 + SRT。"
+            override val parametersSchema = kotlinx.serialization.json.buildJsonObject {
+                put("type", kotlinx.serialization.json.JsonPrimitive("object"))
+                put("properties", kotlinx.serialization.json.buildJsonObject {
+                    put("output_name", kotlinx.serialization.json.buildJsonObject {
+                        put("type", kotlinx.serialization.json.JsonPrimitive("string"))
+                        put("description", kotlinx.serialization.json.JsonPrimitive("成片文件名，如 product_launch.mp4"))
+                    })
+                    put("aspect", kotlinx.serialization.json.buildJsonObject {
+                        put("type", kotlinx.serialization.json.JsonPrimitive("string"))
+                        put("description", kotlinx.serialization.json.JsonPrimitive("画幅比例: 16:9 (横屏1280x720) 或 9:16 (竖屏短视频720x1280)，默认 16:9"))
+                    })
+                    put("voice", kotlinx.serialization.json.buildJsonObject {
+                        put("type", kotlinx.serialization.json.JsonPrimitive("string"))
+                        put("description", kotlinx.serialization.json.JsonPrimitive("真人配音音色: xiaoxiao | yunxi | yunjian | xiaoyi | yunyang | jenny | guy"))
+                    })
+                    put("rate_percent", kotlinx.serialization.json.buildJsonObject {
+                        put("type", kotlinx.serialization.json.JsonPrimitive("integer"))
+                        put("description", kotlinx.serialization.json.JsonPrimitive("语速微调 (-20~30)，默认 5"))
+                    })
+                    put("bgm_path", kotlinx.serialization.json.buildJsonObject {
+                        put("type", kotlinx.serialization.json.JsonPrimitive("string"))
+                        put("description", kotlinx.serialization.json.JsonPrimitive("可选：本地背景音乐文件路径，自动压低音量混音"))
+                    })
+                    put("scenes", kotlinx.serialization.json.buildJsonObject {
+                        put("type", kotlinx.serialization.json.JsonPrimitive("array"))
+                        put("description", kotlinx.serialization.json.JsonPrimitive("分镜列表，每项包含 type(title|bullets|kpi|chart|code|image|video), heading, body, narration(本镜真人讲解词), duration_sec(无配音时生效), accent_color(如 #3B82F6), image_path, video_path"))
+                        put("items", kotlinx.serialization.json.buildJsonObject {
+                            put("type", kotlinx.serialization.json.JsonPrimitive("object"))
+                        })
+                    })
+                })
+                put("required", kotlinx.serialization.json.buildJsonArray {
+                    add(kotlinx.serialization.json.JsonPrimitive("output_name"))
+                    add(kotlinx.serialization.json.JsonPrimitive("scenes"))
+                })
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val scenes = args["scenes"] as? kotlinx.serialization.json.JsonArray
+                    ?: return ToolOutput(false, "缺少 scenes 分镜数组参数")
+                val bgmPath = args.optString("bgm_path")
+                val bgmFile = if (bgmPath.isNotBlank()) context.workspace.resolveSafePath(bgmPath).takeIf { it.exists() } else null
+                val out = mediaEngine.director.composeStoryboardVideo(
+                    scenes = scenes,
+                    outputFileName = args.reqString("output_name"),
+                    aspect = args.optString("aspect", "16:9"),
+                    voice = args.optString("voice", "xiaoxiao"),
+                    ratePercent = args.optInt("rate_percent", 5),
+                    bgmFile = bgmFile
+                )
+                return ToolOutput(
+                    success = true,
+                    text = "AI 导演成片渲染完成！\n" +
+                        "- 成片视频: `${out.videoFile.absolutePath}` (${out.videoFile.length() / 1024} KB)\n" +
+                        "- 同步字幕: `${out.srtFile.absolutePath}`\n" +
+                        "- 分镜数: ${out.sceneCount} 镜 | 总时长: ${"%.1f".format(out.totalDurationMs / 1000.0)} 秒 | 配音引擎: ${out.voiceEngine}",
+                    generatedFilePath = out.videoFile.absolutePath
+                )
+            }
+        },
+        object : AgentTool {
+            override val name = "video_dub_and_subtitle"
+            override val category = "Media Studio"
+            override val description = "给已有现成视频一键配真人语音讲解（支持直接传文案自动合成或传已有音频）、可选混入背景音乐 BGM、保留/静音原声，并烧录字幕输出成片 MP4。"
+            override val parametersSchema = buildToolSchema {
+                stringParam("input_video_path", "源视频文件路径", required = true)
+                stringParam("output_name", "输出成片文件名，如 dubbed_video.mp4", required = true)
+                stringParam("narration_text", "真人解说配音文案（自动调用 Edge-TTS 合成）")
+                stringParam("audio_path", "可选：已有配音音频文件路径（如已调用 audio_tts_synthesize）")
+                stringParam("voice", "音色：xiaoxiao | yunxi | yunjian | xiaoyi | yunyang，默认 yunjian")
+                stringParam("bgm_path", "可选：背景音乐文件路径（自动 18% 音量混音）")
+                booleanParam("keep_original_audio", "是否保留原视频声音，默认 false")
+                stringParam("subtitle_text", "可选：画面叠加字幕文本")
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val inputVideo = context.workspace.resolveSafePath(args.reqString("input_video_path"))
+                val audioPath = args.optString("audio_path")
+                val audioFile = if (audioPath.isNotBlank()) context.workspace.resolveSafePath(audioPath).takeIf { it.exists() } else null
+                val bgmPath = args.optString("bgm_path")
+                val bgmFile = if (bgmPath.isNotBlank()) context.workspace.resolveSafePath(bgmPath).takeIf { it.exists() } else null
+                val out = mediaEngine.director.dubAndSubtitleVideo(
+                    inputVideo = inputVideo,
+                    outputFileName = args.reqString("output_name"),
+                    narrationText = args.optString("narration_text"),
+                    premadeAudioFile = audioFile,
+                    voice = args.optString("voice", "yunjian"),
+                    bgmFile = bgmFile,
+                    keepOriginalAudio = args.optBoolean("keep_original_audio", false),
+                    subtitleText = args.optString("subtitle_text")
+                )
+                return ToolOutput(
+                    success = true,
+                    text = "视频真人配音成片完成！\n" +
+                        "- 成片: `${out.videoFile.absolutePath}` (${out.videoFile.length() / 1024} KB)\n" +
+                        "- 字幕: `${out.srtFile.absolutePath}` | 配音引擎: ${out.voiceEngine}",
+                    generatedFilePath = out.videoFile.absolutePath
+                )
             }
         }
     )
