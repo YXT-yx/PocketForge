@@ -54,6 +54,7 @@ data class RemoteNodeInfo(
     val width: Int,
     val height: Int,
     val capabilities: List<String>,
+    val lanUrls: List<String> = emptyList(),
     val online: Boolean = true
 )
 
@@ -68,6 +69,7 @@ data class RemoteHubUiState(
     val frameHeight: Int = 1080,
     val h264Active: Boolean = false,
     val p2pActive: Boolean = false,
+    val linkMode: String = "connecting", // "lan" | "p2p" | "connecting"
     val streamQuality: String = "hd"
 )
 
@@ -319,6 +321,72 @@ class RemoteDeviceHubManager(
     private var p2pClient: WebRtcP2pClient? = null
     private var p2pTargetNodeId: String? = null
     private var p2pFallbackJob: Job? = null
+    private var lanWs: WebSocket? = null
+    private var lanTargetNodeId: String? = null
+    @Volatile
+    private var lanOpen: Boolean = false
+
+    private fun closeLanDirect() {
+        lanOpen = false
+        lanTargetNodeId = null
+        runCatching { lanWs?.close(1000, "closed") }
+        lanWs = null
+    }
+
+    private fun startLanDirect(targetNodeId: String) {
+        closeLanDirect()
+        val node = _stateFlow.value.nodes.firstOrNull { it.nodeId == targetNodeId } ?: return
+        val lanUrl = node.lanUrls.firstOrNull() ?: return
+        val token = vault.getSecret(SecureVault.KEY_REMOTE_HUB_TOKEN).orEmpty()
+        if (token.isBlank()) return
+        lanTargetNodeId = targetNodeId
+        val lanHttp = OkHttpClient.Builder()
+            .connectTimeout(1500, TimeUnit.MILLISECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+        val req = Request.Builder().url(lanUrl).build()
+        lanWs = lanHttp.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (lanWs !== webSocket) { webSocket.close(1000, "stale"); return }
+                val auth = buildJsonObject {
+                    put("type", "auth")
+                    put("token", token)
+                    put("quality", _stateFlow.value.streamQuality)
+                }
+                webSocket.send(auth.toString())
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (lanWs !== webSocket) return
+                val obj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return
+                if (obj["type"]?.jsonPrimitive?.content == "lan_ok") {
+                    lanOpen = true
+                    // Direct LAN won! Close any parallel P2P attempt and stay 100% direct on LAN!
+                    closeWebRtcP2p(sendSignal = true)
+                    _stateFlow.update { it.copy(p2pActive = true, linkMode = "lan") }
+                }
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
+                if (lanWs !== webSocket || !lanOpen) return
+                handleIncomingBinaryH264(bytes.toByteArray())
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (lanWs === webSocket) {
+                    lanOpen = false
+                    lanWs = null
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (lanWs === webSocket) {
+                    lanOpen = false
+                    lanWs = null
+                }
+            }
+        })
+    }
 
     private fun closeWebRtcP2p(sendSignal: Boolean = true) {
         p2pFallbackJob?.cancel()
@@ -327,7 +395,9 @@ class RemoteDeviceHubManager(
         p2pTargetNodeId = null
         p2pClient?.close()
         p2pClient = null
-        _stateFlow.update { it.copy(p2pActive = false) }
+        if (!lanOpen) {
+            _stateFlow.update { it.copy(p2pActive = false, linkMode = "connecting") }
+        }
         if (sendSignal && !target.isNullOrBlank()) {
             val payload = buildJsonObject {
                 put("type", "rtc_close")
@@ -362,7 +432,7 @@ class RemoteDeviceHubManager(
                 webSocket?.send(payload.toString())
             },
             onH264Nal = { flags, nal ->
-                if (_stateFlow.value.activeScreenNodeId != targetNodeId) return@WebRtcP2pClient
+                if (lanOpen || _stateFlow.value.activeScreenNodeId != targetNodeId) return@WebRtcP2pClient
                 if (!_stateFlow.value.h264Active) {
                     _stateFlow.update { it.copy(h264Active = true) }
                 }
@@ -373,40 +443,22 @@ class RemoteDeviceHubManager(
                 )
             },
             onP2pStateChanged = { connected ->
-                _stateFlow.update { it.copy(p2pActive = connected) }
+                if (lanOpen) return@WebRtcP2pClient
+                _stateFlow.update {
+                    it.copy(
+                        p2pActive = connected,
+                        linkMode = if (connected) "p2p" else "connecting"
+                    )
+                }
                 if (connected) {
-                    p2pFallbackJob?.cancel()
-                    p2pFallbackJob = null
-                    // Silence cloud relay video stream so 0 video bytes cross the cloud server!
-                    val silence = buildJsonObject {
-                        put("type", "stream_subscribe")
-                        put("node_id", "")
-                    }
-                    webSocket?.send(silence.toString())
-                } else {
-                    // If user is still watching this screen, seamlessly fall back to Cloud Relay
-                    val stillWatching = appInForeground && screenSurfaceVisible &&
-                        _stateFlow.value.activeScreenNodeId == targetNodeId
-                    if (stillWatching) {
-                        sendRelayStreamSubscribe(targetNodeId, forceRestart = false)
-                    }
+                    closeLanDirect()
+                    // Silence any relay video stream — 0 video bytes cross the cloud server!
+                    sendRelayStreamSubscribe("", forceRestart = false)
                 }
             }
         )
         p2pClient = client
         client.startOffer()
-
-        // Seamless 7s fallback to Cloud Relay if strict corporate NAT blocks UDP hole-punching
-        // (keeps P2P alive so if ICE succeeds slightly later, it auto-upgrades to P2P!)
-        p2pFallbackJob = scope.launch {
-            delay(7000L)
-            if (p2pClient === client && !client.isP2pActive() &&
-                appInForeground && screenSurfaceVisible &&
-                _stateFlow.value.activeScreenNodeId == targetNodeId
-            ) {
-                sendRelayStreamSubscribe(targetNodeId, forceRestart = false)
-            }
-        }
     }
 
     private fun sendRelayStreamSubscribe(targetNodeId: String, forceRestart: Boolean) {
@@ -431,12 +483,27 @@ class RemoteDeviceHubManager(
         activeSubscribedTarget = desiredTarget
 
         if (desiredTarget.isBlank()) {
+            closeLanDirect()
             closeWebRtcP2p(sendSignal = true)
             sendRelayStreamSubscribe("", forceRestart = false)
             return
         }
 
-        // Never kill an in-progress or active P2P handshake when TextureView re-attaches (e.g. fullscreen rotation)!
+        // 1. Already on Direct LAN!
+        if (lanOpen && lanTargetNodeId == desiredTarget) {
+            if (forceRestart) {
+                val qMsg = buildJsonObject {
+                    put("action", "quality")
+                    put("quality", _stateFlow.value.streamQuality)
+                }
+                lanWs?.send(qMsg.toString())
+            } else if (force) {
+                lanWs?.send(buildJsonObject { put("action", "keyframe") }.toString())
+            }
+            return
+        }
+
+        // 2. Never kill an in-progress or active P2P handshake when TextureView re-attaches!
         val existingP2p = p2pClient
         if (existingP2p != null && p2pTargetNodeId == desiredTarget && existingP2p.isConnectingOrActive()) {
             if (existingP2p.isP2pActive()) {
@@ -447,28 +514,32 @@ class RemoteDeviceHubManager(
                     }
                     existingP2p.sendControlJson(qMsg.toString())
                 } else if (force) {
-                    // Surface just re-attached (e.g. entered fullscreen) — request immediate SPS/PPS + IDR!
-                    val kfMsg = buildJsonObject { put("action", "keyframe") }
-                    existingP2p.sendControlJson(kfMsg.toString())
+                    existingP2p.sendControlJson(buildJsonObject { put("action", "keyframe") }.toString())
                 }
             } else if (forceRestart) {
-                // User tapped quality pill while on relay fallback — re-attempt P2P cleanly!
+                startLanDirect(desiredTarget)
                 startWebRtcP2p(desiredTarget)
             }
             return
         }
 
-        // Initiate WebRTC UDP P2P direct connection (auto-falls back to Cloud Relay after 7s if blocked)
+        // 3. Direct-Only Race: launch LAN Direct (:8766) + WebRTC UDP P2P in parallel!
+        // Whichever direct path connects first wins — NEVER downgrades to slow Cloud Relay!
+        _stateFlow.update { it.copy(linkMode = "connecting", p2pActive = false) }
+        startLanDirect(desiredTarget)
         startWebRtcP2p(desiredTarget)
     }
 
     private fun sendFastControl(nodeId: String, action: String, params: JsonObject): Boolean {
+        val directPayload = buildJsonObject {
+            put("action", action)
+            put("params", params)
+        }
+        if (lanOpen && lanTargetNodeId == nodeId) {
+            if (lanWs?.send(directPayload.toString()) == true) return true
+        }
         val p2p = p2pClient
         if (p2p != null && p2pTargetNodeId == nodeId && p2p.isControlOpen()) {
-            val directPayload = buildJsonObject {
-                put("action", action)
-                put("params", params)
-            }
             if (p2p.sendControlJson(directPayload.toString())) return true
         }
         val ws = webSocket ?: return false
@@ -644,10 +715,6 @@ class RemoteDeviceHubManager(
                 val fromNode = obj["node_id"]?.jsonPrimitive?.content
                 if (fromNode == null || fromNode == p2pTargetNodeId) {
                     closeWebRtcP2p(sendSignal = false)
-                    val activeId = _stateFlow.value.activeScreenNodeId
-                    if (appInForeground && screenSurfaceVisible && !activeId.isNullOrBlank()) {
-                        sendRelayStreamSubscribe(activeId, forceRestart = false)
-                    }
                 }
             }
             "frame" -> {
@@ -683,6 +750,7 @@ class RemoteDeviceHubManager(
                     width = o["width"]?.jsonPrimitive?.intOrNull ?: 0,
                     height = o["height"]?.jsonPrimitive?.intOrNull ?: 0,
                     capabilities = o["capabilities"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty(),
+                    lanUrls = o["lan_urls"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty(),
                     online = o["online"]?.jsonPrimitive?.booleanOrNull ?: true
                 )
             }.getOrNull()?.takeIf { it.nodeId.isNotBlank() }

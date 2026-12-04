@@ -12,6 +12,7 @@
  */
 
 const WebSocket = require("ws");
+const { WebSocketServer } = WebSocket;
 let werift = null;
 try { werift = require("werift"); } catch {}
 const { execFile, execFileSync, spawn } = require("child_process");
@@ -260,7 +261,7 @@ class H264HardwareStreamer {
       if (this.proc !== myProc) return;
       this.proc = null;
       console.log(`[H264] Streamer stopped (code=${code})`);
-      const stillNeeded = streaming || p2pManager.hasActivePeers();
+      const stillNeeded = streaming || p2pManager.hasActivePeers() || lanDirectClients.size > 0;
       if (useDda && !this.sentFirstIdr && Date.now() - startedAt < 5000 && stillNeeded) {
         console.log("[H264] ddagrab zero-copy unavailable, falling back to gdigrab...");
         this.start(ws, fps, quality, true);
@@ -289,14 +290,25 @@ class H264HardwareStreamer {
         this.lastSpsPps = nalBuf;
       }
       const isImportant = (flags & 0x03) !== 0;
-      const sentViaP2p = typeof this.onP2pNal === "function" ? this.onP2pNal(flags, nalBuf) : false;
-      // Only send over Cloud Relay WebSocket when relay streaming is explicitly requested (and not exclusively P2P)
-      if (streaming && useH264Stream && ws && ws.readyState === 1) {
+      const packed = (lanDirectClients.size > 0 || (streaming && useH264Stream))
+        ? this.packBinaryNal(flags, nalBuf)
+        : null;
+      // 1. Direct LAN clients (zero-hop Wi-Fi/LAN 100+ Mbps, immune to VPN!)
+      if (packed && lanDirectClients.size > 0) {
+        for (const lws of lanDirectClients) {
+          if (lws.readyState !== 1) continue;
+          if (!isImportant && lws.bufferedAmount > 524288) continue;
+          lws.send(packed, { binary: true });
+        }
+      }
+      // 2. WebRTC UDP P2P peers (direct LAN/5G hole-punching)
+      if (typeof this.onP2pNal === "function") {
+        this.onP2pNal(flags, nalBuf);
+      }
+      // 3. Cloud Relay fallback (ONLY when explicitly subscribed via relay)
+      if (packed && streaming && useH264Stream && ws && ws.readyState === 1) {
         if (!isImportant && ws.bufferedAmount > 262144) return;
-        ws.send(this.packBinaryNal(flags, nalBuf), { binary: true });
-      } else if (!sentViaP2p && ws && ws.readyState === 1 && streaming) {
-        if (!isImportant && ws.bufferedAmount > 262144) return;
-        ws.send(this.packBinaryNal(flags, nalBuf), { binary: true });
+        ws.send(packed, { binary: true });
       }
     };
 
@@ -504,6 +516,85 @@ const h264Streamer = new H264HardwareStreamer(cfg.name);
 let useH264Stream = false;
 screenStreamer.ensureStarted();
 
+// Direct LAN High-Speed WebSocket Server (:8766) — 0ms cloud hop, 100+ Mbps, 100% immune to VPN!
+const LAN_DIRECT_PORT = 8766;
+const lanDirectClients = new Set();
+
+function collectRealLanUrls() {
+  const urls = [];
+  const ifaces = os.networkInterfaces();
+  for (const [name, addrs] of Object.entries(ifaces)) {
+    const low = name.toLowerCase();
+    // Skip VPN / VirtualBox / WSL / Docker / Loopback virtual adapters
+    if (low.includes("vpn") || low.includes("tun") || low.includes("tap") ||
+        low.includes("virtual") || low.includes("vmware") || low.includes("vbox") ||
+        low.includes("wsl") || low.includes("docker") || low.includes("loopback") ||
+        low.includes("vethernet")) {
+      continue;
+    }
+    for (const a of addrs || []) {
+      if (a.family !== "IPv4" || a.internal) continue;
+      if (a.address.startsWith("169.254.") || a.address.startsWith("192.168.56.") || a.address.startsWith("172.")) continue;
+      urls.push(`ws://${a.address}:${LAN_DIRECT_PORT}`);
+    }
+  }
+  return urls;
+}
+
+const lanDirectUrls = collectRealLanUrls();
+try {
+  const lanWss = new WebSocketServer({ host: "0.0.0.0", port: LAN_DIRECT_PORT, maxPayload: 8 * 1024 * 1024 });
+  console.log(`[LAN Direct] Listening on port ${LAN_DIRECT_PORT} (${lanDirectUrls.join(", ") || "no LAN IP"})`);
+  lanWss.on("connection", (lws) => {
+    let authed = false;
+    const t = setTimeout(() => { if (!authed) lws.close(4001, "Auth timeout"); }, 5000);
+    lws.on("message", async (rawBuf) => {
+      let msg;
+      try { msg = JSON.parse(rawBuf.toString("utf8")); } catch { return; }
+      if (!authed) {
+        clearTimeout(t);
+        if (msg.type !== "auth" || msg.token !== cfg.token) {
+          lws.close(4001, "Unauthorized");
+          return;
+        }
+        authed = true;
+        lanDirectClients.add(lws);
+        const q = String(msg.quality || "hd");
+        lws.send(JSON.stringify({ type: "lan_ok", node_id: cfg.name, width: screenW, height: screenH }));
+        console.log(`[LAN Direct] Client connected! (total=${lanDirectClients.size}, quality=${q})`);
+        if (h264Streamer.isAvailable()) {
+          if (!h264Streamer.proc) {
+            h264Streamer.start(activeWs, 60, q);
+          } else if (h264Streamer.lastSpsPps) {
+            lws.send(h264Streamer.packBinaryNal(0x01, h264Streamer.lastSpsPps), { binary: true });
+          }
+        }
+        return;
+      }
+      if (msg.action === "quality" && msg.quality) {
+        if (h264Streamer.isAvailable()) h264Streamer.start(activeWs, 60, String(msg.quality));
+      } else if (msg.action === "keyframe") {
+        if (h264Streamer.lastSpsPps) {
+          lws.send(h264Streamer.packBinaryNal(0x01, h264Streamer.lastSpsPps), { binary: true });
+        }
+        if (!h264Streamer.proc && h264Streamer.isAvailable()) h264Streamer.start(activeWs, 60, "hd");
+      } else if (msg.action) {
+        await executeRpc(msg.action, msg.params || {});
+      }
+    });
+    lws.on("close", () => {
+      clearTimeout(t);
+      lanDirectClients.delete(lws);
+      console.log(`[LAN Direct] Client disconnected (remaining=${lanDirectClients.size})`);
+      if (!streaming && !p2pManager.hasActivePeers() && lanDirectClients.size === 0) {
+        h264Streamer.stop();
+      }
+    });
+  });
+} catch (e) {
+  console.error("[LAN Direct] Failed to bind port:", e.message);
+}
+
 // WebRTC UDP P2P Manager (Direct LAN + 4G/5G STUN hole-punching, 0 video bandwidth through Cloud Relay!)
 const P2P_CHUNK_MAX = 32000;
 const P2P_ICE_SERVERS = [
@@ -580,6 +671,11 @@ class WebRtcP2pManager {
 
     pc.onIceCandidate.subscribe((cand) => {
       if (!cand || !cand.candidate) return;
+      // Filter out VPN / VirtualBox / WSL virtual host IPs so remote peer punches real LAN or public srflx!
+      const cStr = cand.candidate;
+      if (cStr.includes("typ host") && (cStr.includes(" 192.168.56.") || cStr.includes(" 172.") || cStr.includes(" 10.20."))) {
+        return;
+      }
       if (ws.readyState === 1) {
         ws.send(JSON.stringify({
           type: "rtc_ice",
@@ -889,6 +985,7 @@ function connectLoop() {
       width: screenW,
       height: screenH,
       capabilities: ["shell_exec", "screenshot", "click", "type", "hotkey", "scroll"],
+      lan_urls: lanDirectUrls,
     }));
   });
 

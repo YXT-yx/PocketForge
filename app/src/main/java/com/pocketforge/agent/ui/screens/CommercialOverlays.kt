@@ -2829,7 +2829,11 @@ private fun FullScreenRemoteDesktopDialog(
                             "ultra" -> "超清"
                             else -> "高清"
                         }
-                        val linkTag = if (remoteState.p2pActive) "⚡P2P" else "中继"
+                        val linkTag = when (remoteState.linkMode) {
+                            "lan" -> "⚡局域网"
+                            "p2p" -> "⚡P2P"
+                            else -> "直连中"
+                        }
                         MiniChip(
                             label = if (liveFps > 0) "$linkTag·${liveFps}fps·$qLabel" else "$linkTag·$qLabel",
                             highlight = remoteState.p2pActive

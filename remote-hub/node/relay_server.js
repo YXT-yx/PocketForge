@@ -176,6 +176,7 @@ wss.on("connection", (ws) => {
           width: Number(msg.width || 1920),
           height: Number(msg.height || 1080),
           capabilities: msg.capabilities || ["shell_exec", "screenshot", "click", "type", "hotkey", "scroll"],
+          lan_urls: Array.isArray(msg.lan_urls) ? msg.lan_urls : [],
           connected_at: Date.now(),
         };
         nodes.set(nodeId, { ws, info });
