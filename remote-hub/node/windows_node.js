@@ -125,9 +125,9 @@ while ($true) {
     [PFTouchInput]::mouse_event([uint32]0x8001, $ax, $ay, 0, [UIntPtr]::Zero)
     for ($i = 0; $i -lt $cnt; $i++) {
       [PFTouchInput]::mouse_event($down, $ax, $ay, 0, [UIntPtr]::Zero)
-      Start-Sleep -Milliseconds 18
+      Start-Sleep -Milliseconds 6
       [PFTouchInput]::mouse_event($up, $ax, $ay, 0, [UIntPtr]::Zero)
-      if ($i -lt ($cnt - 1)) { Start-Sleep -Milliseconds 35 }
+      if ($i -lt ($cnt - 1)) { Start-Sleep -Milliseconds 25 }
     }
   } elseif ($cmd -eq 'DOWN' -and $p.Length -ge 3) {
     $ax = [uint32]$p[1]; $ay = [uint32]$p[2]
@@ -149,9 +149,9 @@ while ($true) {
     $up   = if ($btn -eq 'right') { [uint32]0x0010 } elseif ($btn -eq 'middle') { [uint32]0x0040 } else { [uint32]0x0004 }
     for ($i = 0; $i -lt $cnt; $i++) {
       [PFTouchInput]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
-      Start-Sleep -Milliseconds 18
+      Start-Sleep -Milliseconds 6
       [PFTouchInput]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
-      if ($i -lt ($cnt - 1)) { Start-Sleep -Milliseconds 35 }
+      if ($i -lt ($cnt - 1)) { Start-Sleep -Milliseconds 25 }
     }
   } elseif ($cmd -eq 'SCROLL' -and $p.Length -ge 2) {
     $amt = [int]$p[1]

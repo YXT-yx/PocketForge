@@ -8,6 +8,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -2415,11 +2417,14 @@ private fun FullScreenRemoteDesktopDialog(
     var toolbarExpanded by remember { mutableStateOf(true) }
     var showKeyboardBar by remember { mutableStateOf(false) }
     var textInput by remember { mutableStateOf("") }
-    // Control modes: 0 = 直触滑屏 (iPad touch), 1 = 直触拖拽 (hold-drag), 2 = 触控板 (MacBook relative cursor)
+    // Control modes: 0 = 平板直触 (0ms tap + inertial scroll + long-press right/drag + 2-finger right), 1 = 精准拖拽, 2 = 触控板
     var controlMode by remember { mutableStateOf(0) }
     var ripplePoint by remember { mutableStateOf<Triple<Float, Float, Boolean>?>(null) } // (nx, ny, isRight)
     val liveFps by vm.container.remoteDeviceHub.h264Decoder.fpsFlow.collectAsState()
     val remoteState by vm.remoteHubFlow.collectAsState()
+    val gestureScope = rememberCoroutineScope()
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    var inertiaJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
     androidx.compose.runtime.LaunchedEffect(ripplePoint) {
         if (ripplePoint != null) {
@@ -2498,109 +2503,203 @@ private fun FullScreenRemoteDesktopDialog(
                         translationY = panOffset.y
                     )
                     .pointerInput(nodeId, controlMode) {
-                        detectTapGestures(
-                            onTap = { tap ->
-                                val nx = (tap.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                val ny = (tap.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                ripplePoint = Triple(nx, ny, false)
-                                if (controlMode == 2) {
-                                    vm.sendRemoteDesktopCurrentClick(nodeId, button = "left", clicks = 1)
-                                } else {
-                                    vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 1, button = "left")
-                                }
-                            },
-                            onDoubleTap = { tap ->
-                                val nx = (tap.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                val ny = (tap.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                ripplePoint = Triple(nx, ny, false)
-                                if (controlMode == 2) {
-                                    vm.sendRemoteDesktopCurrentClick(nodeId, button = "left", clicks = 2)
-                                } else {
-                                    vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 2, button = "left")
-                                }
-                            },
-                            onLongPress = { tap ->
-                                val nx = (tap.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                val ny = (tap.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                ripplePoint = Triple(nx, ny, true)
-                                if (controlMode == 2) {
-                                    vm.sendRemoteDesktopCurrentClick(nodeId, button = "right", clicks = 1)
-                                } else {
-                                    vm.sendRemoteDesktopClick(nodeId, nx, ny, clicks = 1, button = "right")
-                                }
-                            }
-                        )
-                    }
-                    .pointerInput(nodeId, controlMode, scale) {
-                        if (scale <= 1.02f) {
-                            var lastMoveSentMs = 0L
-                            var lastDragNx = 0.5f
-                            var lastDragNy = 0.5f
+                        // Unified Native Tablet Touch Engine:
+                        // - 0ms instant tap (zero 300ms double-tap wait; quick 2nd tap triggers native Windows double-click!)
+                        // - Single-finger flick = 60Hz smooth inertial momentum scrolling
+                        // - Hold 360ms + haptic = right-click (on lift) OR seamless drag (if finger moves after haptic!)
+                        // - 2-finger tap = instant right-click; 2-finger pinch/pan = passed to outer zoom handler
+                        awaitEachGesture {
+                            val firstDown = awaitFirstDown(requireUnconsumed = false)
+                            inertiaJob?.cancel()
+                            inertiaJob = null
+
+                            val downPos = firstDown.position
+                            val downTime = System.currentTimeMillis()
+                            val startNx = (downPos.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                            val startNy = (downPos.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+
+                            var movedBeyondSlop = false
+                            var multiTouchSeen = false
+                            var twoFingerMoved = false
+                            var twoFingerMidPos = downPos
+                            var longPressFired = false
+                            var draggingLeft = false
+                            var lastNx = startNx
+                            var lastNy = startNy
+                            var lastSendMs = 0L
                             var scrollAccumY = 0f
                             var relAccumX = 0f
                             var relAccumY = 0f
-                            detectDragGestures(
-                                onDragStart = { start ->
-                                    lastDragNx = (start.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                    lastDragNy = (start.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                    scrollAccumY = 0f
-                                    relAccumX = 0f
-                                    relAccumY = 0f
-                                    if (controlMode == 1) {
-                                        vm.sendRemoteDesktopMouse(nodeId, "mouse_down", lastDragNx, lastDragNy)
+                            var lastEventMs = downTime
+                            var smoothVelY = 0f
+
+                            // 360ms hold timer for right-click OR hold-then-drag (tablet native!)
+                            val longPressJob = gestureScope.launch {
+                                kotlinx.coroutines.delay(360L)
+                                if (!movedBeyondSlop && !multiTouchSeen) {
+                                    longPressFired = true
+                                    haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                    ripplePoint = Triple(startNx, startNy, true)
+                                }
+                            }
+
+                            if (controlMode == 1) {
+                                // Explicit drag mode starts mouse_down immediately on movement
+                                longPressJob.cancel()
+                            }
+
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val pressed = event.changes.filter { it.pressed }
+
+                                    if (pressed.size >= 2) {
+                                        multiTouchSeen = true
+                                        longPressJob.cancel()
+                                        if (draggingLeft) {
+                                            draggingLeft = false
+                                            vm.sendRemoteDesktopMouse(nodeId, "mouse_up", lastNx, lastNy)
+                                        }
+                                        val p0 = pressed[0]
+                                        val p1 = pressed[1]
+                                        twoFingerMidPos = androidx.compose.ui.geometry.Offset(
+                                            (p0.position.x + p1.position.x) / 2f,
+                                            (p0.position.y + p1.position.y) / 2f
+                                        )
+                                        if ((p0.position - p0.previousPosition).getDistance() > 6f ||
+                                            (p1.position - p1.previousPosition).getDistance() > 6f
+                                        ) {
+                                            twoFingerMoved = true
+                                        }
+                                        // Do not consume multi-touch moves so outer pinch-zoom works smoothly!
+                                        continue
                                     }
-                                },
-                                onDragEnd = {
-                                    if (controlMode == 1) {
-                                        vm.sendRemoteDesktopMouse(nodeId, "mouse_up", lastDragNx, lastDragNy)
+
+                                    if (pressed.isEmpty()) {
+                                        // All fingers lifted!
+                                        longPressJob.cancel()
+                                        val elapsed = System.currentTimeMillis() - downTime
+                                        if (multiTouchSeen) {
+                                            // 2-finger quick tap -> Instant Right-Click!
+                                            if (!twoFingerMoved && elapsed < 280L) {
+                                                val rx = (twoFingerMidPos.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                                val ry = (twoFingerMidPos.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                                ripplePoint = Triple(rx, ry, true)
+                                                if (controlMode == 2) {
+                                                    vm.sendRemoteDesktopCurrentClick(nodeId, button = "right", clicks = 1)
+                                                } else {
+                                                    vm.sendRemoteDesktopClick(nodeId, rx, ry, clicks = 1, button = "right")
+                                                }
+                                            }
+                                        } else if (draggingLeft) {
+                                            draggingLeft = false
+                                            vm.sendRemoteDesktopMouse(nodeId, "mouse_up", lastNx, lastNy)
+                                        } else if (longPressFired && !movedBeyondSlop) {
+                                            // Held 360ms without dragging -> Right-Click!
+                                            if (controlMode == 2) {
+                                                vm.sendRemoteDesktopCurrentClick(nodeId, button = "right", clicks = 1)
+                                            } else {
+                                                vm.sendRemoteDesktopClick(nodeId, startNx, startNy, clicks = 1, button = "right")
+                                            }
+                                        } else if (!movedBeyondSlop) {
+                                            // 0ms INSTANT TAP (zero 300ms delay!)
+                                            haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                            ripplePoint = Triple(startNx, startNy, false)
+                                            if (controlMode == 2) {
+                                                vm.sendRemoteDesktopCurrentClick(nodeId, button = "left", clicks = 1)
+                                            } else {
+                                                vm.sendRemoteDesktopClick(nodeId, startNx, startNy, clicks = 1, button = "left")
+                                            }
+                                        } else if (controlMode == 0 && !longPressFired && kotlin.math.abs(smoothVelY) > 320f) {
+                                            // Tablet Inertial Momentum Scrolling (60fps exponential decay!)
+                                            val coastNx = lastNx
+                                            val coastNy = lastNy
+                                            var vel = smoothVelY.coerceIn(-4200f, 4200f)
+                                            inertiaJob = gestureScope.launch {
+                                                while (kotlin.math.abs(vel) > 90f) {
+                                                    kotlinx.coroutines.delay(16L)
+                                                    val stepPx = vel * 0.016f
+                                                    val wheelDelta = (stepPx * 2.4f).toInt().coerceIn(-360, 360)
+                                                    if (kotlin.math.abs(wheelDelta) >= 12) {
+                                                        vm.sendRemoteDesktopScroll(nodeId, wheelDelta, coastNx, coastNy)
+                                                    }
+                                                    vel *= 0.89f
+                                                }
+                                            }
+                                        }
+                                        break
                                     }
-                                },
-                                onDragCancel = {
-                                    if (controlMode == 1) {
-                                        vm.sendRemoteDesktopMouse(nodeId, "mouse_up", lastDragNx, lastDragNy)
-                                    }
-                                },
-                                onDrag = { change, dragAmount ->
-                                    change.consume()
+
+                                    // Single finger moving
+                                    if (multiTouchSeen) continue
+                                    val change = pressed.first()
+                                    val delta = change.position - change.previousPosition
+                                    val distFromDown = (change.position - downPos).getDistance()
                                     val nx = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                                     val ny = (change.position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                    lastDragNx = nx
-                                    lastDragNy = ny
+                                    lastNx = nx
+                                    lastNy = ny
+
+                                    if (!movedBeyondSlop && distFromDown > 12f) {
+                                        movedBeyondSlop = true
+                                        longPressJob.cancel()
+                                        if (longPressFired || controlMode == 1) {
+                                            // Seamless Hold-and-Drag (or explicit Drag mode)!
+                                            draggingLeft = true
+                                            vm.sendRemoteDesktopMouse(nodeId, "mouse_down", startNx, startNy)
+                                        }
+                                    }
+
+                                    if (!movedBeyondSlop) continue
+                                    change.consume()
+
                                     val nowMs = System.currentTimeMillis()
-                                    when (controlMode) {
-                                        2 -> {
-                                            // MacBook-style Trackpad relative cursor with subtle speed acceleration
-                                            val speed = kotlin.math.hypot(dragAmount.x.toDouble(), dragAmount.y.toDouble()).toFloat()
-                                            val gain = (1.35f + (speed / 30f).coerceAtMost(1.4f))
-                                            relAccumX += dragAmount.x * gain
-                                            relAccumY += dragAmount.y * gain
-                                            if (nowMs - lastMoveSentMs >= 18L && (kotlin.math.abs(relAccumX) >= 1f || kotlin.math.abs(relAccumY) >= 1f)) {
+                                    val dtMs = (nowMs - lastEventMs).coerceAtLeast(4L)
+                                    lastEventMs = nowMs
+                                    val instVelY = (delta.y / (dtMs / 1000f))
+                                    smoothVelY = smoothVelY * 0.55f + instVelY * 0.45f
+
+                                    when {
+                                        draggingLeft -> {
+                                            if (nowMs - lastSendMs >= 16L) {
+                                                lastSendMs = nowMs
+                                                vm.sendRemoteDesktopMouse(nodeId, "mouse_move", nx, ny)
+                                            }
+                                        }
+                                        controlMode == 2 -> {
+                                            // MacBook Trackpad relative cursor at 60Hz (16ms) with smooth acceleration
+                                            val speed = kotlin.math.hypot(delta.x.toDouble(), delta.y.toDouble()).toFloat()
+                                            val gain = (1.35f + (speed / 28f).coerceAtMost(1.5f))
+                                            relAccumX += delta.x * gain
+                                            relAccumY += delta.y * gain
+                                            if (nowMs - lastSendMs >= 16L && (kotlin.math.abs(relAccumX) >= 1f || kotlin.math.abs(relAccumY) >= 1f)) {
                                                 val dx = relAccumX.roundToInt()
                                                 val dy = relAccumY.roundToInt()
                                                 relAccumX -= dx
                                                 relAccumY -= dy
-                                                lastMoveSentMs = nowMs
+                                                lastSendMs = nowMs
                                                 vm.sendRemoteDesktopRelativeMove(nodeId, dx, dy)
                                             }
                                         }
-                                        1 -> {
-                                            if (nowMs - lastMoveSentMs >= 28L) {
-                                                lastMoveSentMs = nowMs
-                                                vm.sendRemoteDesktopMouse(nodeId, "mouse_move", nx, ny)
-                                            }
-                                        }
                                         else -> {
-                                            scrollAccumY += dragAmount.y
-                                            if (kotlin.math.abs(scrollAccumY) >= 20f && nowMs - lastMoveSentMs >= 40L) {
-                                                val delta = (scrollAccumY * 3.5f).toInt().coerceIn(-480, 480)
+                                            // Tablet 60Hz smooth finger scrolling
+                                            scrollAccumY += delta.y
+                                            if (nowMs - lastSendMs >= 16L && kotlin.math.abs(scrollAccumY) >= 6f) {
+                                                val wheelDelta = (scrollAccumY * 2.8f).toInt().coerceIn(-380, 380)
                                                 scrollAccumY = 0f
-                                                lastMoveSentMs = nowMs
-                                                vm.sendRemoteDesktopScroll(nodeId, delta, nx, ny)
+                                                lastSendMs = nowMs
+                                                vm.sendRemoteDesktopScroll(nodeId, wheelDelta, nx, ny)
                                             }
                                         }
                                     }
                                 }
-                            )
+                            } finally {
+                                longPressJob.cancel()
+                                if (draggingLeft) {
+                                    vm.sendRemoteDesktopMouse(nodeId, "mouse_up", lastNx, lastNy)
+                                }
+                            }
                         }
                     },
                 contentAlignment = Alignment.Center
@@ -2720,9 +2819,9 @@ private fun FullScreenRemoteDesktopDialog(
                             }
                         }
                         val modeLabel = when (controlMode) {
-                            1 -> "直触拖拽"
+                            1 -> "精准拖拽"
                             2 -> "触控板"
-                            else -> "直触滑屏"
+                            else -> "平板直触"
                         }
                         MiniChip(modeLabel, highlight = controlMode != 0) { controlMode = (controlMode + 1) % 3 }
                         val qLabel = when (remoteState.streamQuality) {
