@@ -135,6 +135,150 @@ class ToolRegistry {
             .filter { role in it.allowedRoles }
             .sortedBy { it.name }
             .map { ToolSchemaSpec(it.name, it.description, it.parametersSchema) }
+
+    /**
+     * Prompt-Cache-friendly Deferred Tool Schemas:
+     * Always includes core high-frequency tools + any groups activated in this session,
+     * deterministically sorted by name to maximize cloud KV-cache prefix hits.
+     */
+    fun schemasForRoleWithGroups(
+        role: SubAgentRole,
+        activatedGroups: Set<String>
+    ): List<ToolSchemaSpec> =
+        tools.values
+            .filter { tool ->
+                role in tool.allowedRoles &&
+                    (ToolGroupRouter.groupOf(tool) == ToolGroupRouter.GROUP_CORE ||
+                        ToolGroupRouter.groupOf(tool) in activatedGroups)
+            }
+            .sortedBy { it.name }
+            .map { ToolSchemaSpec(it.name, it.description, it.parametersSchema) }
+
+    /**
+     * Builds a compact 1-line-per-group catalog of currently deferred (not yet loaded) tool groups
+     * so the LLM knows what specialized capabilities can be unlocked on demand via `tool_activate_group`.
+     */
+    fun buildDeferredCatalogHint(activatedGroups: Set<String>): String {
+        val deferredByGroup = tools.values
+            .groupBy { ToolGroupRouter.groupOf(it) }
+            .filterKeys { it != ToolGroupRouter.GROUP_CORE && it !in activatedGroups }
+            .toSortedMap()
+        if (deferredByGroup.isEmpty()) return ""
+        return buildString {
+            appendLine("<DEFERRED_TOOL_GROUPS>")
+            appendLine("以下垂直能力组默认折叠以降低延迟与 Token 消耗；如任务需要，请调用 `tool_activate_group(groups=[...])` 按需解锁完整工具：")
+            for ((group, list) in deferredByGroup) {
+                val label = ToolGroupRouter.groupDescription(group)
+                val sample = list.sortedBy { it.name }.take(4).joinToString(", ") { it.name }
+                appendLine("- `$group` ($label，共 ${list.size} 个工具，如 $sample)")
+            }
+            append("</DEFERRED_TOOL_GROUPS>")
+        }
+    }
+}
+
+/**
+ * Classifies 58+ AgentTools into a small always-on Core group + on-demand vertical groups,
+ * plus safe read-only concurrency detection and zero-turn prompt auto-warming.
+ */
+object ToolGroupRouter {
+    const val GROUP_CORE = "core"
+    const val GROUP_REMOTE = "remote_desktop"
+    const val GROUP_APK = "apk_builder"
+    const val GROUP_GUI = "gui_automator"
+    const val GROUP_DOC = "doc_research"
+    const val GROUP_GITHUB = "github_vcs"
+    const val GROUP_MEDIA = "media_studio"
+    const val GROUP_DEVICE = "device_os"
+    const val GROUP_MCP = "mcp_external"
+
+    private val CORE_TOOL_NAMES = setOf(
+        "plan_update_checklist",
+        "ask_user_question",
+        "tool_activate_group",
+        "delegate_subagent",
+        "workspace_list_files",
+        "workspace_read_file",
+        "workspace_write_file",
+        "core_memory_upsert",
+        "memory_hybrid_search",
+        "memory_store_fact",
+        "skill_crystallize_create",
+        "artifact_read_range",
+        "artifact_grep",
+        "web_multi_search",
+        "web_extract_clean_markdown",
+        "system_privilege_status"
+    )
+
+    private val READ_ONLY_CONCURRENT_TOOLS = setOf(
+        "web_multi_search",
+        "web_extract_clean_markdown",
+        "workspace_list_files",
+        "workspace_read_file",
+        "artifact_read_range",
+        "artifact_grep",
+        "memory_hybrid_search",
+        "system_privilege_status",
+        "device_read_notifications",
+        "device_get_status",
+        "github_search_repos",
+        "github_get_repo",
+        "github_list_issues",
+        "github_read_file",
+        "remote_list_nodes",
+        "remote_desktop_screenshot",
+        "tool_activate_group"
+    )
+
+    fun isConcurrencySafe(tool: AgentTool): Boolean =
+        tool.riskLevel == RiskLevel.SAFE && tool.name in READ_ONLY_CONCURRENT_TOOLS
+
+    fun groupOf(tool: AgentTool): String {
+        val n = tool.name.lowercase()
+        if (n in CORE_TOOL_NAMES) return GROUP_CORE
+        return when {
+            n.startsWith("mcp_") -> GROUP_MCP
+            n.startsWith("remote_") -> GROUP_REMOTE
+            n.startsWith("apk_") -> GROUP_APK
+            n.startsWith("gui_") || n.startsWith("phantom_") || n.startsWith("privileged_") || n.startsWith("accessibility_") -> GROUP_GUI
+            n.startsWith("doc_") || n.startsWith("browser_") || n.startsWith("web_") -> GROUP_DOC
+            n.startsWith("github_") || n.startsWith("git_") -> GROUP_GITHUB
+            n.startsWith("media_") || n.startsWith("image_") || n.startsWith("audio_") || n.startsWith("video_") || n.startsWith("ocr_") -> GROUP_MEDIA
+            n.startsWith("device_") -> GROUP_DEVICE
+            else -> GROUP_CORE
+        }
+    }
+
+    fun groupDescription(group: String): String = when (group) {
+        GROUP_REMOTE -> "远程电脑/云端节点桌面操控与命令"
+        GROUP_APK -> "端侧 Android APK 创建、编译与安装"
+        GROUP_GUI -> "本机无障碍自动操控、离屏虚拟屏与特权 Shell"
+        GROUP_DOC -> "PPTX/PDF/DOCX 文档生成与协同浏览器"
+        GROUP_GITHUB -> "GitHub 仓库检索、Issue/PR 与 Git 版本控制"
+        GROUP_MEDIA -> "图片/音视频生成与媒体处理"
+        GROUP_DEVICE -> "本机通知、日程与系统信息桥接"
+        GROUP_MCP -> "外部挂载的 MCP 扩展工具"
+        else -> "核心基础工具"
+    }
+
+    /**
+     * Zero-turn auto-warm: pre-activates matching vertical groups when the user's prompt
+     * explicitly mentions those capabilities, avoiding an extra activation round-trip.
+     */
+    fun inferGroupsFromPrompt(prompt: String): Set<String> {
+        val low = prompt.lowercase()
+        val out = linkedSetOf<String>()
+        if (Regex("电脑|远程|windows|home-pc|cloud-linux|云端服务器|桌面").containsMatchIn(low)) out += GROUP_REMOTE
+        if (Regex("apk|编译|打包|安卓应用|android\\s*app|安装到手机|造一个app|写个app").containsMatchIn(low)) out += GROUP_APK
+        if (Regex("打开|点击|帮我操作|无障碍|虚拟屏|adb|shizuku|shell|截屏|屏幕|微信|抖音|淘宝|美团|设置").containsMatchIn(low)) out += GROUP_GUI
+        if (Regex("ppt|pptx|pdf|docx|word|幻灯片|演示文稿|报告|浏览器|网页").containsMatchIn(low)) out += GROUP_DOC
+        if (Regex("github|git|仓库|repo|pull request|issue|commit|push|分支").containsMatchIn(low)) out += GROUP_GITHUB
+        if (Regex("图片|画一张|生成图|音频|视频|海报|ocr|识别文字").containsMatchIn(low)) out += GROUP_MEDIA
+        if (Regex("通知|日程|日历|提醒|电量|设备信息").containsMatchIn(low)) out += GROUP_DEVICE
+        if (low.contains("mcp")) out += GROUP_MCP
+        return out
+    }
 }
 
 /**
@@ -402,6 +546,28 @@ object BuiltInCoreTools {
             override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
                 // Handled directly by SessionAgentRuntime for mid-loop coroutine suspension.
                 return ToolOutput(false, "ask_user_question 需在交互式会话运行时中执行。")
+            }
+        },
+        object : AgentTool {
+            override val name = "tool_activate_group"
+            override val category = "Orchestration"
+            override val description = "按需解锁垂直能力组的完整工具 Schema（如 remote_desktop / apk_builder / gui_automator / doc_research / github_vcs / media_studio / device_os / mcp_external）。解锁后本会话持续生效。"
+            override val riskLevel = RiskLevel.SAFE
+            override val parametersSchema: JsonObject = buildJsonObject {
+                put("type", "object")
+                put("properties", buildJsonObject {
+                    put("groups", buildJsonObject {
+                        put("type", "array")
+                        put("description", "要解锁的工具组 ID 列表，例如 [\"doc_research\", \"github_vcs\"]")
+                        put("items", buildJsonObject { put("type", "string") })
+                    })
+                })
+                put("required", buildJsonArray { add(JsonPrimitive("groups")) })
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                // Handled directly by SessionAgentRuntime to mutate session activatedToolGroups.
+                return ToolOutput(false, "tool_activate_group 需在会话运行时中执行。")
             }
         }
     )

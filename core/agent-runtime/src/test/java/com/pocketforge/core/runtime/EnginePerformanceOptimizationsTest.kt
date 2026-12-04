@@ -1,0 +1,83 @@
+package com.pocketforge.core.runtime
+
+import com.pocketforge.core.common.RiskLevel
+import com.pocketforge.core.common.SubAgentRole
+import com.pocketforge.core.llmgateway.ChatMessagePayload
+import com.pocketforge.core.llmgateway.ChatRole
+import com.pocketforge.core.llmgateway.ImageInlinePayload
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class EnginePerformanceOptimizationsTest {
+
+    private fun fakeTool(toolName: String, risk: RiskLevel = RiskLevel.SAFE): AgentTool = object : AgentTool {
+        override val name = toolName
+        override val category = "Test"
+        override val description = "desc_$toolName"
+        override val riskLevel = risk
+        override val parametersSchema: JsonObject = buildJsonObject {}
+        override suspend fun execute(args: JsonObject, context: ToolExecutionContext) = ToolOutput(true, "ok")
+    }
+
+    @Test
+    fun deferredToolSchemasFilterByActivatedGroupsAndAutoWarm() {
+        val reg = ToolRegistry()
+        reg.registerAll(
+            listOf(
+                fakeTool("workspace_read_file"),
+                fakeTool("web_multi_search"),
+                fakeTool("remote_desktop_click", RiskLevel.MODERATE),
+                fakeTool("apk_build_project", RiskLevel.MODERATE),
+                fakeTool("github_search_repos", RiskLevel.SAFE)
+            )
+        )
+
+        // Default: only core tools loaded
+        val coreOnly = reg.schemasForRoleWithGroups(SubAgentRole.LEAD_ORCHESTRATOR, emptySet())
+        assertEquals(listOf("web_multi_search", "workspace_read_file"), coreOnly.map { it.name })
+
+        // Auto-warm from prompt mentioning remote PC & GitHub
+        val inferred = ToolGroupRouter.inferGroupsFromPrompt("帮我查一下 GitHub 仓库并连家里电脑看看")
+        assertTrue(ToolGroupRouter.GROUP_REMOTE in inferred)
+        assertTrue(ToolGroupRouter.GROUP_GITHUB in inferred)
+        assertFalse(ToolGroupRouter.GROUP_APK in inferred)
+
+        val warmed = reg.schemasForRoleWithGroups(SubAgentRole.LEAD_ORCHESTRATOR, inferred)
+        assertEquals(
+            listOf("github_search_repos", "remote_desktop_click", "web_multi_search", "workspace_read_file"),
+            warmed.map { it.name }
+        )
+
+        // Read-only concurrency safety
+        assertTrue(ToolGroupRouter.isConcurrencySafe(reg.get("web_multi_search")!!))
+        assertTrue(ToolGroupRouter.isConcurrencySafe(reg.get("github_search_repos")!!))
+        assertFalse(ToolGroupRouter.isConcurrencySafe(reg.get("remote_desktop_click")!!))
+    }
+
+    @Test
+    fun prunesOlderVisionFramesKeepingLatestTwoAndStripsDeferredCatalog() {
+        val img = ImageInlinePayload("image/jpeg", "AAAA")
+        val history = mutableListOf(
+            ChatMessagePayload(ChatRole.USER, "step1\n<DEFERRED_TOOL_GROUPS>\nhint\n</DEFERRED_TOOL_GROUPS>", images = listOf(img)),
+            ChatMessagePayload(ChatRole.ASSISTANT, "ok1"),
+            ChatMessagePayload(ChatRole.USER, "step2", images = listOf(img)),
+            ChatMessagePayload(ChatRole.USER, "step3", images = listOf(img)),
+            ChatMessagePayload(ChatRole.USER, "step4", images = listOf(img))
+        )
+
+        val savedVision = ContextAutoCompactor.pruneOldVisionFrames(history, keepLatestImageMessages = 2)
+        assertTrue(savedVision > 0)
+        assertTrue(history[0].images.isEmpty())
+        assertTrue(history[2].images.isEmpty())
+        assertEquals(1, history[3].images.size)
+        assertEquals(1, history[4].images.size)
+        assertTrue(history[0].content.contains("已归档前序 1 张视觉截图"))
+
+        ContextAutoCompactor.stripStaleInjectedContext(history, keepLatestUserTurns = 0)
+        assertFalse(history[0].content.contains("<DEFERRED_TOOL_GROUPS>"))
+    }
+}

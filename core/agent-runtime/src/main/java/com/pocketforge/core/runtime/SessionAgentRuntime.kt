@@ -123,6 +123,7 @@ class SessionAgentRuntime(
     private var pendingApprovalDeferred: CompletableDeferred<ApprovalDecision>? = null
     private val askUserMutex = Mutex()
     private var pendingAskUserDeferred: CompletableDeferred<AskUserResponse>? = null
+    private val activatedToolGroups = java.util.Collections.synchronizedSet(linkedSetOf<String>())
     @Volatile
     var onAskUserRequested: ((AskUserRequest) -> Unit)? = null
 
@@ -206,6 +207,7 @@ class SessionAgentRuntime(
         val savedPlan = runCatching { json.decodeFromString<List<TaskPlanStep>>(record.planJson) }.getOrDefault(emptyList())
         _uiMessages.value = savedUi
         compactedMilestones.clear()
+        activatedToolGroups.clear()
         queuePaused = false
         if (record.compactedSummary.isNotBlank()) {
             compactedMilestones += record.compactedSummary
@@ -554,7 +556,11 @@ class SessionAgentRuntime(
         val estChatToks = active.sumOf { (it.estimatedTokens - it.toolRawTokens).coerceAtLeast(40) }
         val sysToks = 2_400
         val memToks = 3_200
-        val schemaToks = (toolRegistry.listAll().size * 180).coerceAtLeast(3_600)
+        val activeSchemaCount = toolRegistry.schemasForRoleWithGroups(
+            SubAgentRole.LEAD_ORCHESTRATOR,
+            activatedToolGroups.toSet()
+        ).size
+        val schemaToks = (activeSchemaCount * 150).coerceAtLeast(1_500)
         val estTotal = sysToks + memToks + schemaToks + estChatToks + toolToks
         val calibratedChatToks = if (lastReportedPromptTokens > 0 && lastReportedPromptTokens > estTotal) {
             estChatToks + (lastReportedPromptTokens - estTotal)
@@ -992,17 +998,22 @@ class SessionAgentRuntime(
         }
 
         // Prompt-Cache-Friendly Architecture:
-        // Attach dynamic memory & live environment snapshot to the user turn ONCE,
-        // keeping the SYSTEM prompt 100% static so KV-cache prefixes hit across all steps!
+        // Auto-warm any vertical tool groups explicitly mentioned in the prompt (zero extra turns),
+        // and attach dynamic memory, live environment & deferred tool catalog to the user turn ONCE.
+        activatedToolGroups.addAll(ToolGroupRouter.inferGroupsFromPrompt(userPrompt))
         val memoryBlock = memoryEngine.buildSystemMemoryPrompt(userPrompt)
         val liveEnvSection = runtimeEnvironmentProvider?.invoke()?.takeIf { it.isNotBlank() }
             ?.let { "### 当前设备实时权限与环境状态（以本实时探测为准）：\n$it" }
             .orEmpty()
+        val deferredCatalog = toolRegistry.buildDeferredCatalogHint(activatedToolGroups.toSet())
         val dynamicTurnContext = buildString {
             if (liveEnvSection.isNotBlank()) {
                 appendLine("<RUNTIME_ENV>")
                 appendLine(liveEnvSection)
                 appendLine("</RUNTIME_ENV>")
+            }
+            if (deferredCatalog.isNotBlank()) {
+                appendLine(deferredCatalog)
             }
             if (memoryBlock.isNotBlank()) {
                 appendLine(memoryBlock)
@@ -1135,7 +1146,12 @@ class SessionAgentRuntime(
                 } else {
                     rawWindow
                 }
-                val schemas = toolRegistry.schemasForRole(SubAgentRole.LEAD_ORCHESTRATOR)
+                // Vision Sliding-Window Pruning: keep only the latest 2 image-bearing messages intact
+                ContextAutoCompactor.pruneOldVisionFrames(conversationHistory, keepLatestImageMessages = 2)
+                val schemas = toolRegistry.schemasForRoleWithGroups(
+                    SubAgentRole.LEAD_ORCHESTRATOR,
+                    activatedToolGroups.toSet()
+                )
                 val steeringAtTurnStart = steeringVersion
 
                 val turnResult = llmClient.streamChatCompletion(
@@ -1729,13 +1745,24 @@ class SessionAgentRuntime(
                 } else if (call.name == "ask_user_question") {
                     // Mid-loop human clarification: never holds executionGate so other sessions stay unblocked.
                     executeAskUserQuestion(parsedArgs)
+                } else if (call.name == "tool_activate_group") {
+                    executeActivateToolGroup(parsedArgs)
                 } else {
-                    // Serialize real tool execution across ALL sessions. LLM streaming/planning
-                    // still runs in parallel; this prevents two APK builds, GUI gestures or
-                    // shared-project writes from interleaving.
-                    executionGate.withLock {
+                    // Auto-activate group if the model invoked a deferred tool directly
+                    val toolGroup = ToolGroupRouter.groupOf(tool)
+                    if (toolGroup != ToolGroupRouter.GROUP_CORE) {
+                        activatedToolGroups.add(toolGroup)
+                    }
+                    if (ToolGroupRouter.isConcurrencySafe(tool)) {
+                        // True parallel execution for read-only / network / search / memory tools!
                         runCatching { tool.execute(parsedArgs, execContext) }
                             .getOrElse { e -> ToolOutput(false, "工具异常 (${e.javaClass.simpleName}): ${e.message}") }
+                    } else {
+                        // Serialize mutating / device / build tools across ALL sessions.
+                        executionGate.withLock {
+                            runCatching { tool.execute(parsedArgs, execContext) }
+                                .getOrElse { e -> ToolOutput(false, "工具异常 (${e.javaClass.simpleName}): ${e.message}") }
+                        }
                     }
                 }
 
@@ -2094,5 +2121,31 @@ class SessionAgentRuntime(
         }.trim()
 
         return ToolOutput(success = true, text = formatted)
+    }
+
+    private fun executeActivateToolGroup(parsedArgs: JsonObject): ToolOutput {
+        val rawGroups = parsedArgs["groups"] as? JsonArray
+        val requested = rawGroups
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()?.takeIf { s -> s.isNotBlank() } }
+            .orEmpty()
+        if (requested.isEmpty()) {
+            return ToolOutput(false, "请提供要解锁的工具组 ID 列表（如 [\"doc_research\", \"github_vcs\"]）。")
+        }
+        val unlockedLines = mutableListOf<String>()
+        for (g in requested) {
+            activatedToolGroups.add(g)
+            val matching = toolRegistry.listAll().filter { ToolGroupRouter.groupOf(it) == g }
+            if (matching.isNotEmpty()) {
+                unlockedLines += "- `$g` (${ToolGroupRouter.groupDescription(g)}): " +
+                    matching.joinToString(", ") { it.name }
+            }
+        }
+        recalculateContextBreakdown()
+        val msg = if (unlockedLines.isNotEmpty()) {
+            "已解锁以下能力组的完整工具 Schema，下一轮可直接调用：\n" + unlockedLines.joinToString("\n")
+        } else {
+            "已记录工具组 ${requested.joinToString(", ")}，但当前设备未注册对应扩展工具。"
+        }
+        return ToolOutput(true, msg)
     }
 }

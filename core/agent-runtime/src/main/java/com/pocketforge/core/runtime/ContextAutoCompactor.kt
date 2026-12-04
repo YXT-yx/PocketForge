@@ -24,6 +24,7 @@ object ContextAutoCompactor {
     private const val TOOL_FOLD_CHAR_THRESHOLD = 280
     private val RUNTIME_ENV_REGEX = Regex("<RUNTIME_ENV>[\\s\\S]*?</RUNTIME_ENV>\\s*", RegexOption.IGNORE_CASE)
     private val MEMORY_CTX_REGEX = Regex("<MEMORY_CONTEXT>[\\s\\S]*?</MEMORY_CONTEXT>\\s*", RegexOption.IGNORE_CASE)
+    private val DEFERRED_TOOLS_REGEX = Regex("<DEFERRED_TOOL_GROUPS>[\\s\\S]*?</DEFERRED_TOOL_GROUPS>\\s*", RegexOption.IGNORE_CASE)
 
     /**
      * Strips stale `<RUNTIME_ENV>` and `<MEMORY_CONTEXT>` blocks from older USER messages,
@@ -37,7 +38,9 @@ object ContextAutoCompactor {
         val userIndices = conversationHistory.indices.filter { idx ->
             val msg = conversationHistory[idx]
             msg.role == ChatRole.USER &&
-                (msg.content.contains("<RUNTIME_ENV>") || msg.content.contains("<MEMORY_CONTEXT>"))
+                (msg.content.contains("<RUNTIME_ENV>") ||
+                    msg.content.contains("<MEMORY_CONTEXT>") ||
+                    msg.content.contains("<DEFERRED_TOOL_GROUPS>"))
         }
         if (userIndices.size <= keepLatestUserTurns) return 0
         val toStrip = userIndices.dropLast(keepLatestUserTurns)
@@ -47,6 +50,7 @@ object ContextAutoCompactor {
             val cleaned = msg.content
                 .replace(RUNTIME_ENV_REGEX, "")
                 .replace(MEMORY_CTX_REGEX, "")
+                .replace(DEFERRED_TOOLS_REGEX, "")
                 .trim()
             if (cleaned.length < msg.content.length) {
                 savedChars += (msg.content.length - cleaned.length)
@@ -54,6 +58,31 @@ object ContextAutoCompactor {
             }
         }
         return savedChars / 3
+    }
+
+    /**
+     * Vision Sliding-Window Pruning:
+     * Keeps only the latest [keepLatestImageMessages] messages with inline screenshots/images
+     * in `conversationHistory`, replacing older Base64 images with a lightweight text marker
+     * so multi-step GUI / Remote Desktop sessions never explode vision tokens or latency.
+     */
+    fun pruneOldVisionFrames(
+        conversationHistory: MutableList<ChatMessagePayload>,
+        keepLatestImageMessages: Int = 2
+    ): Int {
+        val imgIndices = conversationHistory.indices.filter { conversationHistory[it].images.isNotEmpty() }
+        if (imgIndices.size <= keepLatestImageMessages) return 0
+        val toPrune = imgIndices.dropLast(keepLatestImageMessages)
+        var prunedImages = 0
+        for (idx in toPrune) {
+            val msg = conversationHistory[idx]
+            val count = msg.images.size
+            prunedImages += count
+            val note = "\n[已归档前序 $count 张视觉截图，节省上下文]"
+            val nextContent = if (msg.content.contains("[已归档前序")) msg.content else (msg.content + note).trim()
+            conversationHistory[idx] = msg.copy(content = nextContent, images = emptyList())
+        }
+        return prunedImages * 1_200 // approximate vision tokens saved
     }
 
     fun compactInPlace(
@@ -75,10 +104,11 @@ object ContextAutoCompactor {
         val milestoneLines = mutableListOf<String>()
         val transcriptBuilder = StringBuilder()
 
-        // Stage 0: Strip stale <RUNTIME_ENV> / <MEMORY_CONTEXT> from older user turns
+        // Stage 0: Strip stale <RUNTIME_ENV> / <MEMORY_CONTEXT> + prune old vision screenshots
         val staleCtxSaved = stripStaleInjectedContext(conversationHistory, keepLatestUserTurns = 1)
-        if (staleCtxSaved > 0) {
-            savedTokens += staleCtxSaved
+        val visionSaved = pruneOldVisionFrames(conversationHistory, keepLatestImageMessages = 2)
+        if (staleCtxSaved + visionSaved > 0) {
+            savedTokens += (staleCtxSaved + visionSaved)
             didMutateHistory = true
         }
 
