@@ -200,19 +200,13 @@ fun MuseCompanionAvatar(
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
-            }
-            .clip(RoundedCornerShape(percent = 28))
-            .border(
-                width = 0.75.dp,
-                color = if (V5Tokens.isDark) Color(0x33FFFFFF) else Color(0x220F172A),
-                shape = RoundedCornerShape(percent = 28)
-            ),
+            },
         contentAlignment = Alignment.Center
     ) {
         androidx.compose.foundation.Image(
             painter = androidx.compose.ui.res.painterResource(id = com.pocketforge.agent.R.drawable.ic_loom_brand_mark),
             contentDescription = "Loom",
-            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+            contentScale = androidx.compose.ui.layout.ContentScale.Fit,
             modifier = Modifier.fillMaxSize()
         )
     }

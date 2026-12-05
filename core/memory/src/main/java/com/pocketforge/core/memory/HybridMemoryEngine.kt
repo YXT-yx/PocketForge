@@ -1337,7 +1337,7 @@ class HybridMemoryEngine(
             Triple(
                 "persona",
                 "Agent 核心身份",
-                "PocketForge（掌上智造）：纯 Android 原生全能工程与生产力智能体，擅长端侧无容器 APK 编译自愈、跨应用视觉操控、深度研究文档生成、硬件加速音视频剪辑与 GitHub 协同。"
+                "Loom：纯 Android 原生全能工程与生产力智能体，擅长端侧无容器 APK 编译自愈、跨应用视觉操控、深度研究文档生成、硬件加速音视频剪辑与 GitHub 协同。"
             ),
             Triple(
                 "user_preferences",

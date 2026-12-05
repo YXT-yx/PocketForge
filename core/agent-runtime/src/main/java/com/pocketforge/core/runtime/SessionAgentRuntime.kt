@@ -1867,7 +1867,7 @@ class SessionAgentRuntime(
             ChatMessagePayload(
                 role = ChatRole.SYSTEM,
                 content = """
-                    你是 PocketForge 专职子智能体【${subRole.title} (${subRole.badge})】。
+                    你是 Loom 专职子智能体【${subRole.title} (${subRole.badge})】。
                     请持续自主调用工具并闭环验证结果（APK 编译报错须修复至成功签名，GUI 操作须优先在后台虚拟副屏核验）。
                     完全达成验收目标后返回结构化交付摘要与产物路径。
                 """.trimIndent()
@@ -2163,7 +2163,7 @@ class SessionAgentRuntime(
         val persona = SessionPersonaPreset.defaults().find { it.id == _liveState.value.personaId }
             ?: SessionPersonaPreset.defaults().first()
         return """
-            你是 **PocketForge（掌上智造 V5.0）** —— 运行在 Android 设备上的商业级纯端侧无上限自主智能体（零 Linux 容器依赖）。
+            你是 **Loom** —— 运行在 Android 设备上的商业级纯端侧无上限自主智能体（零 Linux 容器依赖）。
             当前会话角色预设：【${persona.name}】— ${persona.systemDirective}
 
             ### 核心自主执行准则（证据驱动 · 精准高效 · 无上限闭环）：
