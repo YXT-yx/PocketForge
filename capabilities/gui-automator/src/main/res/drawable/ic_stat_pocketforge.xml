@@ -1,0 +1,13 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Crisp monochrome Muse AI Spark silhouette (transparent background for Android status-bar Live Updates) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M11.5,2.5C11.75,6.8 14.2,9.25 18.5,9.5C14.2,9.75 11.75,12.2 11.5,16.5C11.25,12.2 8.8,9.75 4.5,9.5C8.8,9.25 11.25,6.8 11.5,2.5Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M18.2,14.2C18.35,16.3 19.5,17.45 21.6,17.6C19.5,17.75 18.35,18.9 18.2,21C18.05,18.9 16.9,17.75 14.8,17.6C16.9,17.45 18.05,16.3 18.2,14.2Z" />
+</vector>

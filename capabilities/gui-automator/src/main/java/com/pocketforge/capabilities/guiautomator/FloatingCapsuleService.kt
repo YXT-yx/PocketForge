@@ -501,14 +501,23 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
                 else -> 0xFFFF6B35.toInt()
             }
 
-            // Short text shown directly inside Samsung One UI 8 status-bar pill next to clock
-            val shortChip = when {
-                pendingApproval != null || pendingAsk != null -> "待确认"
-                isBusy && total > 0 -> "${state.phase.label} $done/$total"
-                isBusy -> state.phase.label
-                state.phase == LoopPhase.COMPLETED -> "已完成"
+            // Concise <= 4-char CJK text so Samsung One UI 8 status-bar pill NEVER clips or truncates
+            val shortPhaseLabel = when (state.phase) {
+                LoopPhase.MEMORY_RECALL -> "回忆中"
+                LoopPhase.PLANNING -> "规划中"
+                LoopPhase.ACTING -> "执行中"
+                LoopPhase.VERIFYING -> "核验中"
+                LoopPhase.REFLECTING -> "反思中"
+                LoopPhase.COMPACTING -> "整理中"
+                LoopPhase.COMPLETED -> "已完成"
                 else -> "Muse"
-            }.take(7)
+            }
+            val shortChip = when {
+                pendingApproval != null -> "待确认"
+                pendingAsk != null -> "待决策"
+                isBusy && total > 0 -> "执行$done/$total"
+                else -> shortPhaseLabel
+            }
 
             val titleText = when {
                 pendingApproval != null -> "待确认 · ${pendingApproval.toolName}"
@@ -540,14 +549,15 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
                 PendingIntent.getActivity(this, 100, it, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             }
 
-            val appIconRes = applicationInfo.icon.takeIf { it != 0 } ?: android.R.drawable.ic_dialog_info
+            val appIconRes = applicationInfo.icon.takeIf { it != 0 } ?: R.drawable.ic_stat_pocketforge
             val progressStyle = Notification.ProgressStyle()
                 .setStyledByProgress(true)
                 .addProgressSegment(Notification.ProgressStyle.Segment(100).setColor(accentColorInt))
                 .setProgress(progressPct)
 
             val builder = Notification.Builder(this, LIVE_CHANNEL_ID)
-                .setSmallIcon(appIconRes)
+                // Use monochrome transparent-background vector icon so Android renders a crisp white spark, never a white square!
+                .setSmallIcon(R.drawable.ic_stat_pocketforge)
                 .setLargeIcon(android.graphics.drawable.Icon.createWithResource(this, appIconRes))
                 .setContentTitle(titleText)
                 .setContentText(subtitleText)
