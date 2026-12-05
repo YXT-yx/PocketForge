@@ -432,23 +432,6 @@ fun AgentChatScreen(
                         }
                     }
 
-                    // Live Transparent Web AI Expert Collaboration Card (Manus/Operator-style live window-attached WebView!)
-                    activeWebExpertTask?.let { expertTask ->
-                        item(key = "muse_web_expert_${expertTask.taskId}") {
-                            MuseWebExpertLiveCard(
-                                task = expertTask,
-                                liveWebView = activeWebExpertWebView,
-                                onOpenFullscreen = { vm.openFullscreenSub(FullscreenSubScreen.WEB_EXPERTS) },
-                                onCopyPrompt = {
-                                    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                                    cm.setPrimaryClip(android.content.ClipData.newPlainText("Prompt", expertTask.prompt))
-                                    vm.showToastMessage("已复制派发 Prompt")
-                                },
-                                onDismiss = { vm.dismissActiveWebExpertTask() }
-                            )
-                        }
-                    }
-
                     // True Bottom Anchor: ensures scrolling to bottom lands BELOW tall Markdown & deliverable cards!
                     item(key = "chat_bottom_anchor") {
                         Spacer(Modifier.height(2.dp))
@@ -500,6 +483,27 @@ fun AgentChatScreen(
                         }
                     }
                 }
+            }
+        }
+
+        // Docked outside LazyColumn to prevent Compose removeViewInLayout focus crash when WebView detaches!
+        activeWebExpertTask?.let { expertTask ->
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+            ) {
+                MuseWebExpertLiveCard(
+                    task = expertTask,
+                    liveWebView = activeWebExpertWebView,
+                    onOpenFullscreen = { vm.openFullscreenSub(FullscreenSubScreen.WEB_EXPERTS) },
+                    onCopyPrompt = {
+                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        cm.setPrimaryClip(android.content.ClipData.newPlainText("Prompt", expertTask.prompt))
+                        vm.showToastMessage("已复制派发 Prompt")
+                    },
+                    onDismiss = { vm.dismissActiveWebExpertTask() }
+                )
             }
         }
 

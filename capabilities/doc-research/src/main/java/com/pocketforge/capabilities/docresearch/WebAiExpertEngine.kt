@@ -786,15 +786,23 @@ class WebAiExpertEngine(
                 }
             } finally {
                 settleRunnable?.let { mainHandler.removeCallbacks(it) }
-                _activeWebViewFlow.value = null
+                // Clear focus BEFORE Compose removes AndroidView so ViewGroup.removeViewInternal never triggers rootViewRequestFocus during composition!
                 mainHandler.post {
+                    runCatching {
+                        holder.isFocusable = false
+                        holder.isFocusableInTouchMode = false
+                        holder.clearFocus()
+                        _activeWebViewFlow.value = null
+                    }
+                }
+                mainHandler.postDelayed({
                     runCatching {
                         (holder.parent as? ViewGroup)?.removeView(holder)
                         holder.removeJavascriptInterface("PFExpertBridge")
                         holder.stopLoading()
                         holder.destroy()
                     }
-                }
+                }, 400L)
             }
         } ?: WebExpertDispatchResult(
             success = false,
