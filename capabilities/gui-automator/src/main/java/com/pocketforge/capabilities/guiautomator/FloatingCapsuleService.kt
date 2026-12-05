@@ -155,6 +155,9 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
                 }
                 return super.onTouchEvent(event)
             }
+        }.apply {
+            setViewTreeLifecycleOwner(this@FloatingCapsuleService)
+            setViewTreeSavedStateRegistryOwner(this@FloatingCapsuleService)
         }
 
         val composeView = ComposeView(this).apply {
