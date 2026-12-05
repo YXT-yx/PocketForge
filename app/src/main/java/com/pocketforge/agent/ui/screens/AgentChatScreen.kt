@@ -1563,7 +1563,7 @@ private fun MuseWebExpertLiveCard(
                     }
                 }
 
-                // Right: sleek 192x96dp proportional live PiP WebView when collapsed (keeps window attached + real isTrusted input!)
+                // Right: true GPU-proportional 192x96dp mini-PiP (renders WebView at 960x480dp desktop viewport & scales to fit!)
                 if (liveWebView != null && !expanded) {
                     Surface(
                         color = V5Tokens.Colors.Bg,
@@ -1573,26 +1573,17 @@ private fun MuseWebExpertLiveCard(
                             .width(192.dp)
                             .height(96.dp)
                     ) {
-                        androidx.compose.runtime.key(liveWebView) {
-                            androidx.compose.ui.viewinterop.AndroidView(
-                                factory = {
-                                    (liveWebView.parent as? android.view.ViewGroup)?.removeView(liveWebView)
-                                    liveWebView.layoutParams = android.view.ViewGroup.LayoutParams(
-                                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                                        android.view.ViewGroup.LayoutParams.MATCH_PARENT
-                                    )
-                                    liveWebView.setInitialScale(28)
-                                    liveWebView
-                                },
-                                update = { wv -> wv.setInitialScale(28) },
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
+                        ProportionalLiveWebViewHost(
+                            webView = liveWebView,
+                            virtualWidthDp = 960,
+                            virtualHeightDp = 480,
+                            modifier = Modifier.fillMaxSize()
+                        )
                     }
                 }
             }
 
-            // Expanded live WebView preview (user-triggered, 230dp with 55% proportional overview zoom)
+            // Expanded live WebView preview (user-triggered, 230dp GPU-proportional view)
             if (liveWebView != null && expanded) {
                 Surface(
                     color = V5Tokens.Colors.Bg,
@@ -1602,24 +1593,76 @@ private fun MuseWebExpertLiveCard(
                         .fillMaxWidth()
                         .height(230.dp)
                 ) {
-                    androidx.compose.runtime.key(liveWebView) {
-                        androidx.compose.ui.viewinterop.AndroidView(
-                            factory = {
-                                (liveWebView.parent as? android.view.ViewGroup)?.removeView(liveWebView)
-                                liveWebView.layoutParams = android.view.ViewGroup.LayoutParams(
-                                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                                    android.view.ViewGroup.LayoutParams.MATCH_PARENT
-                                )
-                                liveWebView.setInitialScale(55)
-                                liveWebView
-                            },
-                            update = { wv -> wv.setInitialScale(55) },
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
+                    ProportionalLiveWebViewHost(
+                        webView = liveWebView,
+                        virtualWidthDp = 1120,
+                        virtualHeightDp = 560,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
             }
         }
+    }
+}
+
+/**
+ * Hosts a live WebView at a full desktop virtual size (e.g. 960x480dp) and scales it down
+ * proportionally on the GPU via scaleX/scaleY to fit any miniature PiP container cleanly —
+ * completely immune to <meta name="viewport" content="width=device-width, initial-scale=1">!
+ */
+@Composable
+private fun ProportionalLiveWebViewHost(
+    webView: android.webkit.WebView,
+    virtualWidthDp: Int,
+    virtualHeightDp: Int,
+    modifier: Modifier = Modifier
+) {
+    androidx.compose.runtime.key(webView, virtualWidthDp) {
+        androidx.compose.ui.viewinterop.AndroidView(
+            factory = { ctx ->
+                object : android.widget.FrameLayout(ctx) {
+                    private val density = ctx.resources.displayMetrics.density
+                    private val vWidthPx = (virtualWidthDp * density).toInt().coerceAtLeast(640)
+                    private val vHeightPx = (virtualHeightDp * density).toInt().coerceAtLeast(360)
+
+                    init {
+                        clipChildren = true
+                        clipToPadding = true
+                        (webView.parent as? android.view.ViewGroup)?.removeView(webView)
+                        addView(webView, LayoutParams(vWidthPx, vHeightPx))
+                    }
+
+                    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                        val w = MeasureSpec.getSize(widthMeasureSpec).coerceAtLeast(1)
+                        val h = MeasureSpec.getSize(heightMeasureSpec).coerceAtLeast(1)
+                        setMeasuredDimension(w, h)
+                        if (childCount > 0) {
+                            getChildAt(0).measure(
+                                MeasureSpec.makeMeasureSpec(vWidthPx, MeasureSpec.EXACTLY),
+                                MeasureSpec.makeMeasureSpec(vHeightPx, MeasureSpec.EXACTLY)
+                            )
+                        }
+                    }
+
+                    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+                        val cw = (right - left).coerceAtLeast(1)
+                        val ch = (bottom - top).coerceAtLeast(1)
+                        if (childCount > 0) {
+                            val child = getChildAt(0)
+                            child.layout(0, 0, vWidthPx, vHeightPx)
+                            val scale = minOf(cw.toFloat() / vWidthPx, ch.toFloat() / vHeightPx)
+                            child.pivotX = 0f
+                            child.pivotY = 0f
+                            child.scaleX = scale
+                            child.scaleY = scale
+                            child.translationX = ((cw - vWidthPx * scale) / 2f).coerceAtLeast(0f)
+                            child.translationY = ((ch - vHeightPx * scale) / 2f).coerceAtLeast(0f)
+                        }
+                    }
+                }
+            },
+            modifier = modifier
+        )
     }
 }
 
