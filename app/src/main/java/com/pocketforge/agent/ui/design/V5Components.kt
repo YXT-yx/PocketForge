@@ -10,6 +10,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -200,36 +201,20 @@ fun MuseCompanionAvatar(
                 scaleX = scale
                 scaleY = scale
             }
-            .clip(RoundedCornerShape(percent = 38))
-            .background(
-                Brush.linearGradient(
-                    colors = listOf(
-                        accentColor,
-                        accentColor.copy(alpha = 0.78f)
-                    )
-                )
+            .clip(RoundedCornerShape(percent = 28))
+            .border(
+                width = 0.75.dp,
+                color = if (V5Tokens.isDark) Color(0x33FFFFFF) else Color(0x220F172A),
+                shape = RoundedCornerShape(percent = 28)
             ),
         contentAlignment = Alignment.Center
     ) {
-        Canvas(modifier = Modifier.fillMaxSize().padding(size * 0.24f)) {
-            val w = this.size.width
-            val h = this.size.height
-            // Friendly warm eyes ("Jolly" / Muse companion motif)
-            val eyeW = w * 0.22f
-            val eyeH = h * 0.44f
-            drawRoundRect(
-                color = Color.White,
-                topLeft = Offset(w * 0.16f, h * 0.28f),
-                size = Size(eyeW, eyeH),
-                cornerRadius = CornerRadius(eyeW / 2f, eyeW / 2f)
-            )
-            drawRoundRect(
-                color = Color.White,
-                topLeft = Offset(w * 0.62f, h * 0.28f),
-                size = Size(eyeW, eyeH),
-                cornerRadius = CornerRadius(eyeW / 2f, eyeW / 2f)
-            )
-        }
+        androidx.compose.foundation.Image(
+            painter = androidx.compose.ui.res.painterResource(id = com.pocketforge.agent.R.drawable.ic_loom_brand_mark),
+            contentDescription = "Loom",
+            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
     }
 }
 

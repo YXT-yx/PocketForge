@@ -673,7 +673,7 @@ private fun MuseWelcomeHero(
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(
-                "嗨，我是 Muse",
+                "嗨，我是 Loom",
                 fontSize = V5Tokens.TypeSize.hero,
                 fontWeight = FontWeight.SemiBold,
                 color = V5Tokens.Colors.TextPrimary,
@@ -887,7 +887,7 @@ private fun MuseAssistantTurn(
             ) {
                 MuseCompanionAvatar(size = 24.dp)
                 Text(
-                    text = msg.modelUsedBadge.ifBlank { "Muse · 掌上智造" },
+                    text = msg.modelUsedBadge.ifBlank { "Loom" },
                     color = V5Tokens.Colors.TextSecondary,
                     fontSize = V5Tokens.TypeSize.caption,
                     fontWeight = FontWeight.Medium
@@ -1186,7 +1186,7 @@ private fun MuseLiveStreamingTurn(
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MuseCompanionAvatar(size = 24.dp, isThinking = true)
             Text(
-                text = "Muse 正在协同",
+                text = "Loom 正在协同",
                 color = V5Tokens.Colors.TextSecondary,
                 fontSize = V5Tokens.TypeSize.caption,
                 fontWeight = FontWeight.Medium
@@ -2440,7 +2440,7 @@ private fun MusePausePointApprovalCard(
             }
             Column {
                 Text("在继续之前，需要你的确认", fontWeight = FontWeight.SemiBold, fontSize = V5Tokens.TypeSize.title)
-                Text("Muse 已在关键步骤暂停，等待你的许可", color = V5Tokens.Colors.TextSecondary, fontSize = V5Tokens.TypeSize.micro)
+                Text("Loom 已在关键步骤暂停，等待你的许可", color = V5Tokens.Colors.TextSecondary, fontSize = V5Tokens.TypeSize.micro)
             }
         }
         Spacer(Modifier.height(12.dp))
@@ -3032,7 +3032,7 @@ private fun MuseComposerDock(
                 Box(modifier = Modifier.weight(1f).padding(vertical = 6.dp)) {
                     if (inputText.isEmpty()) {
                         Text(
-                            text = "像发消息一样告诉 Muse...",
+                            text = "像发消息一样告诉 Loom...",
                             color = V5Tokens.Colors.TextMuted,
                             fontSize = V5Tokens.TypeSize.body
                         )

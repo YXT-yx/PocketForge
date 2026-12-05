@@ -195,7 +195,7 @@ fun V5SessionDrawerSheet(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         MuseCompanionAvatar(size = 30.dp)
                         Text(
-                            "Muse",
+                            "Loom",
                             color = V5Tokens.Colors.TextPrimary,
                             fontSize = 18.sp,
                             fontWeight = FontWeight.SemiBold
@@ -997,7 +997,7 @@ private fun MuseCreateSpaceSheet(vm: MainViewModel) {
             MuseCompanionAvatar(size = 34.dp)
             Column(modifier = Modifier.weight(1f)) {
                 Text("创建专属空间", fontSize = V5Tokens.TypeSize.title, fontWeight = FontWeight.SemiBold)
-                Text("只需说一句话，Muse 会为你搭好独立看板与对话空间", color = V5Tokens.Colors.TextSecondary, fontSize = V5Tokens.TypeSize.micro)
+                Text("只需说一句话，Loom 会为你搭好独立看板与对话空间", color = V5Tokens.Colors.TextSecondary, fontSize = V5Tokens.TypeSize.micro)
             }
             if (draft.sourceFilePaths.isNotEmpty()) {
                 V5Tag("含 ${draft.sourceFilePaths.size} 份文件", color = V5Tokens.Colors.SpaceApk, containerColor = V5Tokens.Colors.SpaceApk.copy(alpha = 0.14f))
@@ -1918,7 +1918,7 @@ private fun V5VirtualCockpitSheet(vm: MainViewModel) {
                 }
                 Spacer(Modifier.height(V5Tokens.Space.md))
                 V5Button(
-                    text = "验证完成，交还 Muse 继续",
+                    text = "验证完成，交还 Loom 继续",
                     onClick = { vm.resumeVirtualAiAfterPin() },
                     modifier = Modifier.fillMaxWidth()
                 )

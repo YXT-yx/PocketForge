@@ -245,7 +245,7 @@ fun MediaControlScreen(
                 ) {
                     V5SettingsGroup(title = "外观与触感") {
                         Column(modifier = Modifier.padding(V5Tokens.Space.lg), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("Muse 界面风格", fontWeight = FontWeight.Medium, fontSize = V5Tokens.TypeSize.body)
+                            Text("Loom 界面风格", fontWeight = FontWeight.Medium, fontSize = V5Tokens.TypeSize.body)
                             V5SegmentedControl(
                                 items = com.pocketforge.agent.ui.design.MuseThemeMode.entries.map { it.label },
                                 selectedIndex = com.pocketforge.agent.ui.design.MuseThemeMode.entries.indexOf(themeMode).coerceAtLeast(0),
