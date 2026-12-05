@@ -8,6 +8,7 @@ import com.pocketforge.core.llmgateway.ImageInlinePayload
 import com.pocketforge.core.llmgateway.ToolSchemaSpec
 import com.pocketforge.core.memory.HybridMemoryEngine
 import com.pocketforge.core.memory.ProceduralSkill
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -16,10 +17,20 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
 data class ToolExecutionContext(
     val sessionId: String,
@@ -204,12 +215,15 @@ object ToolGroupRouter {
         "workspace_edit_file",
         "workspace_delete_file",
         "workspace_move_file",
+        "workspace_copy_file",
         "workspace_mkdir",
+        "workspace_zip_archive",
         "workspace_grep_search",
+        "http_request_and_download",
         "core_memory_upsert",
         "memory_hybrid_search",
-        "memory_store_fact",
-        "skill_crystallize_create",
+        "knowledge_graph_record",
+        "skill_save_sop",
         "artifact_read_range",
         "artifact_grep",
         "web_multi_search",
@@ -228,11 +242,13 @@ object ToolGroupRouter {
         "memory_hybrid_search",
         "system_privilege_status",
         "device_read_notifications",
-        "device_get_status",
+        "device_clipboard_read",
+        "doc_parse_any",
+        "image_offline_ocr",
+        "video_inspect_and_keyframes",
+        "apk_read_target_crashes",
+        "git_status_diff",
         "github_search_repos",
-        "github_get_repo",
-        "github_list_issues",
-        "github_read_file",
         "remote_list_nodes",
         "remote_desktop_screenshot",
         "remote_file_read",
@@ -254,7 +270,7 @@ object ToolGroupRouter {
             n.startsWith("doc_") || n.startsWith("browser_") || n.startsWith("web_") -> GROUP_DOC
             n.startsWith("github_") || n.startsWith("git_") -> GROUP_GITHUB
             n.startsWith("media_") || n.startsWith("image_") || n.startsWith("audio_") || n.startsWith("video_") || n.startsWith("ocr_") -> GROUP_MEDIA
-            n.startsWith("device_") -> GROUP_DEVICE
+            n.startsWith("device_") || n.startsWith("automation_") -> GROUP_DEVICE
             else -> GROUP_CORE
         }
     }
@@ -284,7 +300,7 @@ object ToolGroupRouter {
         if (Regex("ppt|pptx|pdf|docx|word|幻灯片|演示文稿|报告|浏览器|网页").containsMatchIn(low)) out += GROUP_DOC
         if (Regex("github|git|仓库|repo|pull request|issue|commit|push|分支").containsMatchIn(low)) out += GROUP_GITHUB
         if (Regex("图片|画一张|生成图|音频|视频|海报|ocr|识别文字|配音|解说|短视频|剪辑|字幕|bgm|成片|做个视频|出个视频|出视频").containsMatchIn(low)) out += GROUP_MEDIA
-        if (Regex("通知|日程|日历|提醒|电量|设备信息").containsMatchIn(low)) out += GROUP_DEVICE
+        if (Regex("通知|日程|日历|提醒|电量|设备信息|定时|每天|每小时|自动巡检|自动化任务").containsMatchIn(low)) out += GROUP_DEVICE
         if (low.contains("mcp")) out += GROUP_MCP
         return out
     }
@@ -405,6 +421,26 @@ object BuiltInCoreTools {
                     endLine = args.optInt("end_line", 120)
                 )
                 return ToolOutput(true, out)
+            }
+        },
+        object : AgentTool {
+            override val name = "artifact_grep"
+            override val category = "Workspace"
+            override val description = "在被自动折叠的大体积工具输出 (Artifact Blob) 中按关键词或正则表达式精准搜索匹配行，无需逐页翻阅。"
+            override val riskLevel = RiskLevel.SAFE
+            override val parametersSchema = buildToolSchema {
+                stringParam("artifact_id", "折叠摘要中提供的 artifact_id", required = true)
+                stringParam("query", "搜索关键词或正则表达式（忽略大小写）", required = true)
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val artifactId = args.reqString("artifact_id")
+                val query = args.optString("query").ifEmpty { args.optString("keyword") }
+                if (artifactId.isEmpty() || query.isEmpty()) {
+                    return ToolOutput(false, "检索失败：请同时提供 artifact_id 与 query。")
+                }
+                val out = context.artifactStore.grepArtifact(artifactId, query)
+                return ToolOutput(!out.startsWith("Artifact not found:"), out)
             }
         },
         object : AgentTool {
@@ -683,6 +719,265 @@ object BuiltInCoreTools {
                     ToolOutput(true, "已创建目录：`$rel`")
                 } else {
                     ToolOutput(false, "创建目录失败：`$rel`")
+                }
+            }
+        },
+        object : AgentTool {
+            override val name = "workspace_copy_file"
+            override val category = "Workspace"
+            override val description = "复制工作区内的文件或目录到目标路径（自动创建父目录，保留源文件）。"
+            override val riskLevel = RiskLevel.MODERATE
+            override val parametersSchema = buildToolSchema {
+                stringParam("source_path", "源相对工作区路径（文件或目录）", required = true)
+                stringParam("dest_path", "目标相对工作区路径", required = true)
+                booleanParam("overwrite", "目标已存在时是否覆盖，默认 false")
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val srcRel = args.reqString("source_path").trim()
+                val dstRel = args.reqString("dest_path").trim()
+                val overwrite = args.optBoolean("overwrite", false)
+                val src = resolveExistingWorkspaceFile(srcRel, context)
+                if (!src.exists()) return ToolOutput(false, "复制失败：源路径不存在 ($srcRel)")
+                val dst = context.workspace.resolveSafePath(dstRel)
+                if (dst.exists() && !overwrite) {
+                    return ToolOutput(false, "复制失败：目标已存在 ($dstRel)，如需覆盖请传 overwrite=true")
+                }
+                dst.parentFile?.mkdirs()
+                val ok = runCatching {
+                    if (src.isDirectory) {
+                        src.copyRecursively(dst, overwrite = overwrite)
+                    } else {
+                        src.copyTo(dst, overwrite = overwrite)
+                        true
+                    }
+                }.getOrDefault(false)
+                return if (ok) {
+                    ToolOutput(true, "已复制：`$srcRel` -> `$dstRel`")
+                } else {
+                    ToolOutput(false, "复制失败：`$srcRel` -> `$dstRel`")
+                }
+            }
+        },
+        object : AgentTool {
+            override val name = "workspace_zip_archive"
+            override val category = "Workspace"
+            override val description = "压缩打包工作区文件/目录为 .zip 归档，或将 .zip 压缩包安全解压到指定目录（内置 Zip-Slip 越界防护）。"
+            override val riskLevel = RiskLevel.MODERATE
+            override val parametersSchema = buildToolSchema {
+                stringParam("action", "操作类型：compress（打包压缩）或 extract（解压）", required = true, enumValues = listOf("compress", "extract"))
+                stringParam("archive_path", "zip 压缩包的相对工作区路径，如 deliverables/bundle.zip", required = true)
+                stringParam("source_paths", "compress 模式下待打包的源路径，多个路径用 `|` 分隔，如 reports/a.pdf|assets/logo.png")
+                stringParam("dest_dir", "extract 模式下的解压目标目录相对路径，如 unpacked/pkg")
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val action = args.reqString("action").lowercase()
+                val archiveRel = args.reqString("archive_path").trim()
+                if (archiveRel.isEmpty()) return ToolOutput(false, "archive_path 不能为空")
+
+                return when (action) {
+                    "compress" -> {
+                        val rawSources = args.reqString("source_paths")
+                            .split("|", "\n")
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                        if (rawSources.isEmpty()) {
+                            return ToolOutput(false, "compress 模式需提供 source_paths（可用 | 分隔多个文件或目录）")
+                        }
+                        val archiveFile = context.workspace.resolveSafePath(archiveRel)
+                        archiveFile.parentFile?.mkdirs()
+                        var entryCount = 0
+                        val err = runCatching {
+                            ZipOutputStream(BufferedOutputStream(FileOutputStream(archiveFile))).use { zos ->
+                                fun addFile(file: File, entryName: String) {
+                                    if (file.canonicalFile == archiveFile.canonicalFile) return
+                                    if (file.isDirectory) {
+                                        val children = file.listFiles().orEmpty().sortedBy { it.name }
+                                        if (children.isEmpty()) {
+                                            zos.putNextEntry(ZipEntry("${entryName.trimEnd('/')}/"))
+                                            zos.closeEntry()
+                                        } else {
+                                            children.forEach { child ->
+                                                addFile(child, "${entryName.trimEnd('/')}/${child.name}")
+                                            }
+                                        }
+                                    } else if (file.isFile) {
+                                        zos.putNextEntry(ZipEntry(entryName.replace('\\', '/')))
+                                        BufferedInputStream(FileInputStream(file)).use { it.copyTo(zos) }
+                                        zos.closeEntry()
+                                        entryCount++
+                                    }
+                                }
+                                for (srcRel in rawSources) {
+                                    val src = resolveExistingWorkspaceFile(srcRel, context)
+                                    if (!src.exists()) throw IllegalArgumentException("源路径不存在: $srcRel")
+                                    addFile(src, src.name)
+                                }
+                            }
+                        }.exceptionOrNull()
+                        if (err != null) {
+                            ToolOutput(false, "压缩失败：${err.message}")
+                        } else {
+                            ToolOutput(
+                                success = true,
+                                text = "已打包压缩 `$archiveRel`（共 $entryCount 个文件，大小 ${archiveFile.length()} 字节）",
+                                generatedFilePath = archiveFile.absolutePath
+                            )
+                        }
+                    }
+
+                    "extract" -> {
+                        val archiveFile = resolveExistingWorkspaceFile(archiveRel, context)
+                        if (!archiveFile.exists() || !archiveFile.isFile) {
+                            return ToolOutput(false, "解压失败：压缩包不存在 ($archiveRel)")
+                        }
+                        val destRel = args.optString("dest_dir", archiveFile.nameWithoutExtension)
+                        val destDir = context.workspace.resolveSafePath(destRel).apply { mkdirs() }
+                        val canonicalDest = destDir.canonicalPath + File.separator
+                        var extracted = 0
+                        val err = runCatching {
+                            ZipInputStream(BufferedInputStream(FileInputStream(archiveFile))).use { zis ->
+                                var entry = zis.nextEntry
+                                while (entry != null) {
+                                    val outFile = File(destDir, entry.name)
+                                    val outCanon = outFile.canonicalPath
+                                    if (!outCanon.startsWith(canonicalDest) && outCanon != destDir.canonicalPath) {
+                                        throw SecurityException("拦截 Zip-Slip 越界路径: ${entry.name}")
+                                    }
+                                    if (entry.isDirectory) {
+                                        outFile.mkdirs()
+                                    } else {
+                                        outFile.parentFile?.mkdirs()
+                                        BufferedOutputStream(FileOutputStream(outFile)).use { bos ->
+                                            zis.copyTo(bos)
+                                        }
+                                        extracted++
+                                    }
+                                    zis.closeEntry()
+                                    entry = zis.nextEntry
+                                }
+                            }
+                        }.exceptionOrNull()
+                        if (err != null) {
+                            ToolOutput(false, "解压失败：${err.message}")
+                        } else {
+                            ToolOutput(true, "已安全解压 `$archiveRel` -> `$destRel`（共解压 $extracted 个文件）")
+                        }
+                    }
+
+                    else -> ToolOutput(false, "不支持的 action：$action，仅支持 compress 或 extract。")
+                }
+            }
+        },
+        object : AgentTool {
+            override val name = "http_request_and_download"
+            override val category = "Network"
+            override val description = "发起直接 HTTP/HTTPS 请求（GET/POST/PUT/DELETE 调用 REST JSON API 或 Webhook），或将远程图片、音频/BGM、ZIP 等二进制文件直接下载保存到工作区。"
+            override val riskLevel = RiskLevel.SAFE
+            override val parametersSchema = buildToolSchema {
+                stringParam("url", "完整的 http:// 或 https:// URL", required = true)
+                stringParam("method", "HTTP 方法，默认 GET", enumValues = listOf("GET", "POST", "PUT", "DELETE", "HEAD"))
+                stringParam("headers_json", "可选：JSON 对象格式的自定义请求头，例如 {\"Authorization\":\"Bearer ...\"}")
+                stringParam("body", "可选：POST/PUT 请求体文本（通常为 JSON 字符串）")
+                stringParam("save_to_path", "可选：若指定相对工作区路径（如 assets/bgm.mp3），则以二进制流直接下载保存文件并返回大小与路径")
+                intParam("timeout_sec", "超时秒数，默认 30（上限 120）")
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val urlStr = args.reqString("url")
+                if (!urlStr.startsWith("http://") && !urlStr.startsWith("https://")) {
+                    return ToolOutput(false, "URL 必须以 http:// 或 https:// 开头")
+                }
+                val method = args.optString("method", "GET").uppercase()
+                val headersRaw = args.optString("headers_json")
+                val body = (args["body"] as? JsonPrimitive)?.contentOrNull
+                val saveToPath = args.optString("save_to_path")
+                val timeoutMs = args.optInt("timeout_sec", 30).coerceIn(3, 120) * 1000
+
+                val customHeaders = mutableMapOf<String, String>()
+                if (headersRaw.isNotEmpty()) {
+                    runCatching {
+                        val obj = Json.parseToJsonElement(headersRaw).jsonObject
+                        obj.forEach { (k, v) ->
+                            customHeaders[k] = v.jsonPrimitive.content
+                        }
+                    }.onFailure {
+                        return ToolOutput(false, "headers_json 解析失败：${it.message}")
+                    }
+                }
+
+                return runCatching {
+                    var currentUrl = urlStr
+                    var conn: HttpURLConnection? = null
+                    var statusCode = 0
+                    for (redirectHop in 0..4) {
+                        val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                            requestMethod = method
+                            connectTimeout = timeoutMs
+                            readTimeout = timeoutMs
+                            instanceFollowRedirects = false
+                            setRequestProperty("User-Agent", "PocketForge-Agent/2.0")
+                            customHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
+                            if (body != null && method in setOf("POST", "PUT", "DELETE")) {
+                                doOutput = true
+                                if (customHeaders.keys.none { it.equals("Content-Type", ignoreCase = true) }) {
+                                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                                }
+                                outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                            }
+                        }
+                        statusCode = c.responseCode
+                        if (statusCode in setOf(301, 302, 303, 307, 308)) {
+                            val loc = c.getHeaderField("Location")
+                            c.disconnect()
+                            if (loc.isNullOrBlank()) {
+                                conn = c
+                                break
+                            }
+                            currentUrl = URL(URL(currentUrl), loc).toString()
+                            continue
+                        }
+                        conn = c
+                        break
+                    }
+                    val finalConn = conn ?: return ToolOutput(false, "HTTP 连接未能建立")
+                    try {
+                        val contentType = finalConn.contentType ?: "application/octet-stream"
+                        val stream = if (statusCode in 200..299) finalConn.inputStream else (finalConn.errorStream ?: finalConn.inputStream)
+                        if (saveToPath.isNotEmpty() && statusCode in 200..299) {
+                            val outFile = context.workspace.resolveSafePath(saveToPath)
+                            outFile.parentFile?.mkdirs()
+                            var totalBytes = 0L
+                            stream.use { input ->
+                                BufferedOutputStream(FileOutputStream(outFile)).use { output ->
+                                    val buf = ByteArray(16 * 1024)
+                                    while (true) {
+                                        val n = input.read(buf)
+                                        if (n < 0) break
+                                        output.write(buf, 0, n)
+                                        totalBytes += n
+                                    }
+                                }
+                            }
+                            ToolOutput(
+                                success = true,
+                                text = "HTTP $statusCode 下载成功：`$saveToPath` (${totalBytes} 字节, Content-Type: $contentType)",
+                                generatedFilePath = outFile.absolutePath
+                            )
+                        } else {
+                            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                            val clipped = if (text.length > 16_000) text.take(16_000) + "\n...[响应过长已截断，共 ${text.length} 字符]" else text
+                            ToolOutput(
+                                success = statusCode in 200..299,
+                                text = "HTTP $statusCode ($contentType)\n$clipped"
+                            )
+                        }
+                    } finally {
+                        finalConn.disconnect()
+                    }
+                }.getOrElse { e ->
+                    ToolOutput(false, "HTTP 请求失败：${e.message ?: e::class.java.simpleName}")
                 }
             }
         },

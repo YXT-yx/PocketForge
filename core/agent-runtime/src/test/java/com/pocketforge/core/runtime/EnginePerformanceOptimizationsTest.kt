@@ -102,4 +102,43 @@ class EnginePerformanceOptimizationsTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun builtInCoreToolsIncludeCompleteFileArchiveHttpAndArtifactGrep() {
+        val coreTools = BuiltInCoreTools.createAll().associateBy { it.name }
+        val expected = listOf(
+            "artifact_read_range",
+            "artifact_grep",
+            "workspace_list_files",
+            "workspace_read_file",
+            "workspace_write_file",
+            "workspace_edit_file",
+            "workspace_delete_file",
+            "workspace_move_file",
+            "workspace_copy_file",
+            "workspace_mkdir",
+            "workspace_zip_archive",
+            "workspace_grep_search",
+            "http_request_and_download"
+        )
+        expected.forEach { name ->
+            assertTrue("Missing core tool: $name", coreTools.containsKey(name))
+            assertEquals(ToolGroupRouter.GROUP_CORE, ToolGroupRouter.groupOf(coreTools[name]!!))
+        }
+        assertEquals(ToolGroupRouter.GROUP_DEVICE, ToolGroupRouter.groupOf(fakeTool("automation_manage", RiskLevel.MODERATE)))
+        assertTrue(ToolGroupRouter.GROUP_DEVICE in ToolGroupRouter.inferGroupsFromPrompt("帮我建一个每天早上的定时任务"))
+        assertTrue(ToolGroupRouter.isConcurrencySafe(coreTools["artifact_grep"]!!))
+
+        val tmpDir = java.nio.file.Files.createTempDirectory("pf_art_grep").toFile()
+        try {
+            val store = com.pocketforge.core.common.ArtifactBlobStore(tmpDir, foldThresholdChars = 40)
+            val big = (1..20).joinToString("\n") { i -> if (i == 13) "FATAL ERROR: boom_token_13" else "normal line $i padding text" }
+            val folded = store.foldIfLarge("test_tool", big)
+            assertTrue(folded.wasFolded)
+            val grepRes = store.grepArtifact(folded.artifactId, "boom_token_13")
+            assertTrue(grepRes.contains("L13:"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }

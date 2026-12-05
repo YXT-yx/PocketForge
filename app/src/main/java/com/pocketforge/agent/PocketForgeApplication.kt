@@ -87,6 +87,7 @@ class AppContainer(context: Context) {
         registerAll(GuiAutomatorTools.createAll(appContext, phantomVirtualEngine))
         registerAll(com.pocketforge.agent.service.NativeDeviceOsTools.createAll(appContext))
         registerAll(com.pocketforge.agent.service.RemoteDeviceTools.createAll(remoteDeviceHub))
+        registerAll(com.pocketforge.agent.service.AutomationTools.createAll(appContext, automationStore))
     }
 
     val agentLoop = DurableAgentLoop(
@@ -157,7 +158,7 @@ class AppContainer(context: Context) {
                 val hubState = remoteDeviceHub.stateFlow.value
                 if (hubState.connected && hubState.nodes.isNotEmpty()) {
                     val summary = hubState.nodes.joinToString("、") { "${it.name}(node_id=`${it.nodeId}`)" }
-                    appendLine("- **多端互联设备**: 已连云中枢，在线设备：$summary（可调用 `remote_shell_exec` / `remote_desktop_screenshot` / `remote_desktop_click` / `remote_desktop_type` 远程操控）")
+                    appendLine("- **多端互联设备**: 已连云中枢，在线设备：$summary（可调用 `remote_shell_exec` / `remote_file_read` / `remote_file_write` / `remote_file_edit` / `remote_file_delete` / `remote_grep_search` / `remote_desktop_screenshot` / `remote_desktop_click` / `remote_desktop_type` / `remote_desktop_hotkey` 远程操控）")
                 }
             }
         }

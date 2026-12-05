@@ -1101,6 +1101,111 @@ object RemoteDeviceTools {
                     res["output"]?.jsonPrimitive?.content.orEmpty()
                 )
             }
+        },
+        object : AgentTool {
+            override val name = "remote_file_write"
+            override val category = "remote_devices"
+            override val description = "在远程 Windows 电脑上新建或完整覆写文本/代码/配置文件（自动创建父目录，零 PowerShell 转义问题）。"
+            override val parametersSchema = buildJsonObject {
+                put("type", "object")
+                put("properties", buildJsonObject {
+                    put("node_id", buildJsonObject { put("type", "string"); put("description", "节点 ID，如 home-pc") })
+                    put("path", buildJsonObject { put("type", "string"); put("description", "远程文件绝对路径，如 d:/AI/project/notes.md") })
+                    put("content", buildJsonObject { put("type", "string"); put("description", "完整 UTF-8 文件内容") })
+                })
+                put("required", buildJsonArray {
+                    add(JsonPrimitive("node_id"))
+                    add(JsonPrimitive("path"))
+                    add(JsonPrimitive("content"))
+                })
+            }
+            override val riskLevel = RiskLevel.MODERATE
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val nodeId = args.optString("node_id")
+                val res = hub.requestRpc(
+                    nodeId = nodeId,
+                    action = "file_write",
+                    params = buildJsonObject {
+                        put("path", args.optString("path"))
+                        put("content", args["content"]?.jsonPrimitive?.content.orEmpty())
+                    },
+                    timeoutMs = 15_000L
+                ) ?: return ToolOutput(false, "远程写入文件超时或未连接")
+                return ToolOutput(
+                    res["success"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    res["output"]?.jsonPrimitive?.content.orEmpty()
+                )
+            }
+        },
+        object : AgentTool {
+            override val name = "remote_file_delete"
+            override val category = "remote_devices"
+            override val description = "删除远程 Windows 电脑上的文件或目录（默认安全移入同级 `_pf_trash/` 回收站；传 permanent=true 彻底删除）。"
+            override val parametersSchema = buildJsonObject {
+                put("type", "object")
+                put("properties", buildJsonObject {
+                    put("node_id", buildJsonObject { put("type", "string"); put("description", "节点 ID，如 home-pc") })
+                    put("path", buildJsonObject { put("type", "string"); put("description", "待删除的远程文件或目录绝对路径") })
+                    put("permanent", buildJsonObject { put("type", "boolean"); put("description", "是否彻底删除，默认 false（安全移入 _pf_trash）") })
+                })
+                put("required", buildJsonArray {
+                    add(JsonPrimitive("node_id"))
+                    add(JsonPrimitive("path"))
+                })
+            }
+            override val riskLevel = RiskLevel.MODERATE
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val nodeId = args.optString("node_id")
+                val res = hub.requestRpc(
+                    nodeId = nodeId,
+                    action = "file_delete",
+                    params = buildJsonObject {
+                        put("path", args.optString("path"))
+                        put("permanent", args["permanent"]?.jsonPrimitive?.booleanOrNull ?: false)
+                    },
+                    timeoutMs = 15_000L
+                ) ?: return ToolOutput(false, "远程删除文件超时或未连接")
+                return ToolOutput(
+                    res["success"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    res["output"]?.jsonPrimitive?.content.orEmpty()
+                )
+            }
+        },
+        object : AgentTool {
+            override val name = "remote_desktop_hotkey"
+            override val category = "remote_devices"
+            override val description = "向远程 Windows 电脑发送系统/应用组合快捷键（如 ctrl+c、ctrl+v、ctrl+s、alt+tab、ctrl+shift+s、enter、esc）。"
+            override val parametersSchema = buildJsonObject {
+                put("type", "object")
+                put("properties", buildJsonObject {
+                    put("node_id", buildJsonObject { put("type", "string"); put("description", "节点 ID，如 home-pc") })
+                    put("keys", buildJsonObject { put("type", "string"); put("description", "快捷键组合，用 + 连接，如 ctrl+s、alt+tab、ctrl+w、enter") })
+                })
+                put("required", buildJsonArray {
+                    add(JsonPrimitive("node_id"))
+                    add(JsonPrimitive("keys"))
+                })
+            }
+            override val riskLevel = RiskLevel.SAFE
+            override val allowedRoles = setOf(SubAgentRole.LEAD_ORCHESTRATOR, SubAgentRole.GUI_NAVIGATOR)
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val nodeId = args.optString("node_id")
+                val keys = args.optString("keys")
+                if (keys.isBlank()) return ToolOutput(false, "请提供 keys 参数，如 ctrl+s")
+                val res = hub.requestRpc(
+                    nodeId = nodeId,
+                    action = "hotkey",
+                    params = buildJsonObject { put("keys", keys) },
+                    timeoutMs = 10_000L
+                ) ?: return ToolOutput(false, "远程快捷键超时或未连接")
+                return ToolOutput(
+                    res["success"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    res["output"]?.jsonPrimitive?.content.orEmpty()
+                )
+            }
         }
     )
 }

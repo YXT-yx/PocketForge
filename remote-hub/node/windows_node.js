@@ -1014,6 +1014,43 @@ Add-Type -AssemblyName System.Windows.Forms
     }
   }
 
+  if (action === "file_write") {
+    const filePath = String(params.path || "").trim();
+    const content = String(params.content ?? "");
+    if (!filePath) return { success: false, output: "Missing path" };
+    try {
+      const resolved = path.resolve(filePath);
+      fs.mkdirSync(path.dirname(resolved), { recursive: true });
+      fs.writeFileSync(resolved, content, "utf8");
+      return { success: true, output: `Written ${resolved} (${content.length} chars)` };
+    } catch (e) {
+      return { success: false, output: `file_write error: ${e.message}` };
+    }
+  }
+
+  if (action === "file_delete") {
+    const filePath = String(params.path || "").trim();
+    const permanent = Boolean(params.permanent);
+    if (!filePath) return { success: false, output: "Missing path" };
+    try {
+      const resolved = path.resolve(filePath);
+      if (!fs.existsSync(resolved)) {
+        return { success: false, output: `Path not found: ${resolved}` };
+      }
+      if (!permanent) {
+        const trashDir = path.join(path.dirname(resolved), "_pf_trash");
+        fs.mkdirSync(trashDir, { recursive: true });
+        const dest = path.join(trashDir, `${Date.now()}_${path.basename(resolved)}`);
+        fs.renameSync(resolved, dest);
+        return { success: true, output: `Moved to trash: ${resolved} -> ${dest}` };
+      }
+      fs.rmSync(resolved, { recursive: true, force: true });
+      return { success: true, output: `Permanently deleted: ${resolved}` };
+    } catch (e) {
+      return { success: false, output: `file_delete error: ${e.message}` };
+    }
+  }
+
   if (action === "grep_search") {
     const rootPath = String(params.path || ".").trim();
     const query = String(params.query || "");
@@ -1112,7 +1149,7 @@ function connectLoop() {
       has_screen: true,
       width: screenW,
       height: screenH,
-      capabilities: ["shell_exec", "screenshot", "click", "type", "hotkey", "scroll"],
+      capabilities: ["shell_exec", "screenshot", "click", "type", "hotkey", "scroll", "file_read", "file_write", "file_edit", "file_delete", "grep_search"],
       lan_urls: lanDirectUrls,
     }));
   });

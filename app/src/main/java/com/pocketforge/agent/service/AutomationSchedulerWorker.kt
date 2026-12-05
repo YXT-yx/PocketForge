@@ -24,6 +24,9 @@ import com.pocketforge.core.llmgateway.ChatMessagePayload
 import com.pocketforge.core.llmgateway.ChatRole
 import com.pocketforge.core.runtime.AutomationRule
 import com.pocketforge.core.runtime.AutomationRuleStore
+import com.pocketforge.core.runtime.optBoolean
+import com.pocketforge.core.runtime.optInt
+import com.pocketforge.core.runtime.reqString
 import java.util.concurrent.TimeUnit
 
 /**
@@ -275,4 +278,125 @@ class AutomationSchedulerWorker(
             }
         }
     }
+}
+
+object AutomationTools {
+    fun createAll(
+        appContext: Context,
+        store: AutomationRuleStore
+    ): List<com.pocketforge.core.runtime.AgentTool> = listOf(
+        object : com.pocketforge.core.runtime.AgentTool {
+            override val name = "automation_manage"
+            override val category = "Automation"
+            override val description = "通过自然语言管理 PocketForge 后台定时自动化任务：查看现有任务列表、新建周期/每日定点任务、启停任务、立即触发运行或删除任务。"
+            override val riskLevel = com.pocketforge.core.common.RiskLevel.MODERATE
+            override val parametersSchema = com.pocketforge.core.runtime.buildToolSchema {
+                stringParam(
+                    "action",
+                    "操作类型：list（查看全部）、create（新建）、toggle（启用/暂停）、delete（删除）、run_now（立即运行一次）",
+                    required = true,
+                    enumValues = listOf("list", "create", "toggle", "delete", "run_now")
+                )
+                stringParam("rule_id", "toggle / delete / run_now 必填的规则 ID（可先通过 list 获取）")
+                stringParam("name", "create 必填：任务名称，如「每日 AI 早报」")
+                stringParam("prompt", "create 必填：到点后自动执行的完整指令")
+                booleanParam("use_daily_time", "create 可选：true 表示每天固定时刻执行；false 表示按间隔分钟数循环（默认 false）")
+                intParam("daily_hour", "create 可选：每日执行小时 (0-23)，默认 8")
+                intParam("daily_minute", "create 可选：每日执行分钟 (0-59)，默认 30")
+                intParam("interval_minutes", "create 可选：循环间隔分钟数（>=15），默认 360（每 6 小时）")
+                booleanParam("enabled", "toggle 必填 / create 可选：是否启用，默认 true")
+            }
+
+            override suspend fun execute(
+                args: kotlinx.serialization.json.JsonObject,
+                context: com.pocketforge.core.runtime.ToolExecutionContext
+            ): com.pocketforge.core.runtime.ToolOutput {
+                val action = args.reqString("action").lowercase()
+                return when (action) {
+                    "list" -> {
+                        val rules = store.rulesFlow.value
+                        if (rules.isEmpty()) {
+                            com.pocketforge.core.runtime.ToolOutput(true, "当前尚未配置任何定时自动化任务。")
+                        } else {
+                            val text = buildString {
+                                appendLine("共 ${rules.size} 个定时自动化任务：")
+                                rules.forEach { r ->
+                                    val sched = if (r.useDailyTime) {
+                                        "每日 %02d:%02d".format(r.dailyHour, r.dailyMinute)
+                                    } else {
+                                        "每 ${r.intervalMinutes} 分钟"
+                                    }
+                                    val state = if (r.enabled) "启用" else "暂停"
+                                    appendLine("- [${r.id}] **${r.name}** ($state · $sched · 已运行 ${r.runCount} 次 · 状态: ${r.lastStatus})")
+                                    appendLine("  指令: ${r.prompt.take(120)}")
+                                }
+                            }
+                            com.pocketforge.core.runtime.ToolOutput(true, text)
+                        }
+                    }
+
+                    "create" -> {
+                        val name = args.reqString("name")
+                        val prompt = args.reqString("prompt")
+                        if (name.isEmpty() || prompt.isEmpty()) {
+                            return com.pocketforge.core.runtime.ToolOutput(false, "创建失败：name 与 prompt 均为必填项。")
+                        }
+                        val useDaily = args.optBoolean("use_daily_time", false)
+                        val hour = args.optInt("daily_hour", 8).coerceIn(0, 23)
+                        val minute = args.optInt("daily_minute", 30).coerceIn(0, 59)
+                        val intervalMin = args.optInt("interval_minutes", 360).toLong().coerceAtLeast(15L)
+                        val enabled = args.optBoolean("enabled", true)
+                        val created = store.upsertRule(
+                            AutomationRule(
+                                name = name,
+                                prompt = prompt,
+                                intervalMinutes = intervalMin,
+                                useDailyTime = useDaily,
+                                dailyHour = hour,
+                                dailyMinute = minute,
+                                enabled = enabled
+                            )
+                        )
+                        if (created.enabled) {
+                            AutomationSchedulerWorker.scheduleRule(appContext, created)
+                        }
+                        val sched = if (created.useDailyTime) "每日 %02d:%02d".format(created.dailyHour, created.dailyMinute) else "每 ${created.intervalMinutes} 分钟"
+                        com.pocketforge.core.runtime.ToolOutput(true, "已创建并排程定时任务：`${created.name}` (id=`${created.id}`, 周期=$sched)")
+                    }
+
+                    "toggle" -> {
+                        val ruleId = args.reqString("rule_id")
+                        val enabled = args.optBoolean("enabled", true)
+                        val updated = store.setRuleEnabled(ruleId, enabled)
+                            ?: return com.pocketforge.core.runtime.ToolOutput(false, "未找到定时任务：$ruleId")
+                        if (updated.enabled) {
+                            AutomationSchedulerWorker.scheduleRule(appContext, updated)
+                        } else {
+                            AutomationSchedulerWorker.cancelRule(appContext, updated.id)
+                        }
+                        com.pocketforge.core.runtime.ToolOutput(true, "已${if (enabled) "启用" else "暂停"}定时任务：`${updated.name}` (`${updated.id}`)")
+                    }
+
+                    "delete" -> {
+                        val ruleId = args.reqString("rule_id")
+                        val existing = store.getRule(ruleId)
+                            ?: return com.pocketforge.core.runtime.ToolOutput(false, "未找到定时任务：$ruleId")
+                        AutomationSchedulerWorker.cancelRule(appContext, ruleId)
+                        store.deleteRule(ruleId)
+                        com.pocketforge.core.runtime.ToolOutput(true, "已取消排程并删除定时任务：`${existing.name}` (`$ruleId`)")
+                    }
+
+                    "run_now" -> {
+                        val ruleId = args.reqString("rule_id")
+                        val existing = store.getRule(ruleId)
+                            ?: return com.pocketforge.core.runtime.ToolOutput(false, "未找到定时任务：$ruleId")
+                        AutomationSchedulerWorker.runRuleNow(appContext, ruleId)
+                        com.pocketforge.core.runtime.ToolOutput(true, "已立即触发后台执行定时任务：`${existing.name}` (`$ruleId`)，完成后将在定时任务页与通知栏推送结果。")
+                    }
+
+                    else -> com.pocketforge.core.runtime.ToolOutput(false, "不支持的 action：$action")
+                }
+            }
+        }
+    )
 }
