@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebSettings
@@ -207,6 +208,14 @@ class WebAiExpertEngine(
 
     private val _activeTaskFlow = MutableStateFlow<WebExpertTaskSession?>(null)
     val activeTaskFlow: StateFlow<WebExpertTaskSession?> = _activeTaskFlow.asStateFlow()
+
+    /**
+     * Live Window-Attached WebView exposed directly to the Chat Collaboration Card (Manus/Operator style).
+     * Mounting it inside the visible card gives Chromium an active WindowAndroid input router so
+     * native MotionEvent/KeyEvent (isTrusted=true) work 100% reliably AND the user sees live progress!
+     */
+    private val _activeWebViewFlow = MutableStateFlow<WebView?>(null)
+    val activeWebViewFlow: StateFlow<WebView?> = _activeWebViewFlow.asStateFlow()
 
     fun dismissActiveTask() {
         _activeTaskFlow.value = null
@@ -625,20 +634,35 @@ class WebAiExpertEngine(
                 wv.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
+                    useWideViewPort = true
+                    loadWithOverviewMode = true
                     mediaPlaybackRequiresUserGesture = false
                     userAgentString = DESKTOP_CHROME_UA
                     mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 }
+                wv.isFocusable = true
+                wv.isFocusableInTouchMode = true
                 wv.addJavascriptInterface(jsBridge, "PFExpertBridge")
-                // Give detached off-screen WebView a real 1280x900 desktop layout viewport!
-                // Skips mobile "Download App" interstitial walls (Doubao/Jimeng/Kimi) and ensures
-                // Chromium reports real non-zero getBoundingClientRect() for every composer element.
-                wv.measure(
-                    View.MeasureSpec.makeMeasureSpec(1280, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(900, View.MeasureSpec.EXACTLY)
-                )
-                wv.layout(0, 0, 1280, 900)
                 wv
+            }
+
+            // Publish live WebView to the Chat Collaboration Card so Compose attaches it to the real Activity Window!
+            _activeWebViewFlow.value = holder
+            var attached = false
+            for (i in 1..25) {
+                attached = withContext(Dispatchers.Main) { holder.isAttachedToWindow && holder.width > 100 }
+                if (attached) break
+                delay(100L)
+            }
+            if (!attached) {
+                // Background fallback if user switched away from the chat screen
+                withContext(Dispatchers.Main) {
+                    holder.measure(
+                        View.MeasureSpec.makeMeasureSpec(1280, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(900, View.MeasureSpec.EXACTLY)
+                    )
+                    holder.layout(0, 0, 1280, 900)
+                }
             }
 
             try {
@@ -762,8 +786,10 @@ class WebAiExpertEngine(
                 }
             } finally {
                 settleRunnable?.let { mainHandler.removeCallbacks(it) }
+                _activeWebViewFlow.value = null
                 mainHandler.post {
                     runCatching {
+                        (holder.parent as? ViewGroup)?.removeView(holder)
                         holder.removeJavascriptInterface("PFExpertBridge")
                         holder.stopLoading()
                         holder.destroy()
@@ -934,6 +960,7 @@ class WebAiExpertEngine(
                 }
                 var dpr = window.devicePixelRatio || 1;
                 function coordsOf(node) {
+                  try { node.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
                   var r = node.getBoundingClientRect();
                   return JSON.stringify({ x: Math.round((r.left + r.width / 2) * dpr), y: Math.round((r.top + r.height / 2) * dpr) });
                 }

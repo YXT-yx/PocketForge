@@ -435,6 +435,7 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     val savedCookieDomainsFlow = container.browserManager.savedCookieDomains
     val webExpertsFlow = container.webExpertEngine.expertsFlow
     val activeWebExpertTaskFlow = container.webExpertEngine.activeTaskFlow
+    val activeWebExpertWebViewFlow = container.webExpertEngine.activeWebViewFlow
 
     val buildLogs = container.apkBuildEngine.buildLogs
     val crashEvents = TargetCrashRegistry.events

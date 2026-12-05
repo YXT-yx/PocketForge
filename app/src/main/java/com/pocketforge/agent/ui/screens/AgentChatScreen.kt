@@ -179,6 +179,7 @@ fun AgentChatScreen(
     val phantomState by vm.phantomScreenFlow.collectAsState()
     val browserTabs by vm.browserTabsFlow.collectAsState()
     val activeWebExpertTask by vm.activeWebExpertTaskFlow.collectAsState()
+    val activeWebExpertWebView by vm.activeWebExpertWebViewFlow.collectAsState()
 
     val pinnedSpaces = remember(spaces) { spaces.filter { it.pinned } }
 
@@ -431,11 +432,12 @@ fun AgentChatScreen(
                         }
                     }
 
-                    // Live Transparent Web AI Expert Collaboration Card (0ms MutationObserver + fetch SSE telemetry!)
+                    // Live Transparent Web AI Expert Collaboration Card (Manus/Operator-style live window-attached WebView!)
                     activeWebExpertTask?.let { expertTask ->
                         item(key = "muse_web_expert_${expertTask.taskId}") {
                             MuseWebExpertLiveCard(
                                 task = expertTask,
+                                liveWebView = activeWebExpertWebView,
                                 onOpenFullscreen = { vm.openFullscreenSub(FullscreenSubScreen.WEB_EXPERTS) },
                                 onCopyPrompt = {
                                     val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
@@ -1409,6 +1411,7 @@ private fun MuseLiveStreamingTurn(
 @Composable
 private fun MuseWebExpertLiveCard(
     task: com.pocketforge.capabilities.docresearch.WebExpertTaskSession,
+    liveWebView: android.webkit.WebView?,
     onOpenFullscreen: () -> Unit,
     onCopyPrompt: () -> Unit,
     onDismiss: () -> Unit
@@ -1551,6 +1554,54 @@ private fun MuseWebExpertLiveCard(
                 fontSize = 12.sp,
                 color = if (task.needHumanAction) V5Tokens.Colors.Warning else V5Tokens.Colors.TextSecondary
             )
+
+            // Live Window-Attached WebView Viewport (Manus/Operator style: visible live page + real isTrusted=true input!)
+            if (liveWebView != null) {
+                Surface(
+                    color = V5Tokens.Colors.Bg,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(0.8.dp, V5Tokens.Colors.Brand.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(V5Tokens.Colors.S2)
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                V5PulseDot(color = V5Tokens.Colors.Success, size = 6.dp)
+                                Text("实时网页画面 · 可直接触控操作", fontSize = 10.sp, color = V5Tokens.Colors.TextSecondary)
+                            }
+                            Text(
+                                "放大全屏",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = V5Tokens.Colors.Brand,
+                                modifier = Modifier.v5Pressable(onClick = onOpenFullscreen)
+                            )
+                        }
+                        androidx.compose.runtime.key(liveWebView) {
+                            androidx.compose.ui.viewinterop.AndroidView(
+                                factory = {
+                                    (liveWebView.parent as? android.view.ViewGroup)?.removeView(liveWebView)
+                                    liveWebView.layoutParams = android.view.ViewGroup.LayoutParams(
+                                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                                        android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                    liveWebView
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(260.dp)
+                            )
+                        }
+                    }
+                }
+            }
 
             // Real-time MutationObserver streaming output preview!
             if (task.livePreviewText.isNotBlank()) {
