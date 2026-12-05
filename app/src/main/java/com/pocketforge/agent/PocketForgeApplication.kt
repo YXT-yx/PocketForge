@@ -262,6 +262,11 @@ class PocketForgeApplication : Application() {
             seedSamplePreviewAssetsIfNeeded(container)
             val knownIds = container.agentLoop.sessionsFlow.value.map { it.sessionId }.toSet()
             container.sandboxGc.scanAllStorage(knownIds, container.agentLoop.liveState.value.sessionId)
+            // Background network health check + lazy warm-pool pre-warming for logged-in Web AI Experts
+            runCatching {
+                kotlinx.coroutines.delay(2_500L)
+                container.webExpertEngine.probeAllNetworksAndWarmPool(warmLoggedIn = true)
+            }
         }
     }
 

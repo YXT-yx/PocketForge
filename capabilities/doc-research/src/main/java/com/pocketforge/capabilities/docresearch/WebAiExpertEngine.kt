@@ -25,6 +25,9 @@ import com.pocketforge.core.runtime.optString
 import com.pocketforge.core.runtime.reqString
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -71,6 +74,13 @@ data class WebExpertDispatchResult(
     val mediaUrls: List<String> = emptyList(),
     val downloadedFiles: List<String> = emptyList(),
     val savedReportPath: String? = null
+)
+
+data class ExpertNetworkHealth(
+    val status: String = "UNKNOWN", // UNKNOWN | ONLINE | SLOW | OFFLINE
+    val latencyMs: Int = -1,
+    val warmed: Boolean = false,
+    val checkedAtMs: Long = 0L
 )
 
 data class WebExpertTaskSession(
@@ -217,6 +227,136 @@ class WebAiExpertEngine(
     private val _activeWebViewFlow = MutableStateFlow<WebView?>(null)
     val activeWebViewFlow: StateFlow<WebView?> = _activeWebViewFlow.asStateFlow()
 
+    private val _networkHealthFlow = MutableStateFlow<Map<String, ExpertNetworkHealth>>(emptyMap())
+    val networkHealthFlow: StateFlow<Map<String, ExpertNetworkHealth>> = _networkHealthFlow.asStateFlow()
+
+    // Persistent LRU Warm WebView Pool (keeps up to 3 logged-in experts hydrated in RAM for 0s dispatch!)
+    private val warmPool = LinkedHashMap<String, WebView>(4, 0.75f, true)
+    private val maxWarmPoolSize = 3
+
+    private val probeClient = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    /**
+     * Startup / on-demand network reachability check for all experts + lazy pre-warming
+     * of up to 3 logged-in reachable experts into the persistent Warm WebView Pool.
+     */
+    suspend fun probeAllNetworksAndWarmPool(warmLoggedIn: Boolean = true) {
+        val list = _expertsFlow.value
+        val results = coroutineScope {
+            list.map { exp ->
+                async(Dispatchers.IO) {
+                    val t0 = System.currentTimeMillis()
+                    val ok = runCatching {
+                        val req = Request.Builder()
+                            .url(exp.url)
+                            .head()
+                            .addHeader("User-Agent", DESKTOP_CHROME_UA)
+                            .build()
+                        probeClient.newCall(req).execute().use { resp ->
+                            resp.code in 200..499
+                        }
+                    }.getOrElse {
+                        // Some sites block HEAD; quick GET fallback
+                        runCatching {
+                            val req = Request.Builder()
+                                .url(exp.url)
+                                .get()
+                                .addHeader("User-Agent", DESKTOP_CHROME_UA)
+                                .build()
+                            probeClient.newCall(req).execute().use { resp ->
+                                resp.code in 200..499
+                            }
+                        }.getOrDefault(false)
+                    }
+                    val rtt = (System.currentTimeMillis() - t0).toInt().coerceAtLeast(1)
+                    val prev = _networkHealthFlow.value[exp.id]
+                    val status = when {
+                        !ok -> "OFFLINE"
+                        rtt > 1500 -> "SLOW"
+                        else -> "ONLINE"
+                    }
+                    exp.id to ExpertNetworkHealth(
+                        status = status,
+                        latencyMs = if (ok) rtt else -1,
+                        warmed = prev?.warmed == true && warmPool.containsKey(exp.id),
+                        checkedAtMs = System.currentTimeMillis()
+                    )
+                }
+            }.awaitAll().toMap()
+        }
+        _networkHealthFlow.value = results
+
+        if (!warmLoggedIn) return
+        // Lazily pre-warm up to 3 logged-in & reachable experts serially (low memory footprint!)
+        val toWarm = list
+            .filter { it.isLoggedIn && results[it.id]?.status in setOf("ONLINE", "SLOW") }
+            .sortedByDescending { it.lastUsedAtMs }
+            .take(maxWarmPoolSize)
+        for (exp in toWarm) {
+            if (_activeWebViewFlow.value != null) break // Don't interfere with an active dispatch
+            runCatching { preWarmSingleExpert(exp) }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun preWarmSingleExpert(expert: WebAiExpert) {
+        if (warmPool.containsKey(expert.id)) return
+        val wv = createConfiguredWebView()
+        withContext(Dispatchers.Main) {
+            wv.measure(
+                View.MeasureSpec.makeMeasureSpec(1280, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(900, View.MeasureSpec.EXACTLY)
+            )
+            wv.layout(0, 0, 1280, 900)
+        }
+        loadPageSuspend(wv, expert.url, 12_000L)
+        delay(2_500L)
+        synchronized(warmPool) {
+            if (warmPool.size >= maxWarmPoolSize) {
+                val eldestKey = warmPool.keys.firstOrNull()
+                if (eldestKey != null) {
+                    val evicted = warmPool.remove(eldestKey)
+                    Handler(Looper.getMainLooper()).post {
+                        runCatching {
+                            (evicted?.parent as? ViewGroup)?.removeView(evicted)
+                            evicted?.stopLoading()
+                            evicted?.destroy()
+                        }
+                    }
+                }
+            }
+            warmPool[expert.id] = wv
+        }
+        _networkHealthFlow.update { map ->
+            val cur = map[expert.id] ?: ExpertNetworkHealth(status = "ONLINE")
+            map + (expert.id to cur.copy(warmed = true))
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun createConfiguredWebView(): WebView = withContext(Dispatchers.Main) {
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        val wv = WebView(appContext.applicationContext)
+        cm.setAcceptThirdPartyCookies(wv, true)
+        wv.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            mediaPlaybackRequiresUserGesture = false
+            userAgentString = DESKTOP_CHROME_UA
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        }
+        wv.isFocusable = true
+        wv.isFocusableInTouchMode = true
+        wv
+    }
+
     fun dismissActiveTask() {
         _activeTaskFlow.value = null
     }
@@ -310,6 +450,20 @@ class WebAiExpertEngine(
 
     fun clearExpertLogin(expertId: String) {
         val target = _expertsFlow.value.firstOrNull { it.id == expertId } ?: return
+        val cached = synchronized(warmPool) { warmPool.remove(expertId) }
+        if (cached != null) {
+            Handler(Looper.getMainLooper()).post {
+                runCatching {
+                    (cached.parent as? ViewGroup)?.removeView(cached)
+                    cached.stopLoading()
+                    cached.destroy()
+                }
+            }
+        }
+        _networkHealthFlow.update { map ->
+            val cur = map[expertId] ?: return@update map
+            map + (expertId to cur.copy(warmed = false))
+        }
         runCatching {
             val cm = CookieManager.getInstance()
             listOf(target.url, "https://${target.domain}").forEach { u ->
@@ -649,24 +803,22 @@ class WebAiExpertEngine(
                 }
             }
 
-            val holder = withContext(Dispatchers.Main) {
-                val cm = CookieManager.getInstance()
-                cm.setAcceptCookie(true)
-                val wv = WebView(appContext.applicationContext)
-                cm.setAcceptThirdPartyCookies(wv, true)
-                wv.settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    useWideViewPort = true
-                    loadWithOverviewMode = true
-                    mediaPlaybackRequiresUserGesture = false
-                    userAgentString = DESKTOP_CHROME_UA
-                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            val pooledWv = synchronized(warmPool) { warmPool.remove(expert.id) }
+            val reusedWarm = pooledWv != null
+            val holder = if (pooledWv != null) {
+                withContext(Dispatchers.Main) {
+                    pooledWv.isFocusable = true
+                    pooledWv.isFocusableInTouchMode = true
+                    pooledWv.removeJavascriptInterface("PFExpertBridge")
+                    pooledWv.addJavascriptInterface(jsBridge, "PFExpertBridge")
+                    pooledWv
                 }
-                wv.isFocusable = true
-                wv.isFocusableInTouchMode = true
-                wv.addJavascriptInterface(jsBridge, "PFExpertBridge")
-                wv
+            } else {
+                createConfiguredWebView().also { wv ->
+                    withContext(Dispatchers.Main) {
+                        wv.addJavascriptInterface(jsBridge, "PFExpertBridge")
+                    }
+                }
             }
 
             // Publish live WebView to the Chat Collaboration Card so Compose attaches it to the real Activity Window!
@@ -678,7 +830,6 @@ class WebAiExpertEngine(
                 delay(100L)
             }
             if (!attached) {
-                // Background fallback if user switched away from the chat screen
                 withContext(Dispatchers.Main) {
                     holder.measure(
                         View.MeasureSpec.makeMeasureSpec(1280, View.MeasureSpec.EXACTLY),
@@ -689,8 +840,16 @@ class WebAiExpertEngine(
             }
 
             try {
-                // 1. Load target URL and wait patiently for React/Vue SPA hydration (up to 20s until input mounts!)
-                val loadedUrl = loadPageSuspend(holder, expert.url, 18_000L)
+                // 1. If reused from Warm WebView Pool and already on target domain with mounted input, 0s instant start!
+                val currentLiveUrl = withContext(Dispatchers.Main) { holder.url.orEmpty() }
+                val alreadyOnTarget = reusedWarm && currentLiveUrl.contains(expert.domain, ignoreCase = true)
+                val loadedUrl = if (alreadyOnTarget) {
+                    emitStage("VERIFYING", "⚡ 命中常驻预热池 (${expert.name})，零冷启动校验输入框...", "", 0, 0, 0, true, false)
+                    currentLiveUrl
+                } else {
+                    emitStage("CONNECTING", "正在加载 ${expert.name} 页面...", "", 0, 0, 0, true, false)
+                    loadPageSuspend(holder, expert.url, 18_000L)
+                }
                 emitStage("VERIFYING", "正在等待 ${expert.name} 页面渲染与输入框加载...", "", 0, 0, 0, true, false)
                 var probe: JsonObject? = null
                 var pageUrl = loadedUrl
@@ -809,7 +968,7 @@ class WebAiExpertEngine(
                 }
             } finally {
                 settleRunnable?.let { mainHandler.removeCallbacks(it) }
-                // Clear focus BEFORE Compose removes AndroidView so ViewGroup.removeViewInternal never triggers rootViewRequestFocus during composition!
+                // Clear focus BEFORE Compose removes AndroidView so ViewGroup.removeViewInternal never triggers rootViewRequestFocus!
                 mainHandler.post {
                     runCatching {
                         holder.isFocusable = false
@@ -818,12 +977,30 @@ class WebAiExpertEngine(
                         _activeWebViewFlow.value = null
                     }
                 }
+                // Return live WebView to the persistent Warm Pool (do NOT destroy!) so the next dispatch is 0s instant!
                 mainHandler.postDelayed({
                     runCatching {
                         (holder.parent as? ViewGroup)?.removeView(holder)
                         holder.removeJavascriptInterface("PFExpertBridge")
-                        holder.stopLoading()
-                        holder.destroy()
+                        // Reset hook flag so next turn installs a fresh bridge cleanly
+                        holder.evaluateJavascript("window.__pfExpertHookInstalled = false;", null)
+                        var evicted: WebView? = null
+                        synchronized(warmPool) {
+                            if (warmPool.size >= maxWarmPoolSize && !warmPool.containsKey(expert.id)) {
+                                val eldest = warmPool.keys.firstOrNull()
+                                if (eldest != null) evicted = warmPool.remove(eldest)
+                            }
+                            warmPool[expert.id] = holder
+                        }
+                        evicted?.let {
+                            (it.parent as? ViewGroup)?.removeView(it)
+                            it.stopLoading()
+                            it.destroy()
+                        }
+                        _networkHealthFlow.update { map ->
+                            val cur = map[expert.id] ?: ExpertNetworkHealth(status = "ONLINE")
+                            map + (expert.id to cur.copy(warmed = true))
+                        }
                     }
                 }, 400L)
             }
@@ -1156,15 +1333,24 @@ object WebExpertTools {
             override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
                 engine.refreshCookieStatusAll()
                 val experts = engine.expertsFlow.value
+                val healthMap = engine.networkHealthFlow.value
                 val text = buildString {
                     appendLine("### AI 专家工坊可用网页模型（共 ${experts.size} 个）")
                     experts.forEach { e ->
-                        val loginBadge = if (e.isLoggedIn) "✅ 已登录态" else "🔐 待登录"
-                        appendLine("- **`${e.id}`** | ${e.name} [${e.category}] ($loginBadge)")
+                        val loginBadge = if (e.isLoggedIn) "✅ 已登录" else "🔐 待登录"
+                        val h = healthMap[e.id]
+                        val netBadge = when (h?.status) {
+                            "ONLINE" -> "🟢 ${h.latencyMs}ms"
+                            "SLOW" -> "🟡 ${h.latencyMs}ms(慢)"
+                            "OFFLINE" -> "🔴 网络不可达"
+                            else -> "⚪ 未测速"
+                        }
+                        val warmBadge = if (h?.warmed == true) " ⚡常驻预热就绪" else ""
+                        appendLine("- **`${e.id}`** | ${e.name} [${e.category}] ($loginBadge · $netBadge$warmBadge)")
                         appendLine("  擅长：${e.capabilities}")
                         appendLine("  入口：${e.url}")
                     }
-                    appendLine("\n提示：若目标专家尚未登录，可提示用户在右上角「协同浏览器 -> AI 专家工坊」完成一次手动登录后继续派发。")
+                    appendLine("\n提示：优先选择 `✅ 已登录` 且 `🟢` 可达的专家；若 `🔴 网络不可达` 请勿盲目派发。")
                 }
                 return ToolOutput(true, text)
             }

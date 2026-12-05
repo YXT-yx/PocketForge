@@ -436,6 +436,7 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     val webExpertsFlow = container.webExpertEngine.expertsFlow
     val activeWebExpertTaskFlow = container.webExpertEngine.activeTaskFlow
     val activeWebExpertWebViewFlow = container.webExpertEngine.activeWebViewFlow
+    val webExpertNetworkHealthFlow = container.webExpertEngine.networkHealthFlow
 
     val buildLogs = container.apkBuildEngine.buildLogs
     val crashEvents = TargetCrashRegistry.events
@@ -1258,6 +1259,14 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
 
     fun dismissActiveWebExpertTask() {
         container.webExpertEngine.dismissActiveTask()
+    }
+
+    fun refreshWebExpertNetworkHealth() {
+        viewModelScope.launch(Dispatchers.IO) {
+            showToastMessage("正在检测各专家站点网络连通性并预热已登录站点...")
+            container.webExpertEngine.probeAllNetworksAndWarmPool(warmLoggedIn = true)
+            showToastMessage("网络体检与预热池更新完成")
+        }
     }
 
     fun addCustomWebExpert(name: String, url: String, category: String, capabilities: String) {

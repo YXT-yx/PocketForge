@@ -77,6 +77,7 @@ fun WebExpertsFullScreen(
     modifier: Modifier = Modifier
 ) {
     val experts by vm.webExpertsFlow.collectAsState()
+    val networkHealth by vm.webExpertNetworkHealthFlow.collectAsState()
     val activeExpertTask by vm.activeWebExpertTaskFlow.collectAsState()
     val tabs by vm.browserTabsFlow.collectAsState()
     val activeIdx by vm.browserActiveTabFlow.collectAsState()
@@ -346,6 +347,12 @@ fun WebExpertsFullScreen(
             }
             if (mode == "experts") {
                 IconButton(
+                    onClick = { vm.refreshWebExpertNetworkHealth() },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "检测网络与预热", tint = V5Tokens.Colors.TextSecondary, modifier = Modifier.size(18.dp))
+                }
+                IconButton(
                     onClick = { showAddForm = !showAddForm },
                     modifier = Modifier.size(36.dp)
                 ) {
@@ -471,7 +478,7 @@ fun WebExpertsFullScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(exp.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = V5Tokens.Colors.TextPrimary)
                                     Text(
                                         exp.category,
@@ -481,6 +488,23 @@ fun WebExpertsFullScreen(
                                             .background(V5Tokens.Colors.BrandSoft, RoundedCornerShape(V5Tokens.Radius.pill))
                                             .padding(horizontal = 7.dp, vertical = 2.dp)
                                     )
+                                    val nh = networkHealth[exp.id]
+                                    if (nh != null && nh.status != "UNKNOWN") {
+                                        val (netLabel, netColor) = when (nh.status) {
+                                            "ONLINE" -> "${nh.latencyMs}ms" to V5Tokens.Colors.Success
+                                            "SLOW" -> "${nh.latencyMs}ms 慢" to V5Tokens.Colors.Warning
+                                            else -> "不可达" to V5Tokens.Colors.Danger
+                                        }
+                                        Text(
+                                            if (nh.warmed) "⚡$netLabel" else netLabel,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = netColor,
+                                            modifier = Modifier
+                                                .background(netColor.copy(alpha = 0.12f), RoundedCornerShape(V5Tokens.Radius.pill))
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
                                 }
                                 Spacer(Modifier.height(4.dp))
                                 Text(exp.capabilities, fontSize = V5Tokens.TypeSize.caption, color = V5Tokens.Colors.TextSecondary, maxLines = 2)
