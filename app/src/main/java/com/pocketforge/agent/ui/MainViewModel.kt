@@ -432,6 +432,8 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     val browserTabsFlow = container.browserManager.tabsFlow
     val browserActiveTabFlow = container.browserManager.activeTabIndex
     val savedCookieDomainsFlow = container.browserManager.savedCookieDomains
+    val webExpertsFlow = container.webExpertEngine.expertsFlow
+    val activeWebExpertTaskFlow = container.webExpertEngine.activeTaskFlow
 
     val buildLogs = container.apkBuildEngine.buildLogs
     val crashEvents = TargetCrashRegistry.events
@@ -1207,6 +1209,33 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     fun clearDomainCookie(domain: String) {
         container.browserManager.clearCookiesForDomain(domain)
         showToastMessage("已清除 $domain 授权登录态")
+    }
+
+    fun markWebExpertLoggedIn(expertId: String, currentUrl: String = "") {
+        container.webExpertEngine.markLoginCompleted(expertId, currentUrl)
+        showToastMessage("已持久化保存该专家网站登录态，Agent 后续可直接协同调用")
+    }
+
+    fun addCustomWebExpert(name: String, url: String, category: String, capabilities: String) {
+        val created = container.webExpertEngine.addCustomExpert(name, url, category, capabilities)
+        showToastMessage("已添加 AI 专家：${created.name}")
+    }
+
+    fun removeCustomWebExpert(expertId: String) {
+        if (container.webExpertEngine.removeCustomExpert(expertId)) {
+            showToastMessage("已移除自定义专家")
+        }
+    }
+
+    fun saveWebExpertCapturedText(expert: com.pocketforge.capabilities.docresearch.WebAiExpert, capturedText: String) {
+        if (capturedText.isBlank()) {
+            showToastMessage("当前页面未检测到可提取文本")
+            return
+        }
+        val prompt = container.webExpertEngine.activeTaskFlow.value?.prompt.orEmpty()
+        val file = container.webExpertEngine.saveCapturedOutput(expert, prompt, capturedText)
+        refreshAllWorkspaces()
+        showToastMessage("已保存 ${expert.name} 产出至 ${file.name}")
     }
 
     // -------------------- MCP & HITL Governance --------------------

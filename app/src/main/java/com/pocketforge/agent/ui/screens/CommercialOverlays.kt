@@ -7,6 +7,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -2134,8 +2135,22 @@ private fun V5LiveBrowserSheet(vm: MainViewModel) {
     val tabs by vm.browserTabsFlow.collectAsState()
     val activeIdx by vm.browserActiveTabFlow.collectAsState()
     val curTab = tabs.getOrNull(activeIdx) ?: tabs.first()
+    val experts by vm.webExpertsFlow.collectAsState()
+    val activeExpertTask by vm.activeWebExpertTaskFlow.collectAsState()
+
+    var mode by remember { mutableStateOf(if (activeExpertTask != null) "experts" else "experts") }
+    var selectedExpertId by remember { mutableStateOf(activeExpertTask?.expertId ?: "") }
+    var showAddExpertForm by remember { mutableStateOf(false) }
+    var newName by remember { mutableStateOf("") }
+    var newUrl by remember { mutableStateOf("") }
+    var newCategory by remember { mutableStateOf("自定义专家") }
+    var newCaps by remember { mutableStateOf("") }
+    var expertWebViewRef by remember { mutableStateOf<WebView?>(null) }
+    var expertCurrentUrl by remember { mutableStateOf("") }
+
     var urlInput by remember(curTab.id) { mutableStateOf(curTab.url) }
     var liveWebView by remember { mutableStateOf(false) }
+    val ctx = LocalContext.current
 
     Column(
         modifier = Modifier
@@ -2144,7 +2159,251 @@ private fun V5LiveBrowserSheet(vm: MainViewModel) {
             .padding(horizontal = V5Tokens.Space.xl, vertical = V5Tokens.Space.md),
         verticalArrangement = Arrangement.spacedBy(V5Tokens.Space.md)
     ) {
-        Text("协同阅读浏览器", fontSize = V5Tokens.TypeSize.title, fontWeight = FontWeight.SemiBold)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                if (mode == "experts") "AI 专家工坊 · 网页大模型" else "协同阅读浏览器",
+                fontSize = V5Tokens.TypeSize.title,
+                fontWeight = FontWeight.SemiBold
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("experts" to "AI 专家", "browser" to "协同浏览").forEach { (id, label) ->
+                    val sel = mode == id
+                    V5SurfaceCard(
+                        color = if (sel) V5Tokens.Colors.BrandSoft else V5Tokens.Colors.S1,
+                        selected = sel,
+                        radius = V5Tokens.Radius.pill,
+                        padding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        onClick = { mode = id }
+                    ) {
+                        Text(
+                            label,
+                            fontSize = V5Tokens.TypeSize.caption,
+                            color = if (sel) V5Tokens.Colors.Brand else V5Tokens.Colors.TextSecondary,
+                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
+        }
+
+        if (mode == "experts") {
+            activeExpertTask?.let { task ->
+                V5SurfaceCard(
+                    color = if (task.needHumanAction) V5Tokens.Colors.WarningSoft else V5Tokens.Colors.BrandSoft,
+                    padding = PaddingValues(V5Tokens.Space.md)
+                ) {
+                    Text(
+                        "${task.expertName} · ${if (task.needHumanAction) "需要你接管/登录" else "协同任务中"}",
+                        fontSize = V5Tokens.TypeSize.body,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (task.needHumanAction) V5Tokens.Colors.Warning else V5Tokens.Colors.Brand
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(task.status, fontSize = V5Tokens.TypeSize.caption, color = V5Tokens.Colors.TextSecondary)
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        V5Button(
+                            "打开该专家页",
+                            primary = true,
+                            onClick = { selectedExpertId = task.expertId },
+                            modifier = Modifier.weight(1f)
+                        )
+                        V5Button(
+                            "复制 Prompt",
+                            primary = false,
+                            onClick = {
+                                val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                cm.setPrimaryClip(android.content.ClipData.newPlainText("Prompt", task.prompt))
+                                vm.showToastMessage("已复制派发 Prompt，可直接粘贴到网页")
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            val openedExpert = experts.firstOrNull { it.id == selectedExpertId }
+            if (openedExpert != null) {
+                V5SurfaceCard(color = V5Tokens.Colors.S1, padding = PaddingValues(V5Tokens.Space.md)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(openedExpert.name, fontWeight = FontWeight.SemiBold, fontSize = V5Tokens.TypeSize.body)
+                            Text(openedExpert.capabilities, fontSize = V5Tokens.TypeSize.caption, color = V5Tokens.Colors.TextSecondary, maxLines = 1)
+                        }
+                        V5Button("返回列表", primary = false, onClick = { selectedExpertId = "" })
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        V5Button(
+                            "保存登录态",
+                            primary = true,
+                            onClick = { vm.markWebExpertLoggedIn(openedExpert.id, expertCurrentUrl.ifBlank { openedExpert.url }) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        V5Button(
+                            "抓取本页入工作区",
+                            primary = false,
+                            onClick = {
+                                expertWebViewRef?.evaluateJavascript("(document.body && document.body.innerText) ? document.body.innerText.slice(0, 12000) : ''") { raw ->
+                                    val decoded = runCatching {
+                                        kotlinx.serialization.json.Json.decodeFromString<String>(raw)
+                                    }.getOrDefault(raw.trim('"'))
+                                    vm.saveWebExpertCapturedText(openedExpert, decoded)
+                                } ?: vm.showToastMessage("网页尚未加载完成")
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                AndroidView(
+                    factory = { c ->
+                        WebView(c).apply {
+                            val cm = android.webkit.CookieManager.getInstance()
+                            cm.setAcceptCookie(true)
+                            cm.setAcceptThirdPartyCookies(this, true)
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.databaseEnabled = true
+                            webViewClient = object : WebViewClient() {
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    if (!url.isNullOrBlank()) expertCurrentUrl = url
+                                    runCatching { android.webkit.CookieManager.getInstance().flush() }
+                                }
+                            }
+                            expertWebViewRef = this
+                            loadUrl(openedExpert.url)
+                        }
+                    },
+                    update = { wv -> expertWebViewRef = wv },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(420.dp)
+                        .clip(RoundedCornerShape(V5Tokens.Radius.md))
+                )
+            } else {
+                Text(
+                    "在内置浏览器中手动登录一次你常用的垂直大模型网站（如可灵、即梦、Suno、Kimi、Perplexity），登录态自动持久保存，Agent 可按需外包重型任务并取回成品。",
+                    fontSize = V5Tokens.TypeSize.caption,
+                    color = V5Tokens.Colors.TextSecondary
+                )
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    V5Button(
+                        if (showAddExpertForm) "收起表单" else "+ 添加自定义 AI 网站",
+                        primary = false,
+                        onClick = { showAddExpertForm = !showAddExpertForm }
+                    )
+                }
+
+                if (showAddExpertForm) {
+                    V5SurfaceCard(color = V5Tokens.Colors.S1, padding = PaddingValues(V5Tokens.Space.md)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = newName,
+                                onValueChange = { newName = it },
+                                label = { Text("专家名称，如 海螺 AI 视频") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = newUrl,
+                                onValueChange = { newUrl = it },
+                                label = { Text("网站 URL，如 https://hailuoai.com/video") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = newCategory,
+                                onValueChange = { newCategory = it },
+                                label = { Text("分类（视频生成 / 图像创作 / 音乐音频 / 深度研究）") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = newCaps,
+                                onValueChange = { newCaps = it },
+                                label = { Text("擅长领域说明（便于 Agent 自动匹配）") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            V5Button(
+                                "保存到 AI 专家工坊",
+                                onClick = {
+                                    if (newName.isNotBlank() && newUrl.isNotBlank()) {
+                                        vm.addCustomWebExpert(newName, newUrl, newCategory, newCaps)
+                                        newName = ""
+                                        newUrl = ""
+                                        newCaps = ""
+                                        showAddExpertForm = false
+                                    } else {
+                                        vm.showToastMessage("请填写名称与网站 URL")
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                }
+
+                experts.forEach { exp ->
+                    V5SurfaceCard(
+                        color = V5Tokens.Colors.S1,
+                        padding = PaddingValues(V5Tokens.Space.md),
+                        onClick = { selectedExpertId = exp.id }
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(exp.name, fontSize = V5Tokens.TypeSize.body, fontWeight = FontWeight.SemiBold, color = V5Tokens.Colors.TextPrimary)
+                                    Text(
+                                        exp.category,
+                                        fontSize = 10.sp,
+                                        color = V5Tokens.Colors.Brand,
+                                        modifier = Modifier
+                                            .background(V5Tokens.Colors.BrandSoft, RoundedCornerShape(V5Tokens.Radius.pill))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                                Spacer(Modifier.height(3.dp))
+                                Text(exp.capabilities, fontSize = V5Tokens.TypeSize.caption, color = V5Tokens.Colors.TextSecondary, maxLines = 2)
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    if (exp.isLoggedIn) "已登录" else "去登录",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (exp.isLoggedIn) V5Tokens.Colors.Success else V5Tokens.Colors.Warning
+                                )
+                                if (exp.isCustom) {
+                                    Text(
+                                        "删除",
+                                        fontSize = 10.sp,
+                                        color = V5Tokens.Colors.Danger,
+                                        modifier = Modifier.clickable { vm.removeCustomWebExpert(exp.id) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(V5Tokens.Space.md))
+            return@Column
+        }
 
         Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             tabs.forEachIndexed { idx, tab ->

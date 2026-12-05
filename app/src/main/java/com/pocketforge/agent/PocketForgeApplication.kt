@@ -8,6 +8,8 @@ import com.pocketforge.capabilities.apkbuilder.OnDeviceApkBuildEngine
 import com.pocketforge.capabilities.docresearch.AgentLiveBrowserManager
 import com.pocketforge.capabilities.docresearch.DocResearchTools
 import com.pocketforge.capabilities.docresearch.DocumentSuiteEngine
+import com.pocketforge.capabilities.docresearch.WebAiExpertEngine
+import com.pocketforge.capabilities.docresearch.WebExpertTools
 import com.pocketforge.capabilities.docresearch.WebIntelligenceEngine
 import com.pocketforge.capabilities.github.GitHubPlatformClient
 import com.pocketforge.capabilities.github.GitHubTools
@@ -71,6 +73,7 @@ class AppContainer(context: Context) {
     val githubClient = GitHubPlatformClient(vault)
     val webEngine = WebIntelligenceEngine(appContext, vault)
     val browserManager = AgentLiveBrowserManager(webEngine, vault)
+    val webExpertEngine = WebAiExpertEngine(appContext, workspace)
     val docEngine = DocumentSuiteEngine(appContext)
     val mediaEngine = MediaStudioEngine(appContext, workspace)
     val mcpClientManager = com.pocketforge.core.runtime.McpClientManager(vault)
@@ -83,6 +86,7 @@ class AppContainer(context: Context) {
         registerAll(ApkBuilderTools.createAll(apkBuildEngine, apkInstallerVerifier))
         registerAll(GitHubTools.createAll(localGitEngine, githubClient))
         registerAll(DocResearchTools.createAll(webEngine, docEngine))
+        registerAll(WebExpertTools.createAll(webExpertEngine, browserManager))
         registerAll(MediaStudioTools.createAll(mediaEngine))
         registerAll(GuiAutomatorTools.createAll(appContext, phantomVirtualEngine))
         registerAll(com.pocketforge.agent.service.NativeDeviceOsTools.createAll(appContext))
