@@ -508,28 +508,31 @@ class WebAiExpertEngine(
 
             fun scheduleSettleCheck() {
                 settleRunnable?.let { mainHandler.removeCallbacks(it) }
-                if (!sawGrowth || activeStreams > 0) return
+                if (!sawGrowth) return
+                // Fast settle (1.8s) when all fetch streams close; fallback settle (4.2s) if a background heartbeat SSE stays open
+                val delayMs = if (activeStreams == 0) 1_800L else 4_200L
                 val r = Runnable {
-                    if (!completion.isCompleted && activeStreams == 0 && sawGrowth) {
+                    if (!completion.isCompleted && sawGrowth) {
                         val diffText = if (latestText.length > baselineLen) {
-                            latestText.substring((baselineLen - 120).coerceAtLeast(0)).trim()
+                            latestText.substring(baselineLen).trim()
                         } else {
-                            latestText.trim()
+                            ""
                         }
-                        completion.complete(
-                            WebExpertDispatchResult(
-                                success = diffText.isNotBlank() || latestMedia.isNotEmpty(),
-                                expertId = expert.id,
-                                expertName = expert.name,
-                                responseText = diffText.take(12_000),
-                                mediaUrls = latestMedia.distinct().take(8)
+                        if (diffText.length > 20 || latestMedia.isNotEmpty()) {
+                            completion.complete(
+                                WebExpertDispatchResult(
+                                    success = true,
+                                    expertId = expert.id,
+                                    expertName = expert.name,
+                                    responseText = diffText.take(12_000),
+                                    mediaUrls = latestMedia.distinct().take(8)
+                                )
                             )
-                        )
+                        }
                     }
                 }
                 settleRunnable = r
-                // Wait 1.8s of DOM quiet AFTER all fetch/SSE streams close -> zero premature truncation!
-                mainHandler.postDelayed(r, 1_800L)
+                mainHandler.postDelayed(r, delayMs)
             }
 
             val jsBridge = object {
@@ -605,7 +608,7 @@ class WebAiExpertEngine(
                         true,
                         false
                     )
-                    if (sawGrowth && activeStreams == 0) {
+                    if (sawGrowth) {
                         scheduleSettleCheck()
                     }
                 }
@@ -664,7 +667,8 @@ class WebAiExpertEngine(
                 }
 
                 // 3. Install zero-polling MutationObserver + fetch SSE hook BEFORE submitting prompt!
-                baselineLen = pageText.length
+                // Baseline includes prompt length so our own prompt text is never mistaken for the AI reply!
+                baselineLen = pageText.length + prompt.length + 12
                 emitStage("INJECTING", "已注入实时流式监听，正在向 ${expert.name} 发送 Prompt...", "", 0, 0, 0, true, false)
                 onProgress("已连接 ${expert.name}，正在发送 Prompt 并实时监听流式输出...")
                 withContext(Dispatchers.Main) {
@@ -879,27 +883,47 @@ class WebAiExpertEngine(
                       node.click();
                     } catch (e) {}
                   }
-                  var btns = queryDeep('button, [role="button"]');
+                  function currentInputText() {
+                    return (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') ? (el.value || '') : (el.innerText || el.textContent || '');
+                  }
+                  function fireEnter() {
+                    var evInit = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+                    el.focus();
+                    el.dispatchEvent(new KeyboardEvent('keydown', evInit));
+                    el.dispatchEvent(new KeyboardEvent('keypress', evInit));
+                    el.dispatchEvent(new KeyboardEvent('keyup', evInit));
+                  }
                   var clicked = false;
-                  // 1. Labeled send/generate button
-                  for (var i = 0; i < btns.length; i++) {
-                    var b = btns[i];
-                    var label = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
-                    if (/发送|生成|创作|立即生成|send|submit|generate|create|ask/.test(label) && !b.disabled && b.getAttribute('aria-disabled') !== 'true') {
-                      var r = b.getBoundingClientRect();
-                      if (r.width > 14 && r.height > 14) { fireClick(b); clicked = true; break; }
+                  // 1. Explicit send button selectors (Doubao, DeepSeek, Kimi, Gemini, ChatGPT, Claude)
+                  var explicitBtns = queryDeep('[data-testid*="send" i], #flow-end-msg-send, button[type="submit"], [aria-label*="发送" i], [aria-label*="Send" i], [title*="发送" i]');
+                  for (var eIdx = 0; eIdx < explicitBtns.length; eIdx++) {
+                    var eb = explicitBtns[eIdx];
+                    if (eb.disabled || eb.getAttribute('aria-disabled') === 'true') continue;
+                    var er = eb.getBoundingClientRect();
+                    if (er.width > 14 && er.height > 14) { fireClick(eb); clicked = true; break; }
+                  }
+                  // 2. Labeled send/generate button
+                  if (!clicked) {
+                    var btns = queryDeep('button, [role="button"]');
+                    for (var i = 0; i < btns.length; i++) {
+                      var b = btns[i];
+                      var label = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+                      if (/发送|生成|创作|立即生成|send|submit|generate|create|ask/.test(label) && !b.disabled && b.getAttribute('aria-disabled') !== 'true') {
+                        var r = b.getBoundingClientRect();
+                        if (r.width > 14 && r.height > 14) { fireClick(b); clicked = true; break; }
+                      }
                     }
                   }
-                  // 2. Rightmost SVG icon button inside the composer container (DeepSeek / Doubao / Kimi / Gemini)
+                  // 3. Rightmost SVG icon button inside the composer container (excluding voice/call/mic/search/upload)
                   if (!clicked) {
                     var box = el.parentElement;
                     for (var depth = 0; depth < 6 && box && !clicked; depth++) {
                       var localBtns = Array.prototype.slice.call(box.querySelectorAll('button, [role="button"]')).filter(function(b) {
                         if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
-                        var txt = (b.innerText || '').trim().toLowerCase();
-                        if (/深度思考|智能搜索|联网|搜索|附件|上传|语音|麦克风|deepthink|search|upload|attach|reason|mic|voice/.test(txt)) return false;
+                        var meta = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '')).trim().toLowerCase();
+                        if (/深度思考|智能搜索|联网|搜索|附件|上传|语音|麦克风|通话|电话|deepthink|search|upload|attach|reason|mic|voice|call|phone/.test(meta)) return false;
                         var r = b.getBoundingClientRect();
-                        return r.width >= 20 && r.height >= 20 && (b.querySelector('svg') || txt === '');
+                        return r.width >= 20 && r.height >= 20 && (b.querySelector('svg') || meta === '');
                       });
                       if (localBtns.length > 0) {
                         localBtns.sort(function(a, b) {
@@ -912,13 +936,12 @@ class WebAiExpertEngine(
                       box = box.parentElement;
                     }
                   }
-                  // 3. Fallback Enter keydown
-                  if (!clicked) {
-                    var evInit = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
-                    el.dispatchEvent(new KeyboardEvent('keydown', evInit));
-                    el.dispatchEvent(new KeyboardEvent('keypress', evInit));
-                    el.dispatchEvent(new KeyboardEvent('keyup', evInit));
-                  }
+                  // 4. Always verify 400ms later: if prompt is still sitting unsent inside the editor, fire Enter!
+                  setTimeout(function() {
+                    if (currentInputText().trim().length >= Math.min(12, promptText.length)) {
+                      fireEnter();
+                    }
+                  }, 400);
                 }, 450);
                 return JSON.stringify({ submitted: true });
               } catch (e) {
