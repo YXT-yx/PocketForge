@@ -1583,7 +1583,7 @@ private fun MuseWebExpertLiveCard(
                 }
             }
 
-            // Expanded live WebView preview (user-triggered, 230dp GPU-proportional view)
+            // Expanded live WebView preview (user-triggered, 420dp 1:1 interactive so CAPTCHA/dialogs are directly clickable!)
             if (liveWebView != null && expanded) {
                 Surface(
                     color = V5Tokens.Colors.Bg,
@@ -1591,14 +1591,25 @@ private fun MuseWebExpertLiveCard(
                     border = BorderStroke(0.8.dp, V5Tokens.Colors.Brand.copy(alpha = 0.4f)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(230.dp)
+                        .height(420.dp)
                 ) {
-                    ProportionalLiveWebViewHost(
-                        webView = liveWebView,
-                        virtualWidthDp = 1120,
-                        virtualHeightDp = 560,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    androidx.compose.runtime.key(liveWebView) {
+                        androidx.compose.ui.viewinterop.AndroidView(
+                            factory = {
+                                (liveWebView.parent as? android.view.ViewGroup)?.removeView(liveWebView)
+                                liveWebView.scaleX = 1f
+                                liveWebView.scaleY = 1f
+                                liveWebView.translationX = 0f
+                                liveWebView.translationY = 0f
+                                liveWebView.layoutParams = android.view.ViewGroup.LayoutParams(
+                                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                                    android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                                liveWebView
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
             }
         }

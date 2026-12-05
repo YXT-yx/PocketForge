@@ -385,6 +385,7 @@ class WebAiExpertEngine(
     ): WebExpertDispatchResult {
         val clampedWait = waitSeconds.coerceIn(10, 90)
         val startedAt = System.currentTimeMillis()
+        val stableTaskId = "wx_${UUID.randomUUID().toString().take(8)}"
         fun emitStage(
             stage: String,
             status: String,
@@ -396,6 +397,7 @@ class WebAiExpertEngine(
             needHuman: Boolean = false
         ) {
             _activeTaskFlow.value = WebExpertTaskSession(
+                taskId = stableTaskId,
                 expertId = expert.id,
                 expertName = expert.name,
                 expertCategory = expert.category,
@@ -519,30 +521,44 @@ class WebAiExpertEngine(
             val completion = CompletableDeferred<WebExpertDispatchResult>()
             var baselineLen = 0
             var latestText = ""
+            var latestReplyText = ""
             var latestMedia = emptyList<String>()
             var activeStreams = 0
+            var pageGenerating = false
             var sawGrowth = false
             var settleRunnable: Runnable? = null
+            val promptTailAnchor = prompt.trim().takeLast(16).trim()
+
+            fun extractPureReply(fullText: String): String {
+                if (promptTailAnchor.length >= 6) {
+                    val idx = fullText.lastIndexOf(promptTailAnchor)
+                    if (idx >= 0) {
+                        val after = fullText.substring(idx + promptTailAnchor.length).trim()
+                        // Strip common footer boilerplate at the very end of the page
+                        return after
+                            .removeSuffix("内容由 AI 生成，请仔细甄别")
+                            .removeSuffix("以上内容由 AI 生成，仅供参考")
+                            .trim()
+                    }
+                }
+                return if (fullText.length > baselineLen) fullText.substring(baselineLen).trim() else ""
+            }
 
             fun scheduleSettleCheck() {
                 settleRunnable?.let { mainHandler.removeCallbacks(it) }
-                if (!sawGrowth) return
-                // Fast settle (1.8s) when all fetch streams close; fallback settle (4.2s) if a background heartbeat SSE stays open
-                val delayMs = if (activeStreams == 0) 1_800L else 4_200L
+                if (!sawGrowth || pageGenerating) return
+                // Wait 3.5s of DOM quiet (or 5.0s if a background heartbeat SSE stays open) AFTER real AI reply started!
+                val delayMs = if (activeStreams == 0) 3_500L else 5_000L
                 val r = Runnable {
-                    if (!completion.isCompleted && sawGrowth) {
-                        val diffText = if (latestText.length > baselineLen) {
-                            latestText.substring(baselineLen).trim()
-                        } else {
-                            ""
-                        }
-                        if (diffText.length > 20 || latestMedia.isNotEmpty()) {
+                    if (!completion.isCompleted && sawGrowth && !pageGenerating) {
+                        val finalReply = latestReplyText.ifBlank { extractPureReply(latestText) }
+                        if (finalReply.length >= 20 || latestMedia.isNotEmpty()) {
                             completion.complete(
                                 WebExpertDispatchResult(
                                     success = true,
                                     expertId = expert.id,
                                     expertName = expert.name,
-                                    responseText = diffText.take(12_000),
+                                    responseText = finalReply.take(12_000),
                                     mediaUrls = latestMedia.distinct().take(8)
                                 )
                             )
@@ -580,7 +596,7 @@ class WebAiExpertEngine(
                 }
 
                 @JavascriptInterface
-                fun onDomDelta(url: String, fullText: String, mediaJson: String) {
+                fun onDomDelta(url: String, fullText: String, mediaJson: String, generating: Boolean) {
                     if (completion.isCompleted) return
                     val gate = detectAntiBotOrLoginGate(url, fullText, hasInput = true)
                     if (gate != null) {
@@ -596,37 +612,38 @@ class WebAiExpertEngine(
                         return
                     }
                     latestText = fullText
+                    pageGenerating = generating
                     val mediaList = runCatching {
                         json.parseToJsonElement(mediaJson).jsonArray.mapNotNull { it.jsonPrimitive.content }
                     }.getOrDefault(emptyList())
                     if (mediaList.isNotEmpty()) latestMedia = mediaList
 
-                    val deltaChars = (fullText.length - baselineLen).coerceAtLeast(0)
-                    if (deltaChars > 24 || latestMedia.isNotEmpty()) {
+                    val pureReply = extractPureReply(fullText)
+                    latestReplyText = pureReply
+                    if (pureReply.length >= 25 || latestMedia.isNotEmpty()) {
                         sawGrowth = true
                     }
-                    val preview = if (fullText.length > baselineLen) {
-                        fullText.substring(baselineLen).trim().takeLast(600)
-                    } else {
-                        fullText.trim().takeLast(600)
-                    }
+                    val preview = pureReply.takeLast(600)
                     emitStage(
                         "STREAMING",
-                        if (activeStreams > 0) {
-                            "实时流式输出中 · 活跃流 $activeStreams · 已收 $deltaChars 字" +
+                        if (pageGenerating || activeStreams > 0) {
+                            "专家正在输出 · 已收 ${pureReply.length} 字" +
                                 if (latestMedia.isNotEmpty()) " · ${latestMedia.size} 个媒体" else ""
+                        } else if (sawGrowth) {
+                            "输出趋稳确认中 · 已收 ${pureReply.length} 字"
                         } else {
-                            "实时监听页面变化 · 已收 $deltaChars 字" +
-                                if (latestMedia.isNotEmpty()) " · ${latestMedia.size} 个媒体" else ""
+                            "已发送 Prompt，等待 ${expert.name} 开始回复..."
                         },
                         preview,
                         activeStreams,
-                        deltaChars,
+                        pureReply.length,
                         latestMedia.size,
                         true,
                         false
                     )
-                    if (sawGrowth) {
+                    if (pageGenerating) {
+                        settleRunnable?.let { mainHandler.removeCallbacks(it) }
+                    } else if (sawGrowth) {
                         scheduleSettleCheck()
                     }
                 }
@@ -766,12 +783,8 @@ class WebAiExpertEngine(
                 if (res != null) {
                     res
                 } else {
-                    // Timeout reached: ONLY mark success if page genuinely grew after submit!
-                    val diffText = if (latestText.length > baselineLen) {
-                        latestText.substring(baselineLen).trim()
-                    } else {
-                        ""
-                    }
+                    // Timeout reached: ONLY mark success if real AI reply genuinely appeared after our prompt!
+                    val diffText = latestReplyText.ifBlank { extractPureReply(latestText) }
                     if ((sawGrowth && diffText.length > 20) || latestMedia.isNotEmpty()) {
                         WebExpertDispatchResult(
                             success = true,
@@ -1096,7 +1109,17 @@ class WebAiExpertEngine(
                     }
                     if (media.indexOf(src) === -1) media.push(src);
                   });
-                  window.PFExpertBridge.onDomDelta(location.href || '', txt, JSON.stringify(media.slice(0, 8)));
+                  var generating = false;
+                  var stopBtns = document.querySelectorAll('button, [role="button"]');
+                  for (var s = 0; s < stopBtns.length; s++) {
+                    var sb = stopBtns[s];
+                    var sm = ((sb.innerText || '') + ' ' + (sb.getAttribute('aria-label') || '') + ' ' + (sb.getAttribute('data-testid') || '')).toLowerCase();
+                    if (/停止生成|停止回答|停止输出|stop generating|stop_button|stop-button|break_btn/.test(sm)) {
+                      var sr = sb.getBoundingClientRect();
+                      if (sr.width > 10 && sr.height > 10) { generating = true; break; }
+                    }
+                  }
+                  window.PFExpertBridge.onDomDelta(location.href || '', txt, JSON.stringify(media.slice(0, 8)), generating);
                 } catch (e) {}
               }
               var observer = new MutationObserver(function() {
