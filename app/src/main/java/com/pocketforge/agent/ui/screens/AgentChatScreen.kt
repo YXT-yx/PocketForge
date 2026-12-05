@@ -1584,32 +1584,111 @@ private fun MuseWebExpertLiveCard(
                 }
             }
 
-            // Expanded live WebView preview (user-triggered, 420dp 1:1 interactive so CAPTCHA/dialogs are directly clickable!)
+            // True 100% Full-Screen Interactive Overlay hosting the EXACT SAME liveWebView!
+            // Zero clipping of CAPTCHA text/grids, zero Compose touch interception, butter-smooth 60fps drag!
             if (liveWebView != null && expanded) {
-                Surface(
-                    color = V5Tokens.Colors.Bg,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(0.8.dp, V5Tokens.Colors.Brand.copy(alpha = 0.4f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(420.dp)
+                androidx.compose.ui.window.Dialog(
+                    onDismissRequest = { expanded = false },
+                    properties = androidx.compose.ui.window.DialogProperties(
+                        usePlatformDefaultWidth = false,
+                        decorFitsSystemWindows = true
+                    )
                 ) {
-                    androidx.compose.runtime.key(liveWebView) {
-                        androidx.compose.ui.viewinterop.AndroidView(
-                            factory = {
-                                (liveWebView.parent as? android.view.ViewGroup)?.removeView(liveWebView)
-                                liveWebView.scaleX = 1f
-                                liveWebView.scaleY = 1f
-                                liveWebView.translationX = 0f
-                                liveWebView.translationY = 0f
-                                liveWebView.layoutParams = android.view.ViewGroup.LayoutParams(
-                                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                                    android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(V5Tokens.Colors.Bg)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(V5Tokens.Colors.S1)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Surface(
+                                    color = V5Tokens.Colors.S2,
+                                    shape = RoundedCornerShape(V5Tokens.Radius.pill),
+                                    modifier = Modifier.v5Pressable { expanded = false }
+                                ) {
+                                    Text(
+                                        "← 收回小窗",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = V5Tokens.Colors.TextPrimary,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                                Text(
+                                    "${task.expertName} · 实时交互中",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = V5Tokens.Colors.TextPrimary
                                 )
-                                liveWebView
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Surface(
+                                    color = V5Tokens.Colors.S2,
+                                    shape = RoundedCornerShape(V5Tokens.Radius.pill),
+                                    modifier = Modifier.v5Pressable(onClick = onCopyPrompt)
+                                ) {
+                                    Text(
+                                        "复制 Prompt",
+                                        fontSize = 11.sp,
+                                        color = V5Tokens.Colors.TextPrimary,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                                Surface(
+                                    color = V5Tokens.Colors.Brand,
+                                    shape = RoundedCornerShape(V5Tokens.Radius.pill),
+                                    modifier = Modifier.v5Pressable { expanded = false }
+                                ) {
+                                    Text(
+                                        "完成操作",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                        ) {
+                            androidx.compose.runtime.key(liveWebView) {
+                                androidx.compose.ui.viewinterop.AndroidView(
+                                    factory = {
+                                        (liveWebView.parent as? android.view.ViewGroup)?.removeView(liveWebView)
+                                        liveWebView.scaleX = 1f
+                                        liveWebView.scaleY = 1f
+                                        liveWebView.translationX = 0f
+                                        liveWebView.translationY = 0f
+                                        liveWebView.setInitialScale(0)
+                                        liveWebView.isFocusable = true
+                                        liveWebView.isFocusableInTouchMode = true
+                                        liveWebView.setOnTouchListener { v, _ ->
+                                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                                            false
+                                        }
+                                        liveWebView.layoutParams = android.view.ViewGroup.LayoutParams(
+                                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                                            android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                                        )
+                                        liveWebView
+                                    },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
                     }
                 }
             }

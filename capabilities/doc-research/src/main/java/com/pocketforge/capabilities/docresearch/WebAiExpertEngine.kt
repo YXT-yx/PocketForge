@@ -1308,7 +1308,7 @@ class WebAiExpertEngine(
                 pushTimer = setTimeout(function() {
                   pushTimer = null;
                   pushSnapshot();
-                }, 180);
+                }, 600);
               });
               if (document.body) {
                 observer.observe(document.body, { childList: true, subtree: true, characterData: true });
