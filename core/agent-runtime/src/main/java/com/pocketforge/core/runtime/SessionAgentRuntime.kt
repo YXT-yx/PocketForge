@@ -1512,17 +1512,9 @@ class SessionAgentRuntime(
                 succeeded = _liveState.value.phase != LoopPhase.FAILED,
                 toolsUsed = usedToolNames.toList()
             )
-            // Fire-and-forget memory indexing + background Auto-Skill Distillation on complex solved tasks
+            // Fire-and-forget episodic memory indexing (auto-skill distillation disabled to prevent
+            // bloated/unrelated SOPs from hijacking future prompts)
             scope.launch { runCatching { memoryEngine.recordEpisode(epRecord) } }
-            val hadRecovery = collectedTraces.any { !it.success }
-            if (epRecord.succeeded && (collectedTraces.size >= 4 || (hadRecovery && collectedTraces.size >= 2))) {
-                val promptSnap = currentTaskPrompt
-                val tracesSnap = collectedTraces.toList()
-                val answerSnap = finalAnswer
-                scope.launch(Dispatchers.IO) {
-                    distillSkillInBackground(promptSnap, tracesSnap, answerSnap, profile)
-                }
-            }
         } catch (_: CancellationException) {
             // Cancelled cleanly
         } catch (t: Throwable) {
@@ -1683,7 +1675,7 @@ class SessionAgentRuntime(
         if (compactedMilestones.isNotEmpty()) {
             out += ChatMessagePayload(
                 role = ChatRole.USER,
-                content = "[HISTORICAL_EXECUTION_SUMMARY — 前序已完成阶段归档]\n" +
+                content = "[HISTORICAL_EXECUTION_SUMMARY — 前序已完成阶段归档（仅供背景参考，严禁重新执行其中已完成的旧任务）]\n" +
                     compactedMilestones.takeLast(5).joinToString("\n\n")
             )
         }

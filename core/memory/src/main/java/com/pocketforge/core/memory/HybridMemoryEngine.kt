@@ -1078,7 +1078,9 @@ class HybridMemoryEngine(
                 sim = LocalEmbeddingEngine.cosineSimilarity(localQueryVec, LocalEmbeddingEngine.embed(skillDesc))
             }
             val totalScore = triggerHits * 0.5f + sim
-            if (totalScore >= 0.22f) skill to totalScore else null
+            // Strict relevance gate: require at least 1 explicit trigger hit OR high semantic similarity (>= 0.62)
+            // so unrelated skills (e.g. alarm SOP) NEVER hijack a new topic like 3D animation!
+            if (triggerHits >= 1 || sim >= 0.62f) skill to totalScore else null
         }.sortedByDescending { it.second }.take(limit).map { it.first }
     }
 
@@ -1323,13 +1325,13 @@ class HybridMemoryEngine(
                 }
             }
             if (hybridHits.isNotEmpty()) {
-                appendLine("\n## [L1/L2 Hybrid Recall (Vector + BM25 RRF)]")
+                appendLine("\n## [L1/L2 历史记忆参考 — 仅作背景，若与本轮用户新问题无关请完全忽略]")
                 for (hit in hybridHits) {
                     appendLine("- [${hit.category}] **${hit.title}** (RRF=${"%.3f".format(hit.rrfScore)}): ${hit.content.take(320)}")
                 }
             }
             if (matchedSkills.isNotEmpty()) {
-                appendLine("\n## [L3 Matched Procedural Skills (Follow SOP)]")
+                appendLine("\n## [L3 可选参考技能 — 仅当与本轮用户最新需求直接匹配时参考，主题无关严禁执行]")
                 for (skill in matchedSkills) {
                     appendLine("### Skill: ${skill.name} (`${skill.id}`)")
                     appendLine(skill.markdownBody.take(900))
