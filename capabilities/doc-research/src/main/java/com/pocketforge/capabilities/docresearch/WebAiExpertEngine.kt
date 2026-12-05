@@ -230,6 +230,43 @@ class WebAiExpertEngine(
     private val _networkHealthFlow = MutableStateFlow<Map<String, ExpertNetworkHealth>>(emptyMap())
     val networkHealthFlow: StateFlow<Map<String, ExpertNetworkHealth>> = _networkHealthFlow.asStateFlow()
 
+    // Human-in-the-loop takeover pause/resume gate (pauses timeout while user solves CAPTCHA/login in full-screen!)
+    @Volatile
+    private var humanTakeoverActive: Boolean = false
+    @Volatile
+    private var humanResumeGate: CompletableDeferred<Boolean>? = null
+
+    fun enterHumanTakeover() {
+        humanTakeoverActive = true
+        if (humanResumeGate == null || humanResumeGate?.isCompleted == true) {
+            humanResumeGate = CompletableDeferred()
+        }
+        _activeTaskFlow.update { cur ->
+            cur?.copy(
+                stage = "NEED_HUMAN",
+                status = "你正在全屏接管操作（超时计时已暂停），完成后点右上角「完成操作」无缝继续…",
+                needHumanAction = true,
+                updatedAtMs = System.currentTimeMillis()
+            )
+        }
+    }
+
+    fun resumeAfterHumanTakeover(aborted: Boolean = false) {
+        humanTakeoverActive = false
+        humanResumeGate?.complete(!aborted)
+        humanResumeGate = null
+        if (!aborted) {
+            _activeTaskFlow.update { cur ->
+                cur?.copy(
+                    stage = "STREAMING",
+                    status = "已接回控制权，正在检查发送状态并继续接收回复…",
+                    needHumanAction = false,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            }
+        }
+    }
+
     // Persistent LRU Warm WebView Pool (keeps up to 3 logged-in experts hydrated in RAM for 0s dispatch!)
     private val warmPool = LinkedHashMap<String, WebView>(4, 0.75f, true)
     private val maxWarmPoolSize = 3
@@ -358,6 +395,9 @@ class WebAiExpertEngine(
     }
 
     fun dismissActiveTask() {
+        humanTakeoverActive = false
+        humanResumeGate?.complete(false)
+        humanResumeGate = null
         _activeTaskFlow.value = null
     }
 
@@ -669,7 +709,8 @@ class WebAiExpertEngine(
         onProgress: (String) -> Unit,
         emitStage: (stage: String, status: String, preview: String, streams: Int, chars: Int, media: Int, running: Boolean, needHuman: Boolean) -> Unit
     ): WebExpertDispatchResult {
-        val totalTimeoutMs = (waitSeconds + 38) * 1000L
+        // Hard upper bound 5 minutes to allow calm human CAPTCHA/login takeover without ever timing out mid-click!
+        val totalTimeoutMs = 300_000L
         return withTimeoutOrNull(totalTimeoutMs) {
             val mainHandler = Handler(Looper.getMainLooper())
             val completion = CompletableDeferred<WebExpertDispatchResult>()
@@ -750,19 +791,29 @@ class WebAiExpertEngine(
                 }
 
                 @JavascriptInterface
-                fun onDomDelta(url: String, fullText: String, mediaJson: String, generating: Boolean) {
+                fun onDomDelta(url: String, fullText: String, mediaJson: String, generating: Boolean, hasCaptchaOverlay: Boolean) {
                     if (completion.isCompleted) return
-                    val gate = detectAntiBotOrLoginGate(url, fullText, hasInput = true)
+                    val gate = if (hasCaptchaOverlay) {
+                        "检测到页面弹出图形/滑块验证码，计时已暂停！请点「展开验证」完成后点「完成操作并继续」。"
+                    } else {
+                        detectAntiBotOrLoginGate(url, fullText, hasInput = true)
+                    }
                     if (gate != null) {
-                        completion.complete(
-                            WebExpertDispatchResult(
-                                success = false,
-                                expertId = expert.id,
-                                expertName = expert.name,
-                                needHumanAction = true,
-                                humanActionReason = gate
+                        // DO NOT ABORT! Pause cleanly for human CAPTCHA/login takeover in-place!
+                        settleRunnable?.let { mainHandler.removeCallbacks(it) }
+                        if (!humanTakeoverActive) {
+                            enterHumanTakeover()
+                            emitStage(
+                                "NEED_HUMAN",
+                                gate,
+                                latestReplyText.takeLast(600),
+                                activeStreams,
+                                latestReplyText.length,
+                                latestMedia.size,
+                                true,
+                                true
                             )
-                        )
+                        }
                         return
                     }
                     latestText = fullText
@@ -778,24 +829,26 @@ class WebAiExpertEngine(
                         sawGrowth = true
                     }
                     val preview = pureReply.takeLast(600)
-                    emitStage(
-                        "STREAMING",
-                        if (pageGenerating || activeStreams > 0) {
-                            "专家正在输出 · 已收 ${pureReply.length} 字" +
-                                if (latestMedia.isNotEmpty()) " · ${latestMedia.size} 个媒体" else ""
-                        } else if (sawGrowth) {
-                            "输出趋稳确认中 · 已收 ${pureReply.length} 字"
-                        } else {
-                            "已发送 Prompt，等待 ${expert.name} 开始回复..."
-                        },
-                        preview,
-                        activeStreams,
-                        pureReply.length,
-                        latestMedia.size,
-                        true,
-                        false
-                    )
-                    if (pageGenerating) {
+                    if (!humanTakeoverActive) {
+                        emitStage(
+                            "STREAMING",
+                            if (pageGenerating || activeStreams > 0) {
+                                "专家正在输出 · 已收 ${pureReply.length} 字" +
+                                    if (latestMedia.isNotEmpty()) " · ${latestMedia.size} 个媒体" else ""
+                            } else if (sawGrowth) {
+                                "输出趋稳确认中 · 已收 ${pureReply.length} 字"
+                            } else {
+                                "已发送 Prompt，等待 ${expert.name} 开始回复..."
+                            },
+                            preview,
+                            activeStreams,
+                            pureReply.length,
+                            latestMedia.size,
+                            true,
+                            false
+                        )
+                    }
+                    if (pageGenerating || humanTakeoverActive) {
                         settleRunnable?.let { mainHandler.removeCallbacks(it) }
                     } else if (sawGrowth) {
                         scheduleSettleCheck()
@@ -870,13 +923,37 @@ class WebAiExpertEngine(
 
                 val botGate = detectAntiBotOrLoginGate(pageUrl, pageText, hasInput)
                 if (botGate != null) {
-                    return@withTimeoutOrNull WebExpertDispatchResult(
-                        success = false,
-                        expertId = expert.id,
-                        expertName = expert.name,
-                        needHumanAction = true,
-                        humanActionReason = botGate
-                    )
+                    // Pause in-place instead of killing the workflow! Let the user log in / solve CAPTCHA right here and resume!
+                    enterHumanTakeover()
+                    emitStage("NEED_HUMAN", botGate, "", 0, 0, 0, true, true)
+                    val gate = humanResumeGate
+                    val continued = if (gate != null) {
+                        withTimeoutOrNull(240_000L) { gate.await() } ?: false
+                    } else false
+                    if (!continued) {
+                        return@withTimeoutOrNull WebExpertDispatchResult(
+                            success = false,
+                            expertId = expert.id,
+                            expertName = expert.name,
+                            needHumanAction = true,
+                            humanActionReason = botGate
+                        )
+                    }
+                    // Re-probe after human login/verification
+                    delay(1_200L)
+                    probe = evalJson(holder, JS_PROBE_PAGE)
+                    pageUrl = probe?.get("url")?.jsonPrimitive?.content.orEmpty().ifBlank { loadedUrl }
+                    pageText = probe?.get("text")?.jsonPrimitive?.content.orEmpty()
+                    hasInput = probe?.get("hasInput")?.jsonPrimitive?.content == "true"
+                    if (!hasInput) {
+                        return@withTimeoutOrNull WebExpertDispatchResult(
+                            success = false,
+                            expertId = expert.id,
+                            expertName = expert.name,
+                            needHumanAction = true,
+                            humanActionReason = "完成接管后仍未检测到 ${expert.name} 输入框，请确认已进入对话主界面。"
+                        )
+                    }
                 }
 
                 // 3. Install zero-polling MutationObserver + fetch SSE hook BEFORE submitting prompt!
@@ -908,9 +985,39 @@ class WebAiExpertEngine(
                 val btnX = btnCoords?.get("x")?.jsonPrimitive?.content?.toFloatOrNull() ?: -1f
                 val btnY = btnCoords?.get("y")?.jsonPrimitive?.content?.toFloatOrNull() ?: -1f
 
+                suspend fun triggerNativeSendOnce() {
+                    val coords = evalJson(holder, JS_LOCATE_SEND_BUTTON)
+                    val sx = coords?.get("x")?.jsonPrimitive?.content?.toFloatOrNull() ?: -1f
+                    val sy = coords?.get("y")?.jsonPrimitive?.content?.toFloatOrNull() ?: -1f
+                    withContext(Dispatchers.Main) {
+                        if (sx > 0f && sy > 0f) {
+                            val t0 = SystemClock.uptimeMillis()
+                            val down = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, sx, sy, 0)
+                            val up = MotionEvent.obtain(t0, t0 + 45L, MotionEvent.ACTION_UP, sx, sy, 0)
+                            holder.dispatchTouchEvent(down)
+                            holder.dispatchTouchEvent(up)
+                            down.recycle()
+                            up.recycle()
+                        } else {
+                            holder.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+                            holder.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+                        }
+                    }
+                    delay(500L)
+                    val stillHas = evalJson(holder, JS_CHECK_EDITOR_NON_EMPTY)
+                        ?.get("nonEmpty")?.jsonPrimitive?.content == "true"
+                    if (stillHas) {
+                        withContext(Dispatchers.Main) {
+                            holder.requestFocus()
+                            holder.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+                            holder.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+                        }
+                    }
+                }
+
+                // Initial native isTrusted=true send
                 withContext(Dispatchers.Main) {
                     if (btnX > 0f && btnY > 0f) {
-                        // Dispatch 100% REAL isTrusted=true native touch tap directly on the Send button!
                         val t0 = SystemClock.uptimeMillis()
                         val down = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, btnX, btnY, 0)
                         val up = MotionEvent.obtain(t0, t0 + 45L, MotionEvent.ACTION_UP, btnX, btnY, 0)
@@ -919,13 +1026,10 @@ class WebAiExpertEngine(
                         down.recycle()
                         up.recycle()
                     } else {
-                        // Dispatch 100% REAL isTrusted=true native Enter key!
                         holder.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
                         holder.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
                     }
                 }
-
-                // Verify 500ms later: if prompt is still sitting unsent in the editor, send native KEYCODE_ENTER!
                 delay(500L)
                 val stillHasPrompt = evalJson(holder, JS_CHECK_EDITOR_NON_EMPTY)
                     ?.get("nonEmpty")?.jsonPrimitive?.content == "true"
@@ -939,8 +1043,55 @@ class WebAiExpertEngine(
 
                 emitStage("STREAMING", "Prompt 已发送，等待 ${expert.name} 首字响应...", "", activeStreams, 0, 0, true, false)
 
-                // 5. Event-driven wait (ZERO polling! Wakes instantly when SSE stream ends + DOM settles)
-                val res = withTimeoutOrNull(waitSeconds * 1000L) { completion.await() }
+                // 5. Pause-Aware Event-Driven Wait:
+                // - If user clicks「展开画面」or a CAPTCHA pops up, timeout clock PAUSES cleanly!
+                // - When user clicks「完成操作」, auto-resubmits if prompt is still unsent and resets generation timer!
+                var remainingMs = waitSeconds * 1000L
+                var res: WebExpertDispatchResult? = null
+                while (remainingMs > 0L && res == null) {
+                    if (humanTakeoverActive) {
+                        val gate = humanResumeGate
+                        val shouldContinue = if (gate != null) {
+                            withTimeoutOrNull(240_000L) { gate.await() } ?: false
+                        } else true
+                        if (!shouldContinue) {
+                            res = WebExpertDispatchResult(
+                                success = false,
+                                expertId = expert.id,
+                                expertName = expert.name,
+                                needHumanAction = true,
+                                humanActionReason = "用户已取消本次 ${expert.name} 网页派发。"
+                            )
+                            break
+                        }
+                        // User finished CAPTCHA/interaction! Force immediate snapshot & auto-resubmit if prompt wasn't sent yet!
+                        delay(500L)
+                        withContext(Dispatchers.Main) {
+                            holder.evaluateJavascript("if (window.__pfPushSnapshotNow) window.__pfPushSnapshotNow();", null)
+                        }
+                        delay(300L)
+                        val unsentAfterHuman = evalJson(holder, JS_CHECK_EDITOR_NON_EMPTY)
+                            ?.get("nonEmpty")?.jsonPrimitive?.content == "true"
+                        if (unsentAfterHuman && !sawGrowth && !pageGenerating) {
+                            emitStage("INJECTING", "验证已通过，正在自动补发 Prompt...", "", activeStreams, 0, 0, true, false)
+                            triggerNativeSendOnce()
+                        } else if (sawGrowth && !pageGenerating) {
+                            scheduleSettleCheck()
+                        }
+                        // Give full fresh generation window after human takeover!
+                        remainingMs = waitSeconds * 1000L
+                        continue
+                    }
+                    val sliceMs = minOf(1_000L, remainingMs)
+                    val got = withTimeoutOrNull(sliceMs) { completion.await() }
+                    if (got != null) {
+                        res = got
+                        break
+                    }
+                    if (!humanTakeoverActive) {
+                        remainingMs -= sliceMs
+                    }
+                }
                 runCatching { CookieManager.getInstance().flush() }
 
                 if (res != null) {
@@ -968,6 +1119,8 @@ class WebAiExpertEngine(
                 }
             } finally {
                 settleRunnable?.let { mainHandler.removeCallbacks(it) }
+                humanTakeoverActive = false
+                humanResumeGate = null
                 // Clear focus BEFORE Compose removes AndroidView so ViewGroup.removeViewInternal never triggers rootViewRequestFocus!
                 mainHandler.post {
                     runCatching {
@@ -1300,9 +1453,18 @@ class WebAiExpertEngine(
                       if (sr.width > 10 && sr.height > 10) { generating = true; break; }
                     }
                   }
-                  window.PFExpertBridge.onDomDelta(location.href || '', txt, JSON.stringify(media.slice(0, 8)), generating);
+                  var hasCaptchaOverlay = false;
+                  var capNodes = document.querySelectorAll(
+                    'iframe[src*="captcha" i], iframe[src*="verify" i], iframe[src*="turnstile" i], iframe[src*="hcaptcha" i], iframe[src*="recaptcha" i], [class*="captcha" i][class*="modal" i], [class*="verify-wrap" i], #captcha_container'
+                  );
+                  for (var c = 0; c < capNodes.length; c++) {
+                    var cr = capNodes[c].getBoundingClientRect();
+                    if (cr.width > 120 && cr.height > 100) { hasCaptchaOverlay = true; break; }
+                  }
+                  window.PFExpertBridge.onDomDelta(location.href || '', txt, JSON.stringify(media.slice(0, 8)), generating, hasCaptchaOverlay);
                 } catch (e) {}
               }
+              window.__pfPushSnapshotNow = pushSnapshot;
               var observer = new MutationObserver(function() {
                 if (pushTimer) return;
                 pushTimer = setTimeout(function() {

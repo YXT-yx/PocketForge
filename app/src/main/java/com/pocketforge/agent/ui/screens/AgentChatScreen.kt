@@ -496,6 +496,8 @@ fun AgentChatScreen(
                         task = expertTask,
                         liveWebView = activeWebExpertWebView,
                         onOpenFullscreen = { vm.openFullscreenSub(FullscreenSubScreen.WEB_EXPERTS) },
+                        onEnterTakeover = { vm.enterWebExpertHumanTakeover() },
+                        onResumeTakeover = { aborted -> vm.resumeWebExpertHumanTakeover(aborted) },
                         onCopyPrompt = {
                             val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                             cm.setPrimaryClip(android.content.ClipData.newPlainText("Prompt", expertTask.prompt))
@@ -1418,6 +1420,8 @@ private fun MuseWebExpertLiveCard(
     task: com.pocketforge.capabilities.docresearch.WebExpertTaskSession,
     liveWebView: android.webkit.WebView?,
     onOpenFullscreen: () -> Unit,
+    onEnterTakeover: () -> Unit,
+    onResumeTakeover: (Boolean) -> Unit,
     onCopyPrompt: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1516,14 +1520,23 @@ private fun MuseWebExpertLiveCard(
                     ) {
                         if (liveWebView != null) {
                             Surface(
-                                color = V5Tokens.Colors.S2,
+                                color = if (task.needHumanAction) V5Tokens.Colors.Brand else V5Tokens.Colors.S2,
                                 shape = RoundedCornerShape(V5Tokens.Radius.pill),
-                                modifier = Modifier.v5Pressable { expanded = !expanded }
+                                modifier = Modifier.v5Pressable {
+                                    if (!expanded) {
+                                        onEnterTakeover()
+                                        expanded = true
+                                    } else {
+                                        expanded = false
+                                        onResumeTakeover(false)
+                                    }
+                                }
                             ) {
                                 Text(
-                                    if (expanded) "收起画面" else "展开画面",
+                                    if (expanded) "收起画面" else if (task.needHumanAction) "展开验证" else "展开画面",
                                     fontSize = 10.sp,
-                                    color = V5Tokens.Colors.TextPrimary,
+                                    fontWeight = if (task.needHumanAction) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (task.needHumanAction) Color.White else V5Tokens.Colors.TextPrimary,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                 )
                             }
@@ -1564,15 +1577,19 @@ private fun MuseWebExpertLiveCard(
                     }
                 }
 
-                // Right: true GPU-proportional 192x96dp mini-PiP (renders WebView at 960x480dp desktop viewport & scales to fit!)
+                // Right: true GPU-proportional 192x96dp mini-PiP (tap thumbnail to enter 100% full-screen takeover!)
                 if (liveWebView != null && !expanded) {
                     Surface(
                         color = V5Tokens.Colors.Bg,
                         shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(0.6.dp, V5Tokens.Colors.CardBorder),
+                        border = BorderStroke(0.6.dp, if (task.needHumanAction) V5Tokens.Colors.Warning else V5Tokens.Colors.CardBorder),
                         modifier = Modifier
                             .width(192.dp)
                             .height(96.dp)
+                            .v5Pressable {
+                                onEnterTakeover()
+                                expanded = true
+                            }
                     ) {
                         ProportionalLiveWebViewHost(
                             webView = liveWebView,
@@ -1585,10 +1602,13 @@ private fun MuseWebExpertLiveCard(
             }
 
             // True 100% Full-Screen Interactive Overlay hosting the EXACT SAME liveWebView!
-            // Zero clipping of CAPTCHA text/grids, zero Compose touch interception, butter-smooth 60fps drag!
+            // Zero clipping of CAPTCHA text/grids, zero Compose touch interception, pauses timeout clock cleanly!
             if (liveWebView != null && expanded) {
                 androidx.compose.ui.window.Dialog(
-                    onDismissRequest = { expanded = false },
+                    onDismissRequest = {
+                        expanded = false
+                        onResumeTakeover(false)
+                    },
                     properties = androidx.compose.ui.window.DialogProperties(
                         usePlatformDefaultWidth = false,
                         decorFitsSystemWindows = true
@@ -1614,7 +1634,10 @@ private fun MuseWebExpertLiveCard(
                                 Surface(
                                     color = V5Tokens.Colors.S2,
                                     shape = RoundedCornerShape(V5Tokens.Radius.pill),
-                                    modifier = Modifier.v5Pressable { expanded = false }
+                                    modifier = Modifier.v5Pressable {
+                                        expanded = false
+                                        onResumeTakeover(false)
+                                    }
                                 ) {
                                     Text(
                                         "← 收回小窗",
@@ -1625,7 +1648,7 @@ private fun MuseWebExpertLiveCard(
                                     )
                                 }
                                 Text(
-                                    "${task.expertName} · 实时交互中",
+                                    "${task.expertName} · 计时已暂停",
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = V5Tokens.Colors.TextPrimary
@@ -1635,10 +1658,25 @@ private fun MuseWebExpertLiveCard(
                                 Surface(
                                     color = V5Tokens.Colors.S2,
                                     shape = RoundedCornerShape(V5Tokens.Radius.pill),
+                                    modifier = Modifier.v5Pressable {
+                                        expanded = false
+                                        onResumeTakeover(true)
+                                    }
+                                ) {
+                                    Text(
+                                        "放弃",
+                                        fontSize = 11.sp,
+                                        color = V5Tokens.Colors.Danger,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                                Surface(
+                                    color = V5Tokens.Colors.S2,
+                                    shape = RoundedCornerShape(V5Tokens.Radius.pill),
                                     modifier = Modifier.v5Pressable(onClick = onCopyPrompt)
                                 ) {
                                     Text(
-                                        "复制 Prompt",
+                                        "复制词",
                                         fontSize = 11.sp,
                                         color = V5Tokens.Colors.TextPrimary,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
@@ -1647,10 +1685,13 @@ private fun MuseWebExpertLiveCard(
                                 Surface(
                                     color = V5Tokens.Colors.Brand,
                                     shape = RoundedCornerShape(V5Tokens.Radius.pill),
-                                    modifier = Modifier.v5Pressable { expanded = false }
+                                    modifier = Modifier.v5Pressable {
+                                        expanded = false
+                                        onResumeTakeover(false)
+                                    }
                                 ) {
                                     Text(
-                                        "完成操作",
+                                        "完成操作并继续",
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = Color.White,

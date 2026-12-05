@@ -1261,6 +1261,14 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
         container.webExpertEngine.dismissActiveTask()
     }
 
+    fun enterWebExpertHumanTakeover() {
+        container.webExpertEngine.enterHumanTakeover()
+    }
+
+    fun resumeWebExpertHumanTakeover(aborted: Boolean = false) {
+        container.webExpertEngine.resumeAfterHumanTakeover(aborted = aborted)
+    }
+
     fun refreshWebExpertNetworkHealth() {
         viewModelScope.launch(Dispatchers.IO) {
             showToastMessage("正在检测各专家站点网络连通性并预热已登录站点...")
