@@ -202,6 +202,9 @@ object ToolGroupRouter {
         "workspace_read_file",
         "workspace_write_file",
         "workspace_edit_file",
+        "workspace_delete_file",
+        "workspace_move_file",
+        "workspace_mkdir",
         "workspace_grep_search",
         "core_memory_upsert",
         "memory_hybrid_search",
@@ -561,6 +564,126 @@ object BuiltInCoreTools {
                     success = true,
                     text = "已精准修改 `$rawRel`（第 $startLine 行起，替换 $matchCount 处，行数变化 $deltaStr 行）"
                 )
+            }
+        },
+        object : AgentTool {
+            override val name = "workspace_delete_file"
+            override val category = "Workspace"
+            override val description = "删除工作区内的文件或目录（默认安全移入 `_trash/` 回收站可随时恢复；传 permanent=true 彻底删除）。"
+            override val riskLevel = RiskLevel.MODERATE
+            override val parametersSchema = buildToolSchema {
+                stringParam("path", "待删除的相对工作区路径（文件或目录）", required = true)
+                booleanParam("permanent", "是否彻底删除（跳过 _trash 回收站），默认 false（安全移入 _trash）")
+                booleanParam("recursive", "当目标是非空目录时是否递归删除，默认 true")
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val rawRel = args.reqString("path").trim()
+                if (rawRel.isEmpty() || rawRel == "." || rawRel == "/") {
+                    return ToolOutput(false, "拒绝删除工作区根目录。")
+                }
+                val file = resolveExistingWorkspaceFile(rawRel, context)
+                if (!file.exists()) {
+                    return ToolOutput(false, "删除失败：路径不存在 ($rawRel)")
+                }
+                if (file.canonicalFile == context.workspace.rootDir.canonicalFile) {
+                    return ToolOutput(false, "拒绝删除工作区根目录。")
+                }
+                val permanent = args.optBoolean("permanent", false)
+                val recursive = args.optBoolean("recursive", true)
+
+                if (file.isFile) {
+                    val snap = FileEditCheckpointStore.captureBeforeWrite(
+                        file = file,
+                        displayPath = rawRel,
+                        deltaSummary = if (permanent) "彻底删除" else "移入回收站"
+                    )
+                    context.onFileMutated(snap)
+                }
+
+                if (!permanent) {
+                    val trashDir = File(context.workspace.rootDir, "_trash").apply { mkdirs() }
+                    val safeName = "${System.currentTimeMillis()}_${file.name}"
+                    val dest = File(trashDir, safeName)
+                    val moved = file.renameTo(dest) || runCatching {
+                        if (file.isDirectory) file.copyRecursively(dest, overwrite = true) else file.copyTo(dest, overwrite = true)
+                        file.deleteRecursively()
+                    }.getOrDefault(false)
+                    return if (moved) {
+                        ToolOutput(true, "已安全移入回收站：`$rawRel` -> `_trash/$safeName`（可随时恢复）")
+                    } else {
+                        ToolOutput(false, "移入回收站失败：$rawRel")
+                    }
+                }
+
+                val deleted = if (file.isDirectory) {
+                    if (!recursive && (file.list()?.isNotEmpty() == true)) {
+                        return ToolOutput(false, "目录非空，请传 recursive=true 后重试：$rawRel")
+                    }
+                    file.deleteRecursively()
+                } else {
+                    file.delete()
+                }
+                return if (deleted) {
+                    ToolOutput(true, "已彻底删除：`$rawRel`")
+                } else {
+                    ToolOutput(false, "删除失败：$rawRel")
+                }
+            }
+        },
+        object : AgentTool {
+            override val name = "workspace_move_file"
+            override val category = "Workspace"
+            override val description = "移动或重命名工作区内的文件/目录（自动创建目标父目录，支持跨目录整理与归档）。"
+            override val riskLevel = RiskLevel.MODERATE
+            override val parametersSchema = buildToolSchema {
+                stringParam("source_path", "源相对工作区路径", required = true)
+                stringParam("dest_path", "目标相对工作区路径", required = true)
+                booleanParam("overwrite", "目标已存在时是否覆盖，默认 false")
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val srcRel = args.reqString("source_path").trim()
+                val dstRel = args.reqString("dest_path").trim()
+                val overwrite = args.optBoolean("overwrite", false)
+                val src = resolveExistingWorkspaceFile(srcRel, context)
+                if (!src.exists()) return ToolOutput(false, "移动失败：源路径不存在 ($srcRel)")
+                val dst = context.workspace.resolveSafePath(dstRel)
+                if (dst.exists() && !overwrite) {
+                    return ToolOutput(false, "移动失败：目标已存在 ($dstRel)，如需覆盖请传 overwrite=true")
+                }
+                dst.parentFile?.mkdirs()
+                if (dst.exists() && overwrite) dst.deleteRecursively()
+                val ok = src.renameTo(dst) || runCatching {
+                    if (src.isDirectory) src.copyRecursively(dst, overwrite = true) else src.copyTo(dst, overwrite = true)
+                    src.deleteRecursively()
+                }.getOrDefault(false)
+                return if (ok) {
+                    ToolOutput(true, "已移动/重命名：`$srcRel` -> `$dstRel`")
+                } else {
+                    ToolOutput(false, "移动失败：`$srcRel` -> `$dstRel`")
+                }
+            }
+        },
+        object : AgentTool {
+            override val name = "workspace_mkdir"
+            override val category = "Workspace"
+            override val description = "在工作区内创建目录（支持多级嵌套目录）。"
+            override val riskLevel = RiskLevel.SAFE
+            override val parametersSchema = buildToolSchema {
+                stringParam("path", "要创建的相对工作区目录路径，如 projects/Demo/_archive", required = true)
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val rel = args.reqString("path").trim()
+                if (rel.isEmpty()) return ToolOutput(false, "目录路径不能为空")
+                val dir = context.workspace.resolveSafePath(rel)
+                if (dir.exists()) return ToolOutput(true, "目录已存在：`$rel`")
+                return if (dir.mkdirs()) {
+                    ToolOutput(true, "已创建目录：`$rel`")
+                } else {
+                    ToolOutput(false, "创建目录失败：`$rel`")
+                }
             }
         },
         object : AgentTool {
