@@ -1420,19 +1420,15 @@ private fun MuseWebExpertLiveCard(
     onCopyPrompt: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val stages = listOf(
-        "CONNECTING" to "连接",
-        "VERIFYING" to "验签",
-        "INJECTING" to "派发",
-        "STREAMING" to "流式接收"
-    )
-    val currentStageIdx = when (task.stage) {
-        "CONNECTING" -> 0
-        "VERIFYING" -> 1
-        "INJECTING" -> 2
-        "STREAMING" -> 3
-        "DONE" -> 4
-        else -> 1
+    var expanded by remember(task.taskId) { mutableStateOf(false) }
+    val stageText = when (task.stage) {
+        "CONNECTING" -> "连接中"
+        "VERIFYING" -> "验签中"
+        "INJECTING" -> "派发中"
+        "STREAMING" -> "流式接收"
+        "DONE" -> "已完成"
+        "NEED_HUMAN" -> "需接管"
+        else -> "协作中"
     }
     val elapsedSec = ((task.updatedAtMs - task.startedAtMs).coerceAtLeast(0L) / 1000.0)
     val borderColor = when {
@@ -1440,154 +1436,145 @@ private fun MuseWebExpertLiveCard(
         task.isRunning -> V5Tokens.Colors.Brand
         else -> V5Tokens.Colors.Success
     }
-    val bgColor = when {
-        task.needHumanAction -> V5Tokens.Colors.WarningSoft
-        else -> V5Tokens.Colors.S1
-    }
+    val bgColor = if (task.needHumanAction) V5Tokens.Colors.WarningSoft else V5Tokens.Colors.S1
 
     Surface(
         color = bgColor,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, borderColor.copy(alpha = 0.55f)),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp)
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(0.9.dp, borderColor.copy(alpha = 0.55f)),
+        modifier = Modifier.fillMaxWidth()
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
+                // Left: compact status + preview + slim inline actions
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    if (task.isRunning) {
-                        V5PulseDot(color = V5Tokens.Colors.Brand, size = 8.dp)
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .background(
-                                    if (task.needHumanAction) V5Tokens.Colors.Warning else V5Tokens.Colors.Success,
-                                    CircleShape
-                                )
-                        )
-                    }
-                    Text(
-                        "网页专家 · ${task.expertName}",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = V5Tokens.Colors.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (task.expertCategory.isNotBlank()) {
-                        Text(
-                            task.expertCategory,
-                            fontSize = 10.sp,
-                            color = V5Tokens.Colors.Brand,
-                            modifier = Modifier
-                                .background(V5Tokens.Colors.BrandSoft, RoundedCornerShape(V5Tokens.Radius.pill))
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
-                    }
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        if (task.activeStreamCount > 0) "SSE流×${task.activeStreamCount} · ${"%.1f".format(elapsedSec)}s"
-                        else "${"%.1f".format(elapsedSec)}s",
-                        fontSize = 11.sp,
-                        color = V5Tokens.Colors.TextSecondary
-                    )
-                    if (!task.isRunning) {
-                        Text(
-                            "关闭",
-                            fontSize = 11.sp,
-                            color = V5Tokens.Colors.TextSecondary,
-                            modifier = Modifier.v5Pressable(onClick = onDismiss)
-                        )
-                    }
-                }
-            }
-
-            // 4-step live stage indicator bar
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                stages.forEachIndexed { idx, (_, label) ->
-                    val reached = idx <= currentStageIdx
-                    val active = idx == currentStageIdx && task.isRunning
-                    Surface(
-                        color = when {
-                            active -> V5Tokens.Colors.BrandSoft
-                            reached -> V5Tokens.Colors.S2
-                            else -> V5Tokens.Colors.Bg
-                        },
-                        shape = RoundedCornerShape(8.dp),
-                        border = if (active) BorderStroke(0.8.dp, V5Tokens.Colors.Brand) else null,
-                        modifier = Modifier.weight(1f)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(
-                            label,
-                            fontSize = 10.sp,
-                            fontWeight = if (active || reached) FontWeight.SemiBold else FontWeight.Normal,
-                            color = when {
-                                active -> V5Tokens.Colors.Brand
-                                reached -> V5Tokens.Colors.TextPrimary
-                                else -> V5Tokens.Colors.TextSecondary.copy(alpha = 0.55f)
-                            },
-                            modifier = Modifier.padding(vertical = 4.dp, horizontal = 6.dp),
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
-
-            Text(
-                task.status,
-                fontSize = 12.sp,
-                color = if (task.needHumanAction) V5Tokens.Colors.Warning else V5Tokens.Colors.TextSecondary
-            )
-
-            // Live Window-Attached WebView Viewport (Manus/Operator style: visible live page + real isTrusted=true input!)
-            if (liveWebView != null) {
-                Surface(
-                    color = V5Tokens.Colors.Bg,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(0.8.dp, V5Tokens.Colors.Brand.copy(alpha = 0.4f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(V5Tokens.Colors.S2)
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                V5PulseDot(color = V5Tokens.Colors.Success, size = 6.dp)
-                                Text("实时网页画面 · 可直接触控操作", fontSize = 10.sp, color = V5Tokens.Colors.TextSecondary)
-                            }
-                            Text(
-                                "放大全屏",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = V5Tokens.Colors.Brand,
-                                modifier = Modifier.v5Pressable(onClick = onOpenFullscreen)
+                        if (task.isRunning) {
+                            V5PulseDot(color = V5Tokens.Colors.Brand, size = 7.dp)
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .background(
+                                        if (task.needHumanAction) V5Tokens.Colors.Warning else V5Tokens.Colors.Success,
+                                        CircleShape
+                                    )
                             )
                         }
+                        Text(
+                            task.expertName,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = V5Tokens.Colors.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            stageText,
+                            fontSize = 10.sp,
+                            color = if (task.needHumanAction) V5Tokens.Colors.Warning else V5Tokens.Colors.Brand,
+                            modifier = Modifier
+                                .background(
+                                    if (task.needHumanAction) V5Tokens.Colors.WarningSoft else V5Tokens.Colors.BrandSoft,
+                                    RoundedCornerShape(V5Tokens.Radius.pill)
+                                )
+                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                        )
+                        Text(
+                            "${"%.1f".format(elapsedSec)}s",
+                            fontSize = 10.sp,
+                            color = V5Tokens.Colors.TextSecondary
+                        )
+                    }
+
+                    Text(
+                        task.livePreviewText.ifBlank { task.status },
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = if (task.needHumanAction) V5Tokens.Colors.Warning else V5Tokens.Colors.TextSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (liveWebView != null) {
+                            Surface(
+                                color = V5Tokens.Colors.S2,
+                                shape = RoundedCornerShape(V5Tokens.Radius.pill),
+                                modifier = Modifier.v5Pressable { expanded = !expanded }
+                            ) {
+                                Text(
+                                    if (expanded) "收起画面" else "展开画面",
+                                    fontSize = 10.sp,
+                                    color = V5Tokens.Colors.TextPrimary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                        Surface(
+                            color = if (task.needHumanAction) V5Tokens.Colors.Brand else V5Tokens.Colors.S2,
+                            shape = RoundedCornerShape(V5Tokens.Radius.pill),
+                            modifier = Modifier.v5Pressable(onClick = onOpenFullscreen)
+                        ) {
+                            Text(
+                                if (task.needHumanAction) "全屏接管" else "全屏",
+                                fontSize = 10.sp,
+                                fontWeight = if (task.needHumanAction) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (task.needHumanAction) Color.White else V5Tokens.Colors.TextPrimary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                        Surface(
+                            color = V5Tokens.Colors.S2,
+                            shape = RoundedCornerShape(V5Tokens.Radius.pill),
+                            modifier = Modifier.v5Pressable(onClick = onCopyPrompt)
+                        ) {
+                            Text(
+                                "复制词",
+                                fontSize = 10.sp,
+                                color = V5Tokens.Colors.TextPrimary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                        if (!task.isRunning) {
+                            Text(
+                                "关闭",
+                                fontSize = 10.sp,
+                                color = V5Tokens.Colors.TextSecondary,
+                                modifier = Modifier
+                                    .padding(start = 2.dp)
+                                    .v5Pressable(onClick = onDismiss)
+                            )
+                        }
+                    }
+                }
+
+                // Right: sleek 168x86dp live PiP WebView when collapsed (keeps window attached + real isTrusted input!)
+                if (liveWebView != null && !expanded) {
+                    Surface(
+                        color = V5Tokens.Colors.Bg,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(0.6.dp, V5Tokens.Colors.CardBorder),
+                        modifier = Modifier
+                            .width(168.dp)
+                            .height(86.dp)
+                    ) {
                         androidx.compose.runtime.key(liveWebView) {
                             androidx.compose.ui.viewinterop.AndroidView(
                                 factory = {
@@ -1598,51 +1585,37 @@ private fun MuseWebExpertLiveCard(
                                     )
                                     liveWebView
                                 },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(260.dp)
+                                modifier = Modifier.fillMaxSize()
                             )
                         }
                     }
                 }
             }
 
-            // Real-time MutationObserver streaming output preview!
-            if (task.livePreviewText.isNotBlank()) {
+            // Expanded live WebView preview (user-triggered, 210dp)
+            if (liveWebView != null && expanded) {
                 Surface(
                     color = V5Tokens.Colors.Bg,
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(0.5.dp, V5Tokens.Colors.CardBorder),
-                    modifier = Modifier.fillMaxWidth()
+                    border = BorderStroke(0.8.dp, V5Tokens.Colors.Brand.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(210.dp)
                 ) {
-                    Text(
-                        task.livePreviewText,
-                        fontSize = 11.sp,
-                        lineHeight = 16.sp,
-                        color = V5Tokens.Colors.TextPrimary,
-                        maxLines = 5,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(10.dp)
-                    )
+                    androidx.compose.runtime.key(liveWebView) {
+                        androidx.compose.ui.viewinterop.AndroidView(
+                            factory = {
+                                (liveWebView.parent as? android.view.ViewGroup)?.removeView(liveWebView)
+                                liveWebView.layoutParams = android.view.ViewGroup.LayoutParams(
+                                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                                    android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                                liveWebView
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                V5Button(
-                    text = if (task.needHumanAction) "立即全屏接管" else "全屏查看网页",
-                    primary = task.needHumanAction,
-                    onClick = onOpenFullscreen,
-                    modifier = Modifier.weight(1f)
-                )
-                V5Button(
-                    text = "复制 Prompt",
-                    primary = false,
-                    onClick = onCopyPrompt,
-                    modifier = Modifier.weight(1f)
-                )
             }
         }
     }
