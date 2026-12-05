@@ -34,6 +34,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -767,18 +768,8 @@ class SessionAgentRuntime(
                 statusHeadline = "唤醒四层混合记忆与程序性技能...",
                 streamingAnswer = "",
                 streamingThinking = "",
-                planSteps = if (preservePlan) {
-                    it.planSteps
-                } else {
-                    listOf(
-                        TaskPlanStep(
-                            title = "执行：$seedTitle",
-                            assignedRole = SubAgentRole.LEAD_ORCHESTRATOR,
-                            status = PlanStepStatus.IN_PROGRESS
-                        )
-                    )
-                },
-                planSeededForRun = if (preservePlan) it.planSeededForRun else true
+                planSteps = if (preservePlan) it.planSteps else emptyList(),
+                planSeededForRun = if (preservePlan) it.planSeededForRun else false
             )
         }
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -1044,14 +1035,15 @@ class SessionAgentRuntime(
         }.trim()
 
         val enrichedPrompt = buildString {
+            if (dynamicTurnContext.isNotEmpty()) {
+                append(dynamicTurnContext)
+                append("\n\n")
+            }
+            appendLine("[本轮用户最新消息 — 请严格针对本条消息作答，切勿重复上一轮已完成的任务]")
             append(userPrompt)
             if (attachmentContext.isNotEmpty()) {
                 append("\n\n")
                 append(attachmentContext)
-            }
-            if (dynamicTurnContext.isNotEmpty()) {
-                append("\n\n")
-                append(dynamicTurnContext)
             }
         }
 
@@ -1341,22 +1333,6 @@ class SessionAgentRuntime(
                         continue
                     }
 
-                    _liveState.update {
-                        it.copy(
-                            phase = LoopPhase.COMPLETED,
-                            activeToolNames = emptyList(),
-                            statusHeadline = "任务闭环完成 · 共执行 ${collectedTraces.size} 项工具操作",
-                            streamingAnswer = "",
-                            streamingThinking = "",
-                            progressLog = emptyList(),
-                            activeSubAgents = emptyList(),
-                            planSteps = it.planSteps.map { step ->
-                                if (step.status == PlanStepStatus.FAILED || step.status == PlanStepStatus.BLOCKED) step
-                                else step.copy(status = PlanStepStatus.DONE)
-                            },
-                            planSeededForRun = false
-                        )
-                    }
                     break
                 }
 
@@ -1504,7 +1480,25 @@ class SessionAgentRuntime(
             if ((endCfg.autoCompactThresholdPct > 0 && endBreak.fillPercent >= endCfg.autoCompactThresholdPct) ||
                 conversationHistory.size > 48
             ) {
-                compactHistorySafelyIfNeeded(profile)
+                compactHistorySafelyIfNeeded(profile, preserveTerminalPhase = true)
+            }
+            // Mark COMPLETED strictly AFTER assistantUiMsg is appended & compacted so a rapid
+            // follow-up submitUserPrompt() can NEVER interleave ahead of this turn's final message!
+            _liveState.update {
+                it.copy(
+                    phase = LoopPhase.COMPLETED,
+                    activeToolNames = emptyList(),
+                    statusHeadline = "任务闭环完成 · 共执行 ${collectedTraces.size} 项工具操作",
+                    streamingAnswer = "",
+                    streamingThinking = "",
+                    progressLog = emptyList(),
+                    activeSubAgents = emptyList(),
+                    planSteps = it.planSteps.map { s ->
+                        if (s.status == PlanStepStatus.FAILED || s.status == PlanStepStatus.BLOCKED) s
+                        else s.copy(status = PlanStepStatus.DONE)
+                    },
+                    planSeededForRun = false
+                )
             }
             persistCheckpoint()
             refreshSessionsList()
@@ -1577,10 +1571,15 @@ class SessionAgentRuntime(
         }
     }
 
-    private suspend fun compactHistorySafelyIfNeeded(activeProfile: ModelProfile? = null) {
+    private suspend fun compactHistorySafelyIfNeeded(
+        activeProfile: ModelProfile? = null,
+        preserveTerminalPhase: Boolean = false
+    ) {
+        val callerJob = currentCoroutineContext()[Job]
         recalculateContextBreakdown()
         val curBreak = _contextBreakdownFlow.value
         val cfg = _contextConfigFlow.value
+        val uiSnapshotSize = _uiMessages.value.size
         val outcome = ContextAutoCompactor.compactInPlace(
             conversationHistory = conversationHistory,
             uiMessages = _uiMessages.value,
@@ -1604,7 +1603,7 @@ class SessionAgentRuntime(
                 activeProfile
             ) ?: activeProfile
             val llmSummary = withTimeoutOrNull(20_000L) {
-                runCatching {
+                try {
                     val res = llmClient.streamChatCompletion(
                         profile = compactorProfile,
                         messages = listOf(
@@ -1622,20 +1621,30 @@ class SessionAgentRuntime(
                         temperature = 0.1
                     ) {}
                     (res as? AppResult.Success)?.data?.assistantText?.trim()
-                }.getOrNull()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
             }
             if (!llmSummary.isNullOrBlank() && llmSummary.length >= 40) {
                 finalMilestone = "AI 语义阶段归档 #${compactedMilestones.size + 1}:\n$llmSummary"
             }
         }
 
+        currentCoroutineContext().ensureActive()
+        if (callerJob != null && activeJob !== callerJob) return
+
         if (!finalMilestone.isNullOrBlank()) {
             compactedMilestones += finalMilestone
         }
-        _uiMessages.value = outcome.updatedUiMessages
+        // Only apply updatedUiMessages if no new messages were appended while awaiting LLM summary
+        if (_uiMessages.value.size == uiSnapshotSize) {
+            _uiMessages.value = outcome.updatedUiMessages
+        }
         _liveState.update {
             it.copy(
-                phase = LoopPhase.COMPACTING,
+                phase = if (preserveTerminalPhase) it.phase else LoopPhase.COMPACTING,
                 compactionCount = it.compactionCount + 1,
                 statusHeadline = "已自动语义压缩上下文（释放约 ${String.format("%.1f", savedK)}K Token）..."
             )
