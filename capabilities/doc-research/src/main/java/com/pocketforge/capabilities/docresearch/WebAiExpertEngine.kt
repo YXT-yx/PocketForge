@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebSettings
@@ -615,20 +616,32 @@ class WebAiExpertEngine(
                     mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 }
                 wv.addJavascriptInterface(jsBridge, "PFExpertBridge")
+                // CRITICAL: Give detached off-screen WebView a real 1080x1920 layout viewport!
+                // Without measure()+layout(), Chromium reports 0x0 getBoundingClientRect() for every element!
+                wv.measure(
+                    View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY)
+                )
+                wv.layout(0, 0, 1080, 1920)
                 wv
             }
 
             try {
-                // 1. Load target URL and wait for initial hydration
-                val loadedUrl = loadPageSuspend(holder, expert.url, 12_000L)
-                delay(2_000L)
-
-                // 2. Inspect page state for login walls or anti-bot/CAPTCHA gates (NEVER bypass!)
-                emitStage("VERIFYING", "正在校验 ${expert.name} 登录态与输入框...", "", 0, 0, 0, true, false)
-                val probe = evalJson(holder, JS_PROBE_PAGE)
-                val pageUrl = probe?.get("url")?.jsonPrimitive?.content.orEmpty().ifBlank { loadedUrl }
-                val pageText = probe?.get("text")?.jsonPrimitive?.content.orEmpty()
-                val hasInput = probe?.get("hasInput")?.jsonPrimitive?.content == "true"
+                // 1. Load target URL and wait for React/Vue SPA hydration (up to 5s until input mounts)
+                val loadedUrl = loadPageSuspend(holder, expert.url, 14_000L)
+                emitStage("VERIFYING", "正在等待 ${expert.name} 页面渲染并校验登录态...", "", 0, 0, 0, true, false)
+                var probe: JsonObject? = null
+                var pageUrl = loadedUrl
+                var pageText = ""
+                var hasInput = false
+                for (hydrateTry in 1..6) {
+                    delay(800L)
+                    probe = evalJson(holder, JS_PROBE_PAGE)
+                    pageUrl = probe?.get("url")?.jsonPrimitive?.content.orEmpty().ifBlank { loadedUrl }
+                    pageText = probe?.get("text")?.jsonPrimitive?.content.orEmpty()
+                    hasInput = probe?.get("hasInput")?.jsonPrimitive?.content == "true"
+                    if (hasInput || isLoginPageUrl(pageUrl)) break
+                }
 
                 val botGate = detectAntiBotOrLoginGate(pageUrl, pageText, hasInput)
                 if (botGate != null) {
@@ -774,11 +787,15 @@ class WebAiExpertEngine(
         private val JS_PROBE_PAGE = """
             (function() {
               try {
-                var inputs = document.querySelectorAll('textarea, [contenteditable="true"], input[type="text"]');
+                var inputs = document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"], input[type="text"]');
                 var visible = false;
                 for (var i = 0; i < inputs.length; i++) {
-                  var r = inputs[i].getBoundingClientRect();
-                  if (r.width > 60 && r.height > 18) { visible = true; break; }
+                  var el = inputs[i];
+                  if (el.disabled) continue;
+                  var r = el.getBoundingClientRect();
+                  if ((r.width > 40 && r.height > 16) || (el.tagName === 'TEXTAREA' && el.offsetParent !== null)) {
+                    visible = true; break;
+                  }
                 }
                 var txt = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 4000) : '';
                 return JSON.stringify({ url: location.href, hasInput: visible, text: txt });
@@ -792,19 +809,20 @@ class WebAiExpertEngine(
             (function() {
               try {
                 var promptText = $jsonEncodedPrompt;
-                var candidates = Array.prototype.slice.call(
-                  document.querySelectorAll('textarea, [contenteditable="true"], input[type="text"]')
+                var all = Array.prototype.slice.call(
+                  document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"], input[type="text"]')
                 ).filter(function(el) {
+                  if (el.disabled || el.readOnly) return false;
                   var r = el.getBoundingClientRect();
-                  return r.width > 60 && r.height > 18 && !el.disabled;
+                  return (r.width > 40 && r.height > 16) || el.tagName === 'TEXTAREA';
                 });
-                if (!candidates.length) return JSON.stringify({ submitted: false });
-                candidates.sort(function(a, b) {
-                  var ra = a.getBoundingClientRect();
-                  var rb = b.getBoundingClientRect();
-                  return (rb.width * rb.height) - (ra.width * ra.height);
+                if (!all.length) return JSON.stringify({ submitted: false, reason: 'no_input' });
+                all.sort(function(a, b) {
+                  var aScore = (a.tagName === 'TEXTAREA' ? 100000 : 0) + (a.getBoundingClientRect().width * a.getBoundingClientRect().height);
+                  var bScore = (b.tagName === 'TEXTAREA' ? 100000 : 0) + (b.getBoundingClientRect().width * b.getBoundingClientRect().height);
+                  return bScore - aScore;
                 });
-                var el = candidates[0];
+                var el = all[0];
                 el.focus();
                 if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
                   var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -823,16 +841,19 @@ class WebAiExpertEngine(
                   for (var i = 0; i < btns.length; i++) {
                     var b = btns[i];
                     var label = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
-                    if (/发送|生成|创作|立即生成|send|submit|generate|create|ask|arrow/.test(label) && !b.disabled) {
+                    if (/发送|生成|创作|立即生成|send|submit|generate|create|ask/.test(label) && !b.disabled && b.getAttribute('aria-disabled') !== 'true') {
                       var r = b.getBoundingClientRect();
-                      if (r.width > 16 && r.height > 16) { b.click(); clicked = true; break; }
+                      if (r.width > 14 && r.height > 14) { b.click(); clicked = true; break; }
                     }
                   }
                   if (!clicked) {
-                    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
-                    el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+                    // React chat apps (e.g. DeepSeek, Kimi, Doubao) submit on Enter keydown inside textarea
+                    var evInit = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+                    el.dispatchEvent(new KeyboardEvent('keydown', evInit));
+                    el.dispatchEvent(new KeyboardEvent('keypress', evInit));
+                    el.dispatchEvent(new KeyboardEvent('keyup', evInit));
                   }
-                }, 350);
+                }, 400);
                 return JSON.stringify({ submitted: true });
               } catch (e) {
                 return JSON.stringify({ submitted: false, err: String(e) });
