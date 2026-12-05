@@ -1,5 +1,9 @@
 package com.pocketforge.capabilities.guiautomator
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Build
@@ -15,7 +19,6 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -25,31 +28,29 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.KeyboardArrowUp
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PriorityHigh
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -62,6 +63,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
@@ -73,6 +75,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
@@ -84,27 +87,38 @@ import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.pocketforge.core.common.ApprovalDecision
-import com.pocketforge.core.runtime.LiveLoopState
 import com.pocketforge.core.runtime.DurableAgentLoop
+import com.pocketforge.core.runtime.LiveLoopState
 import com.pocketforge.core.runtime.LoopPhase
 import com.pocketforge.core.runtime.PlanStepStatus
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Flagship Dynamic Island (`灵动岛`) Cross-App Overlay (`TYPE_APPLICATION_OVERLAY`).
- * - Anchors cleanly to the top center front-camera punch-hole bar (`LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES`).
- * - Smooth spring morphing between Compact Camera Pill and Expanded Rich Detail Card.
- * - Tap outside to auto-collapse; auto-expands on High-Risk Approval / User Decision / Privacy Lock.
- * - Live waveform indicator, plan checklist progress, Swarm sub-agent badges, 1-tap Return to App & Emergency Stop.
+ * HyperOS Focus-Notification / Android 16 Live-Update Style Status-Bar Capsule (`灵动焦点胶囊`).
+ *
+ * Dual-Track Architecture:
+ * 1. Track A (Native OS Live Updates on Android 16+ / API 36):
+ *    Publishes a standards-compliant Promoted Ongoing Notification (`EXTRA_REQUEST_PROMOTED_ONGOING` +
+ *    `Notification.ProgressStyle` + `shortCriticalText`) when backgrounded so supported ROMs show
+ *    the native system status-bar chip & live card.
+ * 2. Track B (Universal Pixel-Accurate Focus Pill & Frosted-Glass Card):
+ *    - Auto-hides inside host app; appears right next to the left status-bar clock (`x ≈ 66dp`) when backgrounded.
+ *    - Uses `TYPE_ACCESSIBILITY_OVERLAY` (ABOVE system status bar, 100% clickable) when AccessibilityService is on,
+ *      with automatic fallback to `TYPE_APPLICATION_OVERLAY`.
+ *    - Smoothly glides & morphs from the compact warm-coral status-bar pill into a centered frosted-glass
+ *      Focus Card with live progress track & slider indicator, then smoothly glides back into the status bar on close.
  */
 class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
 
     companion object {
+        private const val LIVE_CHANNEL_ID = "pocketforge_live_focus"
+        private const val LIVE_NOTIFICATION_ID = 7791
+
         var boundLoop: DurableAgentLoop? = null
         var boundPhantomEngine: PhantomVirtualDisplayEngine? = null
         var onOpenHostApp: (() -> Unit)? = null
@@ -125,8 +139,13 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
     private var attachedWindowType: Int = -1
     private var rootContainer: FrameLayout? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+
     private val expandedState = mutableStateOf(false)
     private val canvasExpandedState = mutableStateOf(false)
+
+    private var pillAnchorXPx: Int = 0
+    private var pillAnchorYPx: Int = 0
+    private var statusBarHeightPx: Int = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -141,7 +160,10 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
         windowManager = (initialA11y?.getSystemService(WINDOW_SERVICE) ?: getSystemService(WINDOW_SERVICE)) as WindowManager
 
         val density = resources.displayMetrics.density
-        val (anchorY, cutoutGapDp) = computeCameraCutoutMetrics(density)
+        val metrics = computeStatusBarPillMetrics(density)
+        pillAnchorXPx = metrics.pillXPx
+        pillAnchorYPx = metrics.pillYPx
+        statusBarHeightPx = metrics.statusBarHeightPx
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -155,12 +177,10 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            x = 0
-            y = anchorY
+            gravity = Gravity.TOP or Gravity.START
+            x = pillAnchorXPx
+            y = pillAnchorYPx
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                // Critical on Android 11+ real phones: disable system bar inset pushing so the
-                // Dynamic Island actually sits INSIDE the status bar aligned with the front camera!
                 fitInsetsTypes = 0
                 fitInsetsSides = 0
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -199,41 +219,41 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
                     val state by loop.liveState.collectAsState()
                     val vdState = phantom?.stateFlow?.collectAsState()?.value
 
-                    // Auto-expand smoothly when user action is urgently required!
+                    // Auto-expand into Focus Card when urgent user approval or decision is needed!
                     LaunchedEffect(
                         state.pendingApproval?.id,
                         state.pendingAskUser?.requestId,
                         vdState?.passwordPrivacyIntercepted
                     ) {
-                        if (state.pendingApproval != null ||
-                            state.pendingAskUser != null ||
-                            vdState?.passwordPrivacyIntercepted == true
+                        if (!_hostInForeground.value && (
+                                state.pendingApproval != null ||
+                                    state.pendingAskUser != null ||
+                                    vdState?.passwordPrivacyIntercepted == true
+                                )
                         ) {
-                            canvasExpandedState.value = true
-                            expandedState.value = true
+                            enterExpandedCanvas()
                         }
                     }
 
                     MaterialTheme {
-                        DynamicIslandSurface(
+                        FocusIslandOverlay(
                             state = state,
                             vdState = vdState,
                             expanded = expanded,
                             canvasExpanded = canvasExpanded,
-                            cutoutGapDp = cutoutGapDp,
-                            onExpand = {
-                                canvasExpandedState.value = true
-                                expandedState.value = true
-                            },
+                            pillAnchorXPx = pillAnchorXPx,
+                            pillAnchorYPx = pillAnchorYPx,
+                            statusBarHeightPx = statusBarHeightPx,
+                            onExpand = { enterExpandedCanvas() },
                             onCollapse = { expandedState.value = false },
                             onCollapseAnimationFinished = {
                                 if (!expandedState.value) {
-                                    canvasExpandedState.value = false
+                                    exitExpandedCanvas()
                                 }
                             },
                             onOpenApp = {
                                 expandedState.value = false
-                                canvasExpandedState.value = false
+                                exitExpandedCanvas()
                                 onOpenHostApp?.invoke() ?: run {
                                     packageManager.getLaunchIntentForPackage(packageName)?.apply {
                                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -246,15 +266,14 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
                             onDeny = { loop.resolveApproval(ApprovalDecision.DENY) },
                             onStopTask = { loop.emergencyStop() },
                             onCloseIsland = { stopSelf() },
-                            onDragDelta = { dx, dy ->
-                                params.x += dx.roundToInt()
-                                params.y = (params.y + dy.roundToInt()).coerceIn(0, (360 * density).toInt())
-                                runCatching { windowManager?.updateViewLayout(container, params) }
-                            },
-                            onDragEnd = {
-                                // Magnetic snap back to center camera alignment if near horizontal center!
-                                if (abs(params.x) < (48 * density).toInt()) {
-                                    params.x = 0
+                            onDragPillDelta = { dx, dy ->
+                                if (!canvasExpandedState.value) {
+                                    val maxX = (resources.displayMetrics.widthPixels - (90 * density)).roundToInt().coerceAtLeast(0)
+                                    val maxY = (statusBarHeightPx * 2).coerceAtLeast((80 * density).roundToInt())
+                                    pillAnchorXPx = (pillAnchorXPx + dx.roundToInt()).coerceIn((8 * density).roundToInt(), maxX)
+                                    pillAnchorYPx = (pillAnchorYPx + dy.roundToInt()).coerceIn((2 * density).roundToInt(), maxY)
+                                    params.x = pillAnchorXPx
+                                    params.y = pillAnchorYPx
                                     runCatching { windowManager?.updateViewLayout(container, params) }
                                 }
                             }
@@ -268,25 +287,70 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
         container.visibility = if (_hostInForeground.value) View.GONE else View.VISIBLE
         rootContainer = container
 
-        // Dynamically attach via TYPE_ACCESSIBILITY_OVERLAY (sits ABOVE status bar & 100% clickable,
-        // identical to dynamicSpot) whenever PocketAccessibilityService is connected, with automatic
-        // graceful fallback to TYPE_APPLICATION_OVERLAY otherwise.
+        // Dynamically attach via TYPE_ACCESSIBILITY_OVERLAY (ABOVE status bar, 100% clickable)
+        // whenever PocketAccessibilityService is connected, with automatic fallback to TYPE_APPLICATION_OVERLAY.
         lifecycleScope.launch {
             PocketAccessibilityService.instanceFlow.collect { a11yService ->
                 attachToBestWindowManager(a11yService, container, params)
             }
         }
 
-        // Auto-hide inside host app; appear inside the top status bar the instant app goes to background!
+        // Auto-hide inside host app; appear inside status bar the instant app goes to background!
         lifecycleScope.launch {
             _hostInForeground.collect { inForeground ->
                 if (inForeground) {
                     expandedState.value = false
-                    canvasExpandedState.value = false
+                    exitExpandedCanvas()
                     rootContainer?.visibility = View.GONE
+                    cancelNativeLiveUpdateNotification()
                 } else {
                     rootContainer?.visibility = View.VISIBLE
+                    boundLoop?.liveState?.value?.let { publishNativeLiveUpdateNotification(it) }
                 }
+            }
+        }
+
+        // Keep Android 16+ Native Live Updates notification in sync while backgrounded
+        boundLoop?.let { loop ->
+            lifecycleScope.launch {
+                combine(loop.liveState, _hostInForeground) { st, fg -> st to fg }.collect { (st, fg) ->
+                    if (!fg) {
+                        publishNativeLiveUpdateNotification(st)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun enterExpandedCanvas() {
+        val params = layoutParams ?: return
+        val container = rootContainer ?: return
+        if (!canvasExpandedState.value) {
+            params.width = WindowManager.LayoutParams.MATCH_PARENT
+            params.height = (340 * resources.displayMetrics.density).roundToInt()
+            params.x = 0
+            params.y = 0
+            runCatching {
+                if (container.isAttachedToWindow) {
+                    windowManager?.updateViewLayout(container, params)
+                }
+            }
+            canvasExpandedState.value = true
+        }
+        expandedState.value = true
+    }
+
+    private fun exitExpandedCanvas() {
+        val params = layoutParams ?: return
+        val container = rootContainer ?: return
+        canvasExpandedState.value = false
+        params.width = WindowManager.LayoutParams.WRAP_CONTENT
+        params.height = WindowManager.LayoutParams.WRAP_CONTENT
+        params.x = pillAnchorXPx
+        params.y = pillAnchorYPx
+        runCatching {
+            if (container.isAttachedToWindow) {
+                windowManager?.updateViewLayout(container, params)
             }
         }
     }
@@ -335,33 +399,96 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
         }
     }
 
+    private data class StatusBarPillMetrics(
+        val pillXPx: Int,
+        val pillYPx: Int,
+        val statusBarHeightPx: Int
+    )
+
+    private fun computeStatusBarPillMetrics(density: Float): StatusBarPillMetrics {
+        val pillHeightPx = 22f * density
+        val defaultX = (66 * density).roundToInt() // Right next to left status-bar clock ("4:31")
+        val insets = runCatching { windowManager?.currentWindowMetrics?.windowInsets }.getOrNull()
+        val sbHeight = runCatching {
+            insets?.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars())?.top ?: 0
+        }.getOrDefault(0).takeIf { it > 0 } ?: (34 * density).roundToInt()
+
+        val pillY = ((sbHeight - pillHeightPx) / 2f).roundToInt().coerceAtLeast((3 * density).roundToInt())
+        return StatusBarPillMetrics(
+            pillXPx = defaultX,
+            pillYPx = pillY,
+            statusBarHeightPx = sbHeight
+        )
+    }
+
     /**
-     * Detects the front camera DisplayCutout / Status Bar position on Android 11+ (API 30+)
-     * so the Dynamic Island sits directly inside the status bar centered on the punch-hole.
+     * Track A: Publishes an Android 16+ (API 36) Live Update Promoted Ongoing Notification
+     * when backgrounded so supported OSes (Android 16 / HyperOS 3) also surface a native chip.
      */
-    private fun computeCameraCutoutMetrics(density: Float): Pair<Int, Dp> {
-        val pillHeightPx = 34f * density
-        val fallbackY = (6 * density).roundToInt()
-        val insets = runCatching {
-            windowManager?.currentWindowMetrics?.windowInsets
-        }.getOrNull() ?: return fallbackY to 18.dp
+    private fun publishNativeLiveUpdateNotification(state: LiveLoopState) {
+        if (Build.VERSION.SDK_INT < 36) return
+        val nm = getSystemService(NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        runCatching {
+            if (nm.getNotificationChannel(LIVE_CHANNEL_ID) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        LIVE_CHANNEL_ID,
+                        "灵动焦点实况",
+                        NotificationManager.IMPORTANCE_DEFAULT
+                    ).apply {
+                        setSound(null, null)
+                        enableVibration(false)
+                    }
+                )
+            }
 
-        val topRect = insets.displayCutout?.boundingRectTop
-        if (topRect != null && topRect.width() > 0 && topRect.height() > 0) {
-            val cutoutCenterY = (topRect.top + topRect.bottom) / 2f
-            val yPx = (cutoutCenterY - pillHeightPx / 2f).roundToInt().coerceAtLeast((2 * density).roundToInt())
-            val gapDp = ((topRect.width() / density) + 6f).coerceIn(20f, 52f).dp
-            return yPx to gapDp
-        }
+            val done = state.planSteps.count { it.status == PlanStepStatus.DONE }
+            val total = state.planSteps.size
+            val shortChip = when {
+                state.pendingApproval != null || state.pendingAskUser != null -> "待确认"
+                total > 0 -> "${state.phase.label} $done/$total"
+                state.phase == LoopPhase.COMPLETED -> "已完成"
+                else -> state.phase.label
+            }.take(10)
 
-        val statusBarHeight = runCatching {
-            insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
-        }.getOrDefault(0)
-        if (statusBarHeight > 0) {
-            val yPx = ((statusBarHeight - pillHeightPx) / 2f).roundToInt().coerceAtLeast((3 * density).roundToInt())
-            return yPx to 18.dp
+            val launchIntent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            val pi = launchIntent?.let {
+                PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            }
+
+            val builder = Notification.Builder(this, LIVE_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle("PocketForge · ${state.phase.label}")
+                .setContentText(state.statusHeadline.ifBlank { "端侧智能体后台运行中" })
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(pi)
+
+            // Invoke Android 16 (API 36) Live Update APIs safely via reflection to remain backward-compatible
+            runCatching {
+                Notification.Builder::class.java
+                    .getMethod("setRequestPromotedOngoing", Boolean::class.javaPrimitiveType)
+                    .invoke(builder, true)
+            }
+            runCatching {
+                Notification.Builder::class.java
+                    .getMethod("setShortCriticalText", CharSequence::class.java)
+                    .invoke(builder, shortChip)
+            }
+            if (total > 0) {
+                builder.setProgress(total, done.coerceIn(0, total), false)
+            }
+            nm.notify(LIVE_NOTIFICATION_ID, builder.build())
         }
-        return fallbackY to 18.dp
+    }
+
+    private fun cancelNativeLiveUpdateNotification() {
+        runCatching {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.cancel(LIVE_NOTIFICATION_ID)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -371,19 +498,26 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
 
     override fun onDestroy() {
         _isRunningFlow.value = false
-        rootContainer?.let { runCatching { windowManager?.removeView(it) } }
+        cancelNativeLiveUpdateNotification()
+        rootContainer?.let {
+            if (it.isAttachedToWindow) {
+                runCatching { windowManager?.removeViewImmediate(it) }
+            }
+        }
         rootContainer = null
         super.onDestroy()
     }
 }
 
 @Composable
-private fun DynamicIslandSurface(
+private fun FocusIslandOverlay(
     state: LiveLoopState,
     vdState: PhantomVirtualScreenState?,
     expanded: Boolean,
     canvasExpanded: Boolean,
-    cutoutGapDp: Dp,
+    pillAnchorXPx: Int,
+    pillAnchorYPx: Int,
+    statusBarHeightPx: Int,
     onExpand: () -> Unit,
     onCollapse: () -> Unit,
     onCollapseAnimationFinished: () -> Unit,
@@ -393,8 +527,7 @@ private fun DynamicIslandSurface(
     onDeny: () -> Unit,
     onStopTask: () -> Unit,
     onCloseIsland: () -> Unit,
-    onDragDelta: (Float, Float) -> Unit,
-    onDragEnd: () -> Unit
+    onDragPillDelta: (Float, Float) -> Unit
 ) {
     val isBusy = state.phase in setOf(
         LoopPhase.MEMORY_RECALL,
@@ -408,119 +541,112 @@ private fun DynamicIslandSurface(
         state.pendingAskUser != null ||
         vdState?.passwordPrivacyIntercepted == true
 
+    val doneSteps = state.planSteps.count { it.status == PlanStepStatus.DONE }
+    val totalSteps = state.planSteps.size
+
+    val pillBgColor by animateColorAsState(
+        targetValue = when {
+            needsAttention -> Color(0xF0F59E0B)
+            state.phase == LoopPhase.COMPLETED -> Color(0xF010B981)
+            isBusy -> Color(0xF0FF8B5E) // Warm DiDi/HyperOS coral-orange capsule
+            else -> Color(0xEBFF9B76)
+        },
+        animationSpec = tween(240),
+        label = "focusPillBg"
+    )
+
     val accentColor by animateColorAsState(
         targetValue = when {
             needsAttention -> Color(0xFFF59E0B)
-            isBusy -> Color(0xFF38BDF8)
-            state.phase == LoopPhase.COMPLETED -> Color(0xFF34D399)
-            else -> Color(0xFFE07A5F)
+            state.phase == LoopPhase.COMPLETED -> Color(0xFF10B981)
+            else -> Color(0xFFFF6B35)
         },
-        animationSpec = tween(260),
-        label = "islandAccent"
+        animationSpec = tween(240),
+        label = "focusAccent"
     )
 
-    val compactWidth = when {
-        needsAttention -> 244.dp
-        isBusy -> 228.dp
-        else -> 152.dp
+    val pillLabel = when {
+        needsAttention -> "待确认"
+        isBusy && totalSteps > 0 -> "${state.phase.label} $doneSteps/$totalSteps"
+        isBusy -> state.phase.label
+        state.phase == LoopPhase.COMPLETED -> "已完成"
+        else -> "Muse"
     }
-    val expandedWidth = 346.dp
 
-    val borderColor by animateColorAsState(
-        targetValue = when {
-            needsAttention -> Color(0xAAF59E0B)
-            expanded -> Color(0x38FFFFFF)
-            isBusy -> Color(0x5538BDF8)
-            else -> Color(0x28FFFFFF)
-        },
-        animationSpec = tween(220),
-        label = "islandBorder"
-    )
-
-    // True liquid-morphing progress (0f = compact pill, 1f = expanded card) with iOS-like bouncy spring!
-    // Runs inside a FIXED-SIZE transparent overlay canvas so WindowManager.relayoutWindow() is NEVER
-    // triggered mid-animation (zero lag, locked 60/120fps fluid stretch & shrink in both directions).
     val morphProgress = remember { Animatable(if (expanded) 1f else 0f) }
     LaunchedEffect(expanded) {
         if (expanded) {
             morphProgress.animateTo(
                 targetValue = 1f,
                 animationSpec = spring(
-                    dampingRatio = 0.72f,
-                    stiffness = 340f
+                    dampingRatio = 0.78f,
+                    stiffness = 360f
                 )
             )
         } else {
             morphProgress.animateTo(
                 targetValue = 0f,
                 animationSpec = spring(
-                    dampingRatio = 0.86f,
-                    stiffness = 440f
+                    dampingRatio = 0.88f,
+                    stiffness = 460f
                 )
             )
             onCollapseAnimationFinished()
         }
     }
 
-    // Use long-press drag ONLY so normal taps on a real phone touchscreen NEVER get stolen by drag touch-slop!
-    val dragModifier = Modifier.pointerInput(Unit) {
-        detectDragGesturesAfterLongPress(
-            onDragEnd = { onDragEnd() },
-            onDragCancel = { onDragEnd() }
-        ) { change, dragAmount ->
-            change.consume()
-            onDragDelta(dragAmount.x, dragAmount.y)
-        }
-    }
-
     if (!canvasExpanded) {
-        // Strictly at rest (collapsed): WindowManager window wraps tightly around compact pill
-        // so the left & right status bar areas remain 100% touchable.
+        // Compact HyperOS-style Status-Bar Capsule right next to clock ("4:31")
         Surface(
             onClick = onExpand,
             modifier = Modifier
-                .width(compactWidth)
-                .then(dragModifier),
-            shape = RoundedCornerShape(20.dp),
-            color = Color(0xFF000000),
-            border = BorderStroke(if (needsAttention) 1.1.dp else 0.75.dp, borderColor),
+                .height(22.dp)
+                .pointerInput(Unit) {
+                    detectDragGesturesAfterLongPress { change, dragAmount ->
+                        change.consume()
+                        onDragPillDelta(dragAmount.x, dragAmount.y)
+                    }
+                },
+            shape = RoundedCornerShape(999.dp),
+            color = pillBgColor,
             shadowElevation = 0.dp
         ) {
-            CompactIslandPill(
-                state = state,
-                isBusy = isBusy,
-                needsAttention = needsAttention,
+            StatusBarCompactPillContent(
+                label = pillLabel,
                 accentColor = accentColor,
-                cutoutGapDp = cutoutGapDp
+                needsAttention = needsAttention
             )
         }
     } else {
-        // Fixed transparent animation canvas: 1 single WindowManager relayout on open & 1 on close finish.
-        // Tapping any transparent area outside the morphing island smoothly collapses it.
+        // Full-width top transparent animation canvas: pill glides & blooms directly from
+        // (pillAnchorXPx, pillAnchorYPx) in the status bar into the centered frosted-glass Focus Card!
         Box(
             modifier = Modifier
-                .width(366.dp)
-                .height(380.dp)
+                .fillMaxSize()
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = onCollapse
-                ),
-            contentAlignment = Alignment.TopCenter
+                )
         ) {
             val p = morphProgress.value
             val clampedP = p.coerceIn(0f, 1f)
-            val cornerRadius = lerp(20.dp, 30.dp, clampedP)
-            val bgColor = lerpColor(Color(0xFF000000), Color(0xF70A0C12), clampedP)
+            val cornerRadius = lerp(11.dp, 28.dp, clampedP)
 
-            SubcomposeLayout(modifier = Modifier.fillMaxWidth()) { constraints ->
-                val compactWPx = compactWidth.roundToPx()
-                val compactHPx = 34.dp.roundToPx()
-                val expandedWPx = expandedWidth.roundToPx().coerceAtMost(constraints.maxWidth)
+            SubcomposeLayout(modifier = Modifier.fillMaxSize()) { constraints ->
+                val pillHPx = 22.dp.roundToPx()
+                val pillMeasured = subcompose("pill_measure") {
+                    StatusBarCompactPillContent(
+                        label = pillLabel,
+                        accentColor = accentColor,
+                        needsAttention = needsAttention
+                    )
+                }.firstOrNull()?.measure(Constraints(minHeight = pillHPx, maxHeight = pillHPx))
+                val pillWPx = (pillMeasured?.width ?: 96.dp.roundToPx()).coerceIn(72.dp.roundToPx(), 150.dp.roundToPx())
 
-                // Measure natural expanded card height once per layout pass at its final width
-                val measuredExpanded = subcompose("expanded_measure") {
-                    ExpandedIslandCard(
+                val cardMaxW = (constraints.maxWidth - 28.dp.roundToPx()).coerceAtMost(360.dp.roundToPx()).coerceAtLeast(280.dp.roundToPx())
+                val cardMeasured = subcompose("card_measure") {
+                    FrostedFocusCardContent(
                         state = state,
                         vdState = vdState,
                         isBusy = isBusy,
@@ -534,57 +660,68 @@ private fun DynamicIslandSurface(
                         onStopTask = onStopTask,
                         onCloseIsland = onCloseIsland
                     )
-                }.firstOrNull()?.measure(Constraints.fixedWidth(expandedWPx))
+                }.firstOrNull()?.measure(Constraints.fixedWidth(cardMaxW))
+                val cardHPx = (cardMeasured?.height ?: 176.dp.roundToPx()).coerceAtLeast(120.dp.roundToPx())
 
-                val expandedHPx = (measuredExpanded?.height ?: 180.dp.roundToPx()).coerceAtLeast(compactHPx)
+                val targetCardX = ((constraints.maxWidth - cardMaxW) / 2).coerceAtLeast(0)
+                val targetCardY = statusBarHeightPx + 10.dp.roundToPx()
 
-                // Allow slight organic spring overshoot (> 1f) without exceeding canvas bounds
-                val curWPx = (compactWPx + (expandedWPx - compactWPx) * p)
-                    .roundToInt()
-                    .coerceIn(compactWPx, constraints.maxWidth)
-                val curHPx = (compactHPx + (expandedHPx - compactHPx) * p)
-                    .roundToInt()
-                    .coerceIn(compactHPx, constraints.maxHeight)
+                val curWPx = (pillWPx + (cardMaxW - pillWPx) * p).roundToInt().coerceIn(pillWPx, constraints.maxWidth)
+                val curHPx = (pillHPx + (cardHPx - pillHPx) * p).roundToInt().coerceIn(pillHPx, constraints.maxHeight)
+                val curX = (pillAnchorXPx + (targetCardX - pillAnchorXPx) * p).roundToInt()
+                    .coerceIn(0, (constraints.maxWidth - curWPx).coerceAtLeast(0))
+                val curY = (pillAnchorYPx + (targetCardY - pillAnchorYPx) * p).roundToInt()
+                    .coerceIn(0, (constraints.maxHeight - curHPx).coerceAtLeast(0))
 
-                val islandPlaceable = subcompose("island_morph") {
+                // Smoothly blend pill coral -> frosted icy-glass card surface
+                val glassTop = lerpColor(pillBgColor, Color(0xE8DDEEF9), clampedP)
+                val glassMid = lerpColor(pillBgColor, Color(0xEEBFE2F5), clampedP)
+                val glassBottom = lerpColor(pillBgColor, Color(0xECF1F7FC), clampedP)
+                val rimColor = Color.White.copy(alpha = 0.62f * clampedP)
+
+                val morphPlaceable = subcompose("focus_morph_body") {
                     Surface(
-                        modifier = Modifier
-                            .then(dragModifier)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) {
-                                if (!expanded) onExpand()
-                            },
+                        modifier = Modifier.clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            if (!expanded) onExpand()
+                        },
                         shape = RoundedCornerShape(cornerRadius),
-                        color = bgColor,
-                        border = BorderStroke(if (needsAttention) 1.1.dp else 0.75.dp, borderColor),
+                        color = Color.Transparent,
+                        border = if (clampedP > 0.1f) BorderStroke(1.dp, rimColor) else null,
                         shadowElevation = 0.dp
                     ) {
-                        Box(contentAlignment = Alignment.TopCenter) {
-                            if (p < 0.42f) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.linearGradient(listOf(glassTop, glassMid, glassBottom))
+                                ),
+                            contentAlignment = Alignment.TopCenter
+                        ) {
+                            if (p < 0.38f) {
                                 Box(
                                     modifier = Modifier
-                                        .requiredWidth(compactWidth)
+                                        .height(22.dp)
                                         .graphicsLayer {
-                                            alpha = (1f - (p / 0.32f)).coerceIn(0f, 1f)
-                                        }
+                                            alpha = (1f - (p / 0.30f)).coerceIn(0f, 1f)
+                                        },
+                                    contentAlignment = Alignment.Center
                                 ) {
-                                    CompactIslandPill(
-                                        state = state,
-                                        isBusy = isBusy,
-                                        needsAttention = needsAttention,
+                                    StatusBarCompactPillContent(
+                                        label = pillLabel,
                                         accentColor = accentColor,
-                                        cutoutGapDp = cutoutGapDp
+                                        needsAttention = needsAttention
                                     )
                                 }
                             }
                             if (p > 0.16f) {
                                 val cardAlpha = ((p - 0.16f) / 0.56f).coerceIn(0f, 1f)
-                                val cardScale = 0.90f + 0.10f * clampedP
+                                val cardScale = 0.92f + 0.08f * clampedP
                                 Box(
                                     modifier = Modifier
-                                        .requiredWidth(expandedWidth)
+                                        .requiredWidth(cardMaxW.toDp())
                                         .graphicsLayer {
                                             alpha = cardAlpha
                                             scaleX = cardScale
@@ -592,7 +729,7 @@ private fun DynamicIslandSurface(
                                             transformOrigin = TransformOrigin(0.5f, 0f)
                                         }
                                 ) {
-                                    ExpandedIslandCard(
+                                    FrostedFocusCardContent(
                                         state = state,
                                         vdState = vdState,
                                         isBusy = isBusy,
@@ -613,10 +750,7 @@ private fun DynamicIslandSurface(
                 }.first().measure(Constraints.fixed(curWPx, curHPx))
 
                 layout(constraints.maxWidth, constraints.maxHeight) {
-                    islandPlaceable.placeRelative(
-                        x = ((constraints.maxWidth - curWPx) / 2).coerceAtLeast(0),
-                        y = 0
-                    )
+                    morphPlaceable.placeRelative(x = curX, y = curY)
                 }
             }
         }
@@ -624,104 +758,51 @@ private fun DynamicIslandSurface(
 }
 
 @Composable
-private fun CompactIslandPill(
-    state: LiveLoopState,
-    isBusy: Boolean,
-    needsAttention: Boolean,
+private fun StatusBarCompactPillContent(
+    label: String,
     accentColor: Color,
-    cutoutGapDp: Dp
+    needsAttention: Boolean
 ) {
-    val doneSteps = state.planSteps.count { it.status == PlanStepStatus.DONE }
-    val totalSteps = state.planSteps.size
-    val swarmCount = state.activeSubAgents.count { it.running }
-
-    val leftText = when {
-        needsAttention -> "待确认"
-        swarmCount > 0 -> "协同×$swarmCount"
-        isBusy -> when (state.phase) {
-            LoopPhase.PLANNING -> "规划中"
-            LoopPhase.ACTING -> "执行中"
-            LoopPhase.VERIFYING -> "核验中"
-            else -> "思考中"
-        }
-        state.phase == LoopPhase.COMPLETED -> "已完成"
-        else -> "Muse"
-    }
-
     Row(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(34.dp)
-            .padding(horizontal = 12.dp),
+            .height(22.dp)
+            .padding(start = 4.dp, end = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        // Left Wing (left of camera punch-hole)
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        Box(
+            modifier = Modifier
+                .size(15.dp)
+                .clip(CircleShape)
+                .background(Color.White),
+            contentAlignment = Alignment.Center
         ) {
-            IslandPulseOrb(color = accentColor, pulsing = isBusy || needsAttention, size = 8.dp)
-            Text(
-                text = leftText,
-                color = Color.White,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1
+            Icon(
+                imageVector = if (needsAttention) Icons.Rounded.PriorityHigh else Icons.Rounded.AutoAwesome,
+                contentDescription = null,
+                tint = accentColor,
+                modifier = Modifier.size(10.dp)
             )
         }
-
-        // Center Camera Punch-Hole Safe Gap
-        Spacer(Modifier.width(cutoutGapDp))
-
-        // Right Wing (right of camera punch-hole)
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            when {
-                needsAttention -> {
-                    Box(
-                        modifier = Modifier
-                            .size(18.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFFF59E0B)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            Icons.Rounded.PriorityHigh,
-                            contentDescription = "待处理",
-                            tint = Color.Black,
-                            modifier = Modifier.size(12.dp)
-                        )
-                    }
-                }
-                isBusy -> {
-                    if (totalSteps > 0) {
-                        Text(
-                            text = "$doneSteps/$totalSteps",
-                            color = Color(0xFF94A3B8),
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-                    IslandLiveWaveform(color = accentColor)
-                }
-                else -> {
-                    Icon(
-                        Icons.Rounded.AutoAwesome,
-                        contentDescription = null,
-                        tint = accentColor,
-                        modifier = Modifier.size(13.dp)
-                    )
-                }
-            }
-        }
+        Text(
+            text = label,
+            color = Color.White,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
+/**
+ * HyperOS Focus-Notification Frosted Glass Card (matching DiDi live card layout):
+ * - Rounded-square coral app badge + Bold dark title + clean subtitle
+ * - Thick horizontal live progress bar with glowing sliding indicator node
+ * - Clean centered "查看详情" action (plus inline approval/stop buttons when active)
+ */
 @Composable
-private fun ExpandedIslandCard(
+private fun FrostedFocusCardContent(
     state: LiveLoopState,
     vdState: PhantomVirtualScreenState?,
     isBusy: Boolean,
@@ -738,295 +819,164 @@ private fun ExpandedIslandCard(
     val doneSteps = state.planSteps.count { it.status == PlanStepStatus.DONE }
     val totalSteps = state.planSteps.size
     val activeStep = state.planSteps.firstOrNull { it.status == PlanStepStatus.IN_PROGRESS }
-    val latestNote = state.progressLog.lastOrNull().orEmpty()
-        .ifBlank { vdState?.stepSubtitle?.takeIf { vdState.targetPackage.isNotBlank() }.orEmpty() }
-        .ifBlank { state.streamingAnswer.lines().lastOrNull { it.isNotBlank() }.orEmpty() }
+
+    val titleText = when {
+        state.pendingApproval != null -> "高危操作 · 待您确认"
+        state.pendingAskUser != null -> "需要决策 · ${state.pendingAskUser?.title.orEmpty()}"
+        vdState?.passwordPrivacyIntercepted == true -> "隐私安全 · 等待接管"
+        isBusy && totalSteps > 0 -> "Muse · ${state.phase.label} ($doneSteps/$totalSteps)"
+        isBusy -> "Muse · ${state.phase.label}"
+        state.phase == LoopPhase.COMPLETED -> "Muse · 任务已完成"
+        else -> "PocketForge · Muse"
+    }
+
+    val subtitleText = when {
+        state.pendingApproval != null -> "请求执行：${state.pendingApproval?.toolName}"
+        activeStep != null -> activeStep.title
+        state.statusHeadline.isNotBlank() -> state.statusHeadline
+        else -> "端侧智能体后台待命中"
+    }
+
+    // Compute progress fraction [0f..1f]
+    val targetProgress = when {
+        state.phase == LoopPhase.COMPLETED -> 1f
+        totalSteps > 0 -> (doneSteps.toFloat() / totalSteps.coerceAtLeast(1)).coerceIn(0.12f, 0.96f)
+        isBusy -> -1f // Indeterminate gliding orb
+        else -> 0.15f
+    }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 20.dp, vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Header Row
+        // 1. Header: App Badge + Bold Title & Subtitle + Subtle Close
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f)
-            ) {
-                IslandPulseOrb(color = accentColor, pulsing = isBusy || needsAttention, size = 10.dp)
-                Text(
-                    text = "PocketForge · Muse",
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1
-                )
-                Surface(
-                    color = accentColor.copy(alpha = 0.18f),
-                    shape = RoundedCornerShape(999.dp)
-                ) {
-                    Text(
-                        text = if (isBusy && state.currentIteration > 0) "${state.phase.label} · #${state.currentIteration}" else state.phase.label,
-                        color = accentColor,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                    )
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Box(
-                    modifier = Modifier
-                        .size(26.dp)
-                        .clip(CircleShape)
-                        .background(Color(0x22FFFFFF))
-                        .clickable(onClick = onCollapse),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Rounded.KeyboardArrowUp, "收起", tint = Color(0xFFCBD5E1), modifier = Modifier.size(16.dp))
-                }
-                Box(
-                    modifier = Modifier
-                        .size(26.dp)
-                        .clip(CircleShape)
-                        .background(Color(0x22FFFFFF))
-                        .clickable(onClick = onCloseIsland),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Rounded.Close, "关闭灵动岛", tint = Color(0xFF94A3B8), modifier = Modifier.size(14.dp))
-                }
-            }
-        }
-
-        // 2. Live Headline + Progress Bar
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(
-                text = state.statusHeadline.ifBlank { "端侧智能体待命中，随时响应指令" },
-                color = Color(0xFFF8FAFC),
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-
-            if (isBusy) {
-                if (totalSteps > 0) {
-                    LinearProgressIndicator(
-                        progress = { (doneSteps.toFloat() / totalSteps.coerceAtLeast(1)).coerceIn(0.08f, 1f) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(999.dp)),
-                        color = accentColor,
-                        trackColor = Color(0x22FFFFFF)
-                    )
-                } else {
-                    LinearProgressIndicator(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(999.dp)),
-                        color = accentColor,
-                        trackColor = Color(0x22FFFFFF)
-                    )
-                }
-            }
-        }
-
-        // 3. Active Tools / Swarm Sub-Agents / Current Plan Step
-        if (state.activeSubAgents.isNotEmpty()) {
-            Row(
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(accentColor),
+                contentAlignment = Alignment.Center
             ) {
-                state.activeSubAgents.take(4).forEach { sub ->
-                    val running = sub.running
+                Icon(
+                    imageVector = if (needsAttention) Icons.Rounded.PriorityHigh else Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(26.dp)
+                )
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(
+                    text = titleText,
+                    color = Color(0xFF0F172A),
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitleText,
+                    color = Color(0xFF334155),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(Color(0x160F172A))
+                    .clickable(onClick = onCloseIsland),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Rounded.Close,
+                    contentDescription = "关闭灵动胶囊",
+                    tint = Color(0xFF475569),
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+        }
+
+        // 2. DiDi/HyperOS-Style Live Progress Track with Sliding Indicator Orb
+        FocusProgressTrack(
+            progress = targetProgress,
+            accentColor = accentColor
+        )
+
+        // 3. Bottom Action Area: Contextual Approval OR Clean Centered "查看详情"
+        val pendingApproval = state.pendingApproval
+        if (pendingApproval != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FocusPillButton(
+                    label = "拒绝",
+                    bg = Color(0x28EF4444),
+                    fg = Color(0xFFB91C1C),
+                    onClick = onDeny,
+                    modifier = Modifier.weight(1f)
+                )
+                FocusPillButton(
+                    label = "本次允许",
+                    bg = Color(0x280284C7),
+                    fg = Color(0xFF0369A1),
+                    onClick = onApproveSession,
+                    modifier = Modifier.weight(1f)
+                )
+                FocusPillButton(
+                    label = "允许",
+                    bg = Color(0xFF10B981),
+                    fg = Color.White,
+                    onClick = onApproveOnce,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Text(
+                    text = "查看详情",
+                    color = Color(0xFF1E293B),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onOpenApp)
+                        .padding(horizontal = 18.dp, vertical = 6.dp)
+                )
+                if (isBusy) {
+                    Spacer(Modifier.width(12.dp))
                     Surface(
-                        color = Color(0x1AFFFFFF),
-                        shape = RoundedCornerShape(999.dp)
+                        onClick = onStopTask,
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0x22EF4444)
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            IslandPulseOrb(
-                                color = if (running) Color(0xFF38BDF8) else Color(0xFF34D399),
-                                pulsing = running,
-                                size = 6.dp
-                            )
-                            Text(
-                                text = sub.roleBadge.take(12),
-                                color = Color(0xFFE2E8F0),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Medium
-                            )
+                            Icon(Icons.Rounded.Stop, null, tint = Color(0xFFDC2626), modifier = Modifier.size(13.dp))
+                            Text("急停", color = Color(0xFFDC2626), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
-                    }
-                }
-            }
-        } else if (state.activeToolNames.isNotEmpty()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                state.activeToolNames.take(3).forEach { toolName ->
-                    Surface(
-                        color = Color(0x1A38BDF8),
-                        shape = RoundedCornerShape(999.dp)
-                    ) {
-                        Text(
-                            text = toolName,
-                            color = Color(0xFF7DD3FC),
-                            fontSize = 10.sp,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                }
-            }
-        }
-
-        if (activeStep != null || latestNote.isNotBlank()) {
-            Surface(
-                color = Color(0x14FFFFFF),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    if (activeStep != null) {
-                        Text(
-                            text = "进行中 ($doneSteps/$totalSteps)：${activeStep.title}",
-                            color = Color(0xFFE2E8F0),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (latestNote.isNotBlank()) {
-                        Text(
-                            text = latestNote,
-                            color = Color(0xFF94A3B8),
-                            fontSize = 11.sp,
-                            lineHeight = 15.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-        }
-
-        // 4. Contextual Interactive Action Bar (Approval / AskUser / Standard Controls)
-        val pendingApproval = state.pendingApproval
-        val pendingAsk = state.pendingAskUser
-        when {
-            pendingApproval != null -> {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "高危操作确认：${pendingApproval.toolName}",
-                        color = Color(0xFFFBBF24),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        IslandActionButton(
-                            label = "拒绝",
-                            bg = Color(0x2EF87171),
-                            fg = Color(0xFFFCA5A5),
-                            onClick = onDeny,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IslandActionButton(
-                            label = "本次允许",
-                            bg = Color(0x2E38BDF8),
-                            fg = Color(0xFF7DD3FC),
-                            onClick = onApproveSession,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IslandActionButton(
-                            label = "允许",
-                            bg = Color(0xFF10B981),
-                            fg = Color.Black,
-                            onClick = onApproveOnce,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-
-            pendingAsk != null -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "需要决策：${pendingAsk.title}",
-                        color = Color(0xFFFBBF24),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IslandActionButton(
-                        label = "立即返回选择",
-                        bg = Color(0xFFF59E0B),
-                        fg = Color.Black,
-                        onClick = onOpenApp
-                    )
-                }
-            }
-
-            else -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    IslandActionButton(
-                        label = "返回主界面",
-                        bg = Color(0x24FFFFFF),
-                        fg = Color.White,
-                        icon = Icons.Rounded.OpenInNew,
-                        onClick = onOpenApp,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (isBusy) {
-                        IslandActionButton(
-                            label = "急停任务",
-                            bg = Color(0x33F87171),
-                            fg = Color(0xFFFCA5A5),
-                            icon = Icons.Rounded.Stop,
-                            onClick = onStopTask,
-                            modifier = Modifier.weight(1f)
-                        )
-                    } else {
-                        IslandActionButton(
-                            label = "收起胶囊",
-                            bg = Color(0x18FFFFFF),
-                            fg = Color(0xFFCBD5E1),
-                            onClick = onCollapse,
-                            modifier = Modifier.weight(1f)
-                        )
                     }
                 }
             }
@@ -1035,13 +985,84 @@ private fun ExpandedIslandCard(
 }
 
 @Composable
-private fun IslandActionButton(
+private fun FocusProgressTrack(
+    progress: Float, // -1f = indeterminate smooth glide
+    accentColor: Color
+) {
+    val fraction = if (progress < 0f) {
+        val transition = rememberInfiniteTransition(label = "focusGlide")
+        val animated by transition.animateFloat(
+            initialValue = 0.14f,
+            targetValue = 0.86f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1600, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "focusGlideFraction"
+        )
+        animated
+    } else {
+        progress.coerceIn(0.06f, 1f)
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(20.dp),
+        contentAlignment = Alignment.CenterStart
+    ) {
+        val totalWidth = maxWidth
+        val thumbW = 24.dp
+        val travelWidth = (totalWidth - thumbW).coerceAtLeast(0.dp)
+        val thumbOffsetX = travelWidth * fraction
+
+        // Unfilled pure-white track
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color.White.copy(alpha = 0.92f))
+        )
+
+        // Filled coral/status track up to sliding thumb
+        Box(
+            modifier = Modifier
+                .width((thumbOffsetX + thumbW / 2).coerceAtMost(totalWidth))
+                .height(6.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(accentColor)
+        )
+
+        // Sleek sliding capsule indicator node (like DiDi's car icon on the progress bar)
+        Surface(
+            modifier = Modifier
+                .offset { IntOffset(thumbOffsetX.roundToPx(), 0) }
+                .size(width = thumbW, height = 14.dp),
+            shape = RoundedCornerShape(999.dp),
+            color = Color.White,
+            border = BorderStroke(1.2.dp, accentColor),
+            shadowElevation = 0.dp
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(accentColor)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FocusPillButton(
     label: String,
     bg: Color,
     fg: Color,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    icon: androidx.compose.ui.graphics.vector.ImageVector? = null
+    modifier: Modifier = Modifier
 ) {
     Surface(
         onClick = onClick,
@@ -1049,79 +1070,16 @@ private fun IslandActionButton(
         shape = RoundedCornerShape(999.dp),
         modifier = modifier
     ) {
-        Row(
+        Box(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
+            contentAlignment = Alignment.Center
         ) {
-            if (icon != null) {
-                Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(14.dp))
-                Spacer(Modifier.width(5.dp))
-            }
             Text(
                 text = label,
                 color = fg,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1
-            )
-        }
-    }
-}
-
-@Composable
-private fun IslandPulseOrb(color: Color, pulsing: Boolean, size: Dp) {
-    val alpha = if (pulsing) {
-        val transition = rememberInfiniteTransition(label = "islandOrbPulse")
-        val a by transition.animateFloat(
-            initialValue = 0.4f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(720, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "orbAlpha"
-        )
-        a
-    } else 1f
-
-    Box(
-        modifier = Modifier
-            .size(size)
-            .clip(CircleShape)
-            .background(color.copy(alpha = alpha))
-    )
-}
-
-@Composable
-private fun IslandLiveWaveform(color: Color) {
-    val transition = rememberInfiniteTransition(label = "islandWaveform")
-    val h1 by transition.animateFloat(
-        initialValue = 4f, targetValue = 13f,
-        animationSpec = infiniteRepeatable(tween(420, easing = LinearEasing), RepeatMode.Reverse),
-        label = "bar1"
-    )
-    val h2 by transition.animateFloat(
-        initialValue = 12f, targetValue = 5f,
-        animationSpec = infiniteRepeatable(tween(340, easing = LinearEasing), RepeatMode.Reverse),
-        label = "bar2"
-    )
-    val h3 by transition.animateFloat(
-        initialValue = 6f, targetValue = 14f,
-        animationSpec = infiniteRepeatable(tween(480, easing = LinearEasing), RepeatMode.Reverse),
-        label = "bar3"
-    )
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp)
-    ) {
-        listOf(h1, h2, h3).forEach { h ->
-            Box(
-                modifier = Modifier
-                    .width(2.5.dp)
-                    .height(h.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(color)
             )
         }
     }
