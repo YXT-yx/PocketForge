@@ -2415,7 +2415,8 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     }
 
     fun toggleFloatingCapsule(context: Context, enable: Boolean) {
-        if (!Settings.canDrawOverlays(context)) {
+        val hasA11y = com.pocketforge.capabilities.guiautomator.PocketAccessibilityService.instanceFlow.value != null
+        if (!hasA11y && !Settings.canDrawOverlays(context)) {
             val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
@@ -2424,7 +2425,10 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
         val svcIntent = Intent(context, FloatingCapsuleService::class.java)
         if (enable) {
             context.startService(svcIntent)
-            showToastMessage("灵动岛已开启，离开应用后将自动在顶部状态栏显示")
+            showToastMessage(
+                if (hasA11y) "灵动岛已开启（状态栏顶层无障碍模式），切到后台自动显示"
+                else "灵动岛已开启，建议同时开启无障碍服务以真正置顶状态栏并防拦截"
+            )
         } else {
             context.stopService(svcIntent)
             showToastMessage("已关闭灵动岛")

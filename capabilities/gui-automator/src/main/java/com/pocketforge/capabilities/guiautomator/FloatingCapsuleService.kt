@@ -26,6 +26,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -63,12 +65,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
@@ -116,19 +122,23 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
     override val savedStateRegistry: SavedStateRegistry get() = savedStateController.savedStateRegistry
 
     private var windowManager: WindowManager? = null
+    private var attachedWindowType: Int = -1
     private var rootContainer: FrameLayout? = null
+    private var layoutParams: WindowManager.LayoutParams? = null
     private val expandedState = mutableStateOf(false)
+    private val canvasExpandedState = mutableStateOf(false)
 
     override fun onCreate() {
         super.onCreate()
         savedStateController.performRestore(null)
-        if (!Settings.canDrawOverlays(this)) {
+        val initialA11y = PocketAccessibilityService.instanceFlow.value
+        if (initialA11y == null && !Settings.canDrawOverlays(this)) {
             stopSelf()
             return
         }
 
         _isRunningFlow.value = true
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        windowManager = (initialA11y?.getSystemService(WINDOW_SERVICE) ?: getSystemService(WINDOW_SERVICE)) as WindowManager
 
         val density = resources.displayMetrics.density
         val (anchorY, cutoutGapDp) = computeCameraCutoutMetrics(density)
@@ -136,7 +146,8 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            if (initialA11y != null) WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            else WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
@@ -157,6 +168,7 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
+        layoutParams = params
 
         val container = object : FrameLayout(this) {
             override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -182,6 +194,7 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
                 val loop = boundLoop
                 val phantom = boundPhantomEngine
                 val expanded by expandedState
+                val canvasExpanded by canvasExpandedState
                 if (loop != null) {
                     val state by loop.liveState.collectAsState()
                     val vdState = phantom?.stateFlow?.collectAsState()?.value
@@ -196,6 +209,7 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
                             state.pendingAskUser != null ||
                             vdState?.passwordPrivacyIntercepted == true
                         ) {
+                            canvasExpandedState.value = true
                             expandedState.value = true
                         }
                     }
@@ -205,11 +219,21 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
                             state = state,
                             vdState = vdState,
                             expanded = expanded,
+                            canvasExpanded = canvasExpanded,
                             cutoutGapDp = cutoutGapDp,
-                            onToggleExpand = { expandedState.value = !expandedState.value },
+                            onExpand = {
+                                canvasExpandedState.value = true
+                                expandedState.value = true
+                            },
                             onCollapse = { expandedState.value = false },
+                            onCollapseAnimationFinished = {
+                                if (!expandedState.value) {
+                                    canvasExpandedState.value = false
+                                }
+                            },
                             onOpenApp = {
                                 expandedState.value = false
+                                canvasExpandedState.value = false
                                 onOpenHostApp?.invoke() ?: run {
                                     packageManager.getLaunchIntentForPackage(packageName)?.apply {
                                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -243,17 +267,70 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
         container.addView(composeView)
         container.visibility = if (_hostInForeground.value) View.GONE else View.VISIBLE
         rootContainer = container
-        runCatching { windowManager?.addView(container, params) }
+
+        // Dynamically attach via TYPE_ACCESSIBILITY_OVERLAY (sits ABOVE status bar & 100% clickable,
+        // identical to dynamicSpot) whenever PocketAccessibilityService is connected, with automatic
+        // graceful fallback to TYPE_APPLICATION_OVERLAY otherwise.
+        lifecycleScope.launch {
+            PocketAccessibilityService.instanceFlow.collect { a11yService ->
+                attachToBestWindowManager(a11yService, container, params)
+            }
+        }
 
         // Auto-hide inside host app; appear inside the top status bar the instant app goes to background!
         lifecycleScope.launch {
             _hostInForeground.collect { inForeground ->
                 if (inForeground) {
                     expandedState.value = false
+                    canvasExpandedState.value = false
                     rootContainer?.visibility = View.GONE
                 } else {
                     rootContainer?.visibility = View.VISIBLE
                 }
+            }
+        }
+    }
+
+    private fun attachToBestWindowManager(
+        a11yService: PocketAccessibilityService?,
+        container: FrameLayout,
+        params: WindowManager.LayoutParams
+    ) {
+        val desiredType: Int
+        val desiredWm: WindowManager
+        if (a11yService != null) {
+            desiredType = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            desiredWm = a11yService.getSystemService(WINDOW_SERVICE) as WindowManager
+        } else if (Settings.canDrawOverlays(this)) {
+            desiredType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            desiredWm = getSystemService(WINDOW_SERVICE) as WindowManager
+        } else {
+            return
+        }
+
+        if (attachedWindowType == desiredType && windowManager === desiredWm && container.isAttachedToWindow) {
+            return
+        }
+
+        if (container.isAttachedToWindow) {
+            runCatching { windowManager?.removeViewImmediate(container) }
+        }
+
+        params.type = desiredType
+        val added = runCatching {
+            desiredWm.addView(container, params)
+            true
+        }.getOrDefault(false)
+
+        if (added) {
+            windowManager = desiredWm
+            attachedWindowType = desiredType
+        } else if (desiredType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY && Settings.canDrawOverlays(this)) {
+            val fallbackWm = getSystemService(WINDOW_SERVICE) as WindowManager
+            params.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            if (runCatching { fallbackWm.addView(container, params); true }.getOrDefault(false)) {
+                windowManager = fallbackWm
+                attachedWindowType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             }
         }
     }
@@ -305,9 +382,11 @@ private fun DynamicIslandSurface(
     state: LiveLoopState,
     vdState: PhantomVirtualScreenState?,
     expanded: Boolean,
+    canvasExpanded: Boolean,
     cutoutGapDp: Dp,
-    onToggleExpand: () -> Unit,
+    onExpand: () -> Unit,
     onCollapse: () -> Unit,
+    onCollapseAnimationFinished: () -> Unit,
     onOpenApp: () -> Unit,
     onApproveOnce: () -> Unit,
     onApproveSession: () -> Unit,
@@ -340,16 +419,12 @@ private fun DynamicIslandSurface(
         label = "islandAccent"
     )
 
-    // Discrete width avoids per-frame WindowManager.relayoutWindow() / GraphicBuffer reallocations
-    // (which caused 5-10fps stutter on real phones). Expansion animates purely on GPU via graphicsLayer!
-    val targetWidth = when {
-        expanded -> 346.dp
+    val compactWidth = when {
         needsAttention -> 244.dp
         isBusy -> 228.dp
         else -> 152.dp
     }
-
-    val targetCorner = if (expanded) 28.dp else 20.dp
+    val expandedWidth = 346.dp
 
     val borderColor by animateColorAsState(
         targetValue = when {
@@ -362,25 +437,30 @@ private fun DynamicIslandSurface(
         label = "islandBorder"
     )
 
-    val revealProgress = remember { Animatable(1f) }
+    // True liquid-morphing progress (0f = compact pill, 1f = expanded card) with iOS-like bouncy spring!
+    // Runs inside a FIXED-SIZE transparent overlay canvas so WindowManager.relayoutWindow() is NEVER
+    // triggered mid-animation (zero lag, locked 60/120fps fluid stretch & shrink in both directions).
+    val morphProgress = remember { Animatable(if (expanded) 1f else 0f) }
     LaunchedEffect(expanded) {
         if (expanded) {
-            revealProgress.snapTo(0f)
-            revealProgress.animateTo(
+            morphProgress.animateTo(
                 targetValue = 1f,
                 animationSpec = spring(
-                    dampingRatio = 0.84f,
-                    stiffness = Spring.StiffnessMedium
+                    dampingRatio = 0.72f,
+                    stiffness = 340f
                 )
             )
         } else {
-            revealProgress.snapTo(1f)
+            morphProgress.animateTo(
+                targetValue = 0f,
+                animationSpec = spring(
+                    dampingRatio = 0.86f,
+                    stiffness = 440f
+                )
+            )
+            onCollapseAnimationFinished()
         }
     }
-
-    val gpuScaleX = if (expanded) 0.78f + 0.22f * revealProgress.value else 1f
-    val gpuScaleY = if (expanded) 0.65f + 0.35f * revealProgress.value else 1f
-    val gpuAlpha = if (expanded) (0.55f + 0.45f * revealProgress.value).coerceIn(0f, 1f) else 1f
 
     // Use long-press drag ONLY so normal taps on a real phone touchscreen NEVER get stolen by drag touch-slop!
     val dragModifier = Modifier.pointerInput(Unit) {
@@ -393,13 +473,15 @@ private fun DynamicIslandSurface(
         }
     }
 
-    if (!expanded) {
+    if (!canvasExpanded) {
+        // Strictly at rest (collapsed): WindowManager window wraps tightly around compact pill
+        // so the left & right status bar areas remain 100% touchable.
         Surface(
-            onClick = onToggleExpand,
+            onClick = onExpand,
             modifier = Modifier
-                .width(targetWidth)
+                .width(compactWidth)
                 .then(dragModifier),
-            shape = RoundedCornerShape(targetCorner),
+            shape = RoundedCornerShape(20.dp),
             color = Color(0xFF000000),
             border = BorderStroke(if (needsAttention) 1.1.dp else 0.75.dp, borderColor),
             shadowElevation = 0.dp
@@ -413,35 +495,130 @@ private fun DynamicIslandSurface(
             )
         }
     } else {
-        Surface(
+        // Fixed transparent animation canvas: 1 single WindowManager relayout on open & 1 on close finish.
+        // Tapping any transparent area outside the morphing island smoothly collapses it.
+        Box(
             modifier = Modifier
-                .width(targetWidth)
-                .graphicsLayer {
-                    transformOrigin = TransformOrigin(0.5f, 0f)
-                    scaleX = gpuScaleX
-                    scaleY = gpuScaleY
-                    alpha = gpuAlpha
-                }
-                .then(dragModifier),
-            shape = RoundedCornerShape(targetCorner),
-            color = Color(0xF70A0C12),
-            border = BorderStroke(if (needsAttention) 1.1.dp else 0.75.dp, borderColor),
-            shadowElevation = 0.dp
+                .width(366.dp)
+                .height(380.dp)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onCollapse
+                ),
+            contentAlignment = Alignment.TopCenter
         ) {
-            ExpandedIslandCard(
-                state = state,
-                vdState = vdState,
-                isBusy = isBusy,
-                needsAttention = needsAttention,
-                accentColor = accentColor,
-                onCollapse = onCollapse,
-                onOpenApp = onOpenApp,
-                onApproveOnce = onApproveOnce,
-                onApproveSession = onApproveSession,
-                onDeny = onDeny,
-                onStopTask = onStopTask,
-                onCloseIsland = onCloseIsland
-            )
+            val p = morphProgress.value
+            val clampedP = p.coerceIn(0f, 1f)
+            val cornerRadius = lerp(20.dp, 30.dp, clampedP)
+            val bgColor = lerpColor(Color(0xFF000000), Color(0xF70A0C12), clampedP)
+
+            SubcomposeLayout(modifier = Modifier.fillMaxWidth()) { constraints ->
+                val compactWPx = compactWidth.roundToPx()
+                val compactHPx = 34.dp.roundToPx()
+                val expandedWPx = expandedWidth.roundToPx().coerceAtMost(constraints.maxWidth)
+
+                // Measure natural expanded card height once per layout pass at its final width
+                val measuredExpanded = subcompose("expanded_measure") {
+                    ExpandedIslandCard(
+                        state = state,
+                        vdState = vdState,
+                        isBusy = isBusy,
+                        needsAttention = needsAttention,
+                        accentColor = accentColor,
+                        onCollapse = onCollapse,
+                        onOpenApp = onOpenApp,
+                        onApproveOnce = onApproveOnce,
+                        onApproveSession = onApproveSession,
+                        onDeny = onDeny,
+                        onStopTask = onStopTask,
+                        onCloseIsland = onCloseIsland
+                    )
+                }.firstOrNull()?.measure(Constraints.fixedWidth(expandedWPx))
+
+                val expandedHPx = (measuredExpanded?.height ?: 180.dp.roundToPx()).coerceAtLeast(compactHPx)
+
+                // Allow slight organic spring overshoot (> 1f) without exceeding canvas bounds
+                val curWPx = (compactWPx + (expandedWPx - compactWPx) * p)
+                    .roundToInt()
+                    .coerceIn(compactWPx, constraints.maxWidth)
+                val curHPx = (compactHPx + (expandedHPx - compactHPx) * p)
+                    .roundToInt()
+                    .coerceIn(compactHPx, constraints.maxHeight)
+
+                val islandPlaceable = subcompose("island_morph") {
+                    Surface(
+                        modifier = Modifier
+                            .then(dragModifier)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) {
+                                if (!expanded) onExpand()
+                            },
+                        shape = RoundedCornerShape(cornerRadius),
+                        color = bgColor,
+                        border = BorderStroke(if (needsAttention) 1.1.dp else 0.75.dp, borderColor),
+                        shadowElevation = 0.dp
+                    ) {
+                        Box(contentAlignment = Alignment.TopCenter) {
+                            if (p < 0.42f) {
+                                Box(
+                                    modifier = Modifier
+                                        .requiredWidth(compactWidth)
+                                        .graphicsLayer {
+                                            alpha = (1f - (p / 0.32f)).coerceIn(0f, 1f)
+                                        }
+                                ) {
+                                    CompactIslandPill(
+                                        state = state,
+                                        isBusy = isBusy,
+                                        needsAttention = needsAttention,
+                                        accentColor = accentColor,
+                                        cutoutGapDp = cutoutGapDp
+                                    )
+                                }
+                            }
+                            if (p > 0.16f) {
+                                val cardAlpha = ((p - 0.16f) / 0.56f).coerceIn(0f, 1f)
+                                val cardScale = 0.90f + 0.10f * clampedP
+                                Box(
+                                    modifier = Modifier
+                                        .requiredWidth(expandedWidth)
+                                        .graphicsLayer {
+                                            alpha = cardAlpha
+                                            scaleX = cardScale
+                                            scaleY = cardScale
+                                            transformOrigin = TransformOrigin(0.5f, 0f)
+                                        }
+                                ) {
+                                    ExpandedIslandCard(
+                                        state = state,
+                                        vdState = vdState,
+                                        isBusy = isBusy,
+                                        needsAttention = needsAttention,
+                                        accentColor = accentColor,
+                                        onCollapse = onCollapse,
+                                        onOpenApp = onOpenApp,
+                                        onApproveOnce = onApproveOnce,
+                                        onApproveSession = onApproveSession,
+                                        onDeny = onDeny,
+                                        onStopTask = onStopTask,
+                                        onCloseIsland = onCloseIsland
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }.first().measure(Constraints.fixed(curWPx, curHPx))
+
+                layout(constraints.maxWidth, constraints.maxHeight) {
+                    islandPlaceable.placeRelative(
+                        x = ((constraints.maxWidth - curWPx) / 2).coerceAtLeast(0),
+                        y = 0
+                    )
+                }
+            }
         }
     }
 }
