@@ -68,7 +68,8 @@ enum class FullscreenSubScreen {
     DOC_READER,
     MEDIA_OCR_STUDIO,
     EXTENSION_STORE,
-    AUTOMATIONS
+    AUTOMATIONS,
+    WEB_EXPERTS
 }
 
 enum class CommercialModalType {
@@ -828,6 +829,11 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     }
 
     fun openModal(modal: CommercialModalType) {
+        if (modal == CommercialModalType.LIVE_BROWSER) {
+            _activeModal.value = CommercialModalType.NONE
+            openFullscreenSub(FullscreenSubScreen.WEB_EXPERTS)
+            return
+        }
         _activeModal.value = modal
         if (modal == CommercialModalType.SESSION_FILES) refreshStorageScan()
         syncRemoteStreamVisibility()
@@ -1198,7 +1204,7 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
 
     fun openBrowserUrl(url: String) {
         container.browserManager.openAndExtractTab(url)
-        _activeModal.value = CommercialModalType.LIVE_BROWSER
+        openFullscreenSub(FullscreenSubScreen.WEB_EXPERTS)
     }
 
     fun completeBrowserLogin(tabId: String, url: String) {

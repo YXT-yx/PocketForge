@@ -376,6 +376,11 @@ class MainActivity : ComponentActivity() {
                                                     onBack = { vm.openFullscreenSub(FullscreenSubScreen.NONE) },
                                                     modifier = Modifier.fillMaxSize()
                                                 )
+                                                sub == FullscreenSubScreen.WEB_EXPERTS -> com.pocketforge.agent.ui.screens.WebExpertsFullScreen(
+                                                    vm = vm,
+                                                    onBack = { vm.openFullscreenSub(FullscreenSubScreen.NONE) },
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
                                                 isSettings -> {
                                                     MediaControlScreen(
                                                         vm = vm,
