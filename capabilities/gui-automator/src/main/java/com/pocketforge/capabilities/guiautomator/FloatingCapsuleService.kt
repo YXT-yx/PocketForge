@@ -119,6 +119,9 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
     companion object {
         private const val LIVE_CHANNEL_ID = "pocketforge_live_focus"
         private const val LIVE_NOTIFICATION_ID = 7791
+        private const val ACTION_EMERGENCY_STOP = "com.pocketforge.agent.action.LIVE_EMERGENCY_STOP"
+        private const val ACTION_APPROVE_ONCE = "com.pocketforge.agent.action.LIVE_APPROVE_ONCE"
+        private const val ACTION_DENY = "com.pocketforge.agent.action.LIVE_DENY"
 
         var boundLoop: DurableAgentLoop? = null
         var boundPhantomEngine: PhantomVirtualDisplayEngine? = null
@@ -130,6 +133,12 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
         private val _hostInForeground = MutableStateFlow(true)
         fun setHostAppForeground(inForeground: Boolean) {
             _hostInForeground.value = inForeground
+        }
+
+        fun canUseNativeLiveUpdates(context: android.content.Context): Boolean {
+            if (Build.VERSION.SDK_INT < 36) return false
+            val nm = context.getSystemService(NOTIFICATION_SERVICE) as? NotificationManager ?: return false
+            return runCatching { nm.canPostPromotedNotifications() }.getOrDefault(false)
         }
     }
 
@@ -151,13 +160,40 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
     override fun onCreate() {
         super.onCreate()
         savedStateController.performRestore(null)
+        val nativeLiveReady = canUseNativeLiveUpdates(this)
         val initialA11y = PocketAccessibilityService.instanceFlow.value
-        if (initialA11y == null && !Settings.canDrawOverlays(this)) {
+        if (!nativeLiveReady && initialA11y == null && !Settings.canDrawOverlays(this)) {
             stopSelf()
             return
         }
 
         _isRunningFlow.value = true
+
+        // On Android 16+ (e.g. Samsung One UI 8 with "Live notifications for all apps" enabled),
+        // use 100% native OS Live Updates (Status Bar Capsule + Now Bar) without attaching a
+        // duplicate WindowManager overlay!
+        if (nativeLiveReady) {
+            lifecycleScope.launch {
+                _hostInForeground.collect { inForeground ->
+                    if (inForeground) {
+                        cancelNativeLiveUpdateNotification()
+                    } else {
+                        boundLoop?.liveState?.value?.let { publishNativeLiveUpdateNotification(it) }
+                    }
+                }
+            }
+            boundLoop?.let { loop ->
+                lifecycleScope.launch {
+                    combine(loop.liveState, _hostInForeground) { st, fg -> st to fg }.collect { (st, fg) ->
+                        if (!fg) {
+                            publishNativeLiveUpdateNotification(st)
+                        }
+                    }
+                }
+            }
+            return
+        }
+
         windowManager = (initialA11y?.getSystemService(WINDOW_SERVICE) ?: getSystemService(WINDOW_SERVICE)) as WindowManager
 
         val density = resources.displayMetrics.density
@@ -423,8 +459,9 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
     }
 
     /**
-     * Track A: Publishes an Android 16+ (API 36) Live Update Promoted Ongoing Notification
-     * when backgrounded so supported OSes (Android 16 / HyperOS 3) also surface a native chip.
+     * Track A: Native Android 16 (API 36) / Samsung One UI 8 Live Updates (`Notification.ProgressStyle` +
+     * `setRequestPromotedOngoing(true)` + `setShortCriticalText`).
+     * Automatically surfaces inside the OS status bar capsule & Now Bar with zero overlay overlap.
      */
     private fun publishNativeLiveUpdateNotification(state: LiveLoopState) {
         if (Build.VERSION.SDK_INT < 36) return
@@ -434,53 +471,125 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
                 nm.createNotificationChannel(
                     NotificationChannel(
                         LIVE_CHANNEL_ID,
-                        "灵动焦点实况",
+                        "灵动实时通知",
                         NotificationManager.IMPORTANCE_DEFAULT
                     ).apply {
                         setSound(null, null)
                         enableVibration(false)
+                        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
                     }
                 )
             }
 
+            val isBusy = state.phase in setOf(
+                LoopPhase.MEMORY_RECALL,
+                LoopPhase.PLANNING,
+                LoopPhase.ACTING,
+                LoopPhase.VERIFYING,
+                LoopPhase.REFLECTING,
+                LoopPhase.COMPACTING
+            )
+            val pendingApproval = state.pendingApproval
+            val pendingAsk = state.pendingAskUser
             val done = state.planSteps.count { it.status == PlanStepStatus.DONE }
             val total = state.planSteps.size
+            val activeStep = state.planSteps.firstOrNull { it.status == PlanStepStatus.IN_PROGRESS }
+
+            val accentColorInt = when {
+                pendingApproval != null || pendingAsk != null -> 0xFFF59E0B.toInt()
+                state.phase == LoopPhase.COMPLETED -> 0xFF10B981.toInt()
+                else -> 0xFFFF6B35.toInt()
+            }
+
+            // Short text shown directly inside Samsung One UI 8 status-bar pill next to clock
             val shortChip = when {
-                state.pendingApproval != null || state.pendingAskUser != null -> "待确认"
-                total > 0 -> "${state.phase.label} $done/$total"
+                pendingApproval != null || pendingAsk != null -> "待确认"
+                isBusy && total > 0 -> "${state.phase.label} $done/$total"
+                isBusy -> state.phase.label
                 state.phase == LoopPhase.COMPLETED -> "已完成"
-                else -> state.phase.label
-            }.take(10)
+                else -> "Muse"
+            }.take(7)
+
+            val titleText = when {
+                pendingApproval != null -> "待确认 · ${pendingApproval.toolName}"
+                pendingAsk != null -> "待决策 · ${pendingAsk.title}"
+                isBusy && total > 0 -> "Muse · ${state.phase.label} ($done/$total)"
+                isBusy -> "Muse · ${state.phase.label}"
+                state.phase == LoopPhase.COMPLETED -> "Muse · 任务已完成"
+                else -> "PocketForge · Muse"
+            }
+
+            val subtitleText = when {
+                pendingApproval != null -> "点击允许或拒绝本次高危操作"
+                activeStep != null -> activeStep.title
+                state.statusHeadline.isNotBlank() -> state.statusHeadline
+                else -> "端侧智能体后台运行中"
+            }
+
+            val progressPct = when {
+                state.phase == LoopPhase.COMPLETED -> 100
+                total > 0 -> ((done * 100f) / total.coerceAtLeast(1)).roundToInt().coerceIn(12, 95)
+                isBusy -> 38
+                else -> 10
+            }
 
             val launchIntent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             }
-            val pi = launchIntent?.let {
-                PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val openAppPi = launchIntent?.let {
+                PendingIntent.getActivity(this, 100, it, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             }
+
+            val appIconRes = applicationInfo.icon.takeIf { it != 0 } ?: android.R.drawable.ic_dialog_info
+            val progressStyle = Notification.ProgressStyle()
+                .setStyledByProgress(true)
+                .addProgressSegment(Notification.ProgressStyle.Segment(100).setColor(accentColorInt))
+                .setProgress(progressPct)
 
             val builder = Notification.Builder(this, LIVE_CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle("PocketForge · ${state.phase.label}")
-                .setContentText(state.statusHeadline.ifBlank { "端侧智能体后台运行中" })
+                .setSmallIcon(appIconRes)
+                .setLargeIcon(android.graphics.drawable.Icon.createWithResource(this, appIconRes))
+                .setContentTitle(titleText)
+                .setContentText(subtitleText)
+                .setColor(accentColorInt)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
-                .setContentIntent(pi)
+                .setCategory(Notification.CATEGORY_PROGRESS)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setStyle(progressStyle)
+                .setShortCriticalText(shortChip)
+                .addExtras(android.os.Bundle().apply {
+                    putBoolean("android.requestPromotedOngoing", true)
+                })
+                .setContentIntent(openAppPi)
 
-            // Invoke Android 16 (API 36) Live Update APIs safely via reflection to remain backward-compatible
-            runCatching {
-                Notification.Builder::class.java
-                    .getMethod("setRequestPromotedOngoing", Boolean::class.javaPrimitiveType)
-                    .invoke(builder, true)
+            if (pendingApproval != null) {
+                val approvePi = PendingIntent.getService(
+                    this, 101,
+                    Intent(this, FloatingCapsuleService::class.java).setAction(ACTION_APPROVE_ONCE),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val denyPi = PendingIntent.getService(
+                    this, 102,
+                    Intent(this, FloatingCapsuleService::class.java).setAction(ACTION_DENY),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.addAction(Notification.Action.Builder(null, "允许", approvePi).build())
+                builder.addAction(Notification.Action.Builder(null, "拒绝", denyPi).build())
+            } else {
+                if (openAppPi != null) {
+                    builder.addAction(Notification.Action.Builder(null, "查看详情", openAppPi).build())
+                }
+                if (isBusy) {
+                    val stopPi = PendingIntent.getService(
+                        this, 103,
+                        Intent(this, FloatingCapsuleService::class.java).setAction(ACTION_EMERGENCY_STOP),
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    builder.addAction(Notification.Action.Builder(null, "急停任务", stopPi).build())
+                }
             }
-            runCatching {
-                Notification.Builder::class.java
-                    .getMethod("setShortCriticalText", CharSequence::class.java)
-                    .invoke(builder, shortChip)
-            }
-            if (total > 0) {
-                builder.setProgress(total, done.coerceIn(0, total), false)
-            }
+
             nm.notify(LIVE_NOTIFICATION_ID, builder.build())
         }
     }
@@ -494,6 +603,11 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        when (intent?.action) {
+            ACTION_EMERGENCY_STOP -> boundLoop?.emergencyStop()
+            ACTION_APPROVE_ONCE -> boundLoop?.resolveApproval(ApprovalDecision.APPROVE_ONCE)
+            ACTION_DENY -> boundLoop?.resolveApproval(ApprovalDecision.DENY)
+        }
         return START_STICKY
     }
 

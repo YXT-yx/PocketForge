@@ -2415,8 +2415,9 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     }
 
     fun toggleFloatingCapsule(context: Context, enable: Boolean) {
+        val nativeLiveReady = FloatingCapsuleService.canUseNativeLiveUpdates(context)
         val hasA11y = com.pocketforge.capabilities.guiautomator.PocketAccessibilityService.instanceFlow.value != null
-        if (!hasA11y && !Settings.canDrawOverlays(context)) {
+        if (!nativeLiveReady && !hasA11y && !Settings.canDrawOverlays(context)) {
             val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
@@ -2426,12 +2427,15 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
         if (enable) {
             context.startService(svcIntent)
             showToastMessage(
-                if (hasA11y) "灵动岛已开启（状态栏顶层无障碍模式），切到后台自动显示"
-                else "灵动岛已开启，建议同时开启无障碍服务以真正置顶状态栏并防拦截"
+                when {
+                    nativeLiveReady -> "已开启系统原生实时通知（状态栏胶囊 / Now Bar），切到后台自动显示"
+                    hasA11y -> "灵动岛已开启（无障碍顶层模式），切到后台自动显示"
+                    else -> "灵动岛已开启，切到后台自动显示"
+                }
             )
         } else {
             context.stopService(svcIntent)
-            showToastMessage("已关闭灵动岛")
+            showToastMessage("已关闭灵动实时通知")
         }
     }
 
