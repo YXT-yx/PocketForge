@@ -178,6 +178,7 @@ fun AgentChatScreen(
     val phantomFrame by vm.phantomFrameFlow.collectAsState()
     val phantomState by vm.phantomScreenFlow.collectAsState()
     val browserTabs by vm.browserTabsFlow.collectAsState()
+    val activeWebExpertTask by vm.activeWebExpertTaskFlow.collectAsState()
 
     val pinnedSpaces = remember(spaces) { spaces.filter { it.pinned } }
 
@@ -426,6 +427,22 @@ fun AgentChatScreen(
                                 onOpenDeepAudit = { vm.openModal(CommercialModalType.DEEP_AUDIT_INSPECTOR) },
                                 onOpenVirtual = { vm.openModal(CommercialModalType.VIRTUAL_COCKPIT) },
                                 onOpenBrowser = { vm.openModal(CommercialModalType.LIVE_BROWSER) }
+                            )
+                        }
+                    }
+
+                    // Live Transparent Web AI Expert Collaboration Card (0ms MutationObserver + fetch SSE telemetry!)
+                    activeWebExpertTask?.let { expertTask ->
+                        item(key = "muse_web_expert_${expertTask.taskId}") {
+                            MuseWebExpertLiveCard(
+                                task = expertTask,
+                                onOpenFullscreen = { vm.openFullscreenSub(FullscreenSubScreen.WEB_EXPERTS) },
+                                onCopyPrompt = {
+                                    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                    cm.setPrimaryClip(android.content.ClipData.newPlainText("Prompt", expertTask.prompt))
+                                    vm.showToastMessage("已复制派发 Prompt")
+                                },
+                                onDismiss = { vm.dismissActiveWebExpertTask() }
                             )
                         }
                     }
@@ -1389,6 +1406,193 @@ private fun MuseLiveStreamingTurn(
  * live elapsed timer, isolated 1-line thinking preview, and a tap-to-inspect drawer for its
  * dedicated thinking stream and tool call history.
  */
+@Composable
+private fun MuseWebExpertLiveCard(
+    task: com.pocketforge.capabilities.docresearch.WebExpertTaskSession,
+    onOpenFullscreen: () -> Unit,
+    onCopyPrompt: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val stages = listOf(
+        "CONNECTING" to "连接",
+        "VERIFYING" to "验签",
+        "INJECTING" to "派发",
+        "STREAMING" to "流式接收"
+    )
+    val currentStageIdx = when (task.stage) {
+        "CONNECTING" -> 0
+        "VERIFYING" -> 1
+        "INJECTING" -> 2
+        "STREAMING" -> 3
+        "DONE" -> 4
+        else -> 1
+    }
+    val elapsedSec = ((task.updatedAtMs - task.startedAtMs).coerceAtLeast(0L) / 1000.0)
+    val borderColor = when {
+        task.needHumanAction -> V5Tokens.Colors.Warning
+        task.isRunning -> V5Tokens.Colors.Brand
+        else -> V5Tokens.Colors.Success
+    }
+    val bgColor = when {
+        task.needHumanAction -> V5Tokens.Colors.WarningSoft
+        else -> V5Tokens.Colors.S1
+    }
+
+    Surface(
+        color = bgColor,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, borderColor.copy(alpha = 0.55f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    if (task.isRunning) {
+                        V5PulseDot(color = V5Tokens.Colors.Brand, size = 8.dp)
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .background(
+                                    if (task.needHumanAction) V5Tokens.Colors.Warning else V5Tokens.Colors.Success,
+                                    CircleShape
+                                )
+                        )
+                    }
+                    Text(
+                        "网页专家 · ${task.expertName}",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = V5Tokens.Colors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (task.expertCategory.isNotBlank()) {
+                        Text(
+                            task.expertCategory,
+                            fontSize = 10.sp,
+                            color = V5Tokens.Colors.Brand,
+                            modifier = Modifier
+                                .background(V5Tokens.Colors.BrandSoft, RoundedCornerShape(V5Tokens.Radius.pill))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        if (task.activeStreamCount > 0) "SSE流×${task.activeStreamCount} · ${"%.1f".format(elapsedSec)}s"
+                        else "${"%.1f".format(elapsedSec)}s",
+                        fontSize = 11.sp,
+                        color = V5Tokens.Colors.TextSecondary
+                    )
+                    if (!task.isRunning) {
+                        Text(
+                            "关闭",
+                            fontSize = 11.sp,
+                            color = V5Tokens.Colors.TextSecondary,
+                            modifier = Modifier.v5Pressable(onClick = onDismiss)
+                        )
+                    }
+                }
+            }
+
+            // 4-step live stage indicator bar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                stages.forEachIndexed { idx, (_, label) ->
+                    val reached = idx <= currentStageIdx
+                    val active = idx == currentStageIdx && task.isRunning
+                    Surface(
+                        color = when {
+                            active -> V5Tokens.Colors.BrandSoft
+                            reached -> V5Tokens.Colors.S2
+                            else -> V5Tokens.Colors.Bg
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        border = if (active) BorderStroke(0.8.dp, V5Tokens.Colors.Brand) else null,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            label,
+                            fontSize = 10.sp,
+                            fontWeight = if (active || reached) FontWeight.SemiBold else FontWeight.Normal,
+                            color = when {
+                                active -> V5Tokens.Colors.Brand
+                                reached -> V5Tokens.Colors.TextPrimary
+                                else -> V5Tokens.Colors.TextSecondary.copy(alpha = 0.55f)
+                            },
+                            modifier = Modifier.padding(vertical = 4.dp, horizontal = 6.dp),
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            Text(
+                task.status,
+                fontSize = 12.sp,
+                color = if (task.needHumanAction) V5Tokens.Colors.Warning else V5Tokens.Colors.TextSecondary
+            )
+
+            // Real-time MutationObserver streaming output preview!
+            if (task.livePreviewText.isNotBlank()) {
+                Surface(
+                    color = V5Tokens.Colors.Bg,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(0.5.dp, V5Tokens.Colors.CardBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        task.livePreviewText,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = V5Tokens.Colors.TextPrimary,
+                        maxLines = 5,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                V5Button(
+                    text = if (task.needHumanAction) "立即全屏接管" else "全屏查看网页",
+                    primary = task.needHumanAction,
+                    onClick = onOpenFullscreen,
+                    modifier = Modifier.weight(1f)
+                )
+                V5Button(
+                    text = "复制 Prompt",
+                    primary = false,
+                    onClick = onCopyPrompt,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun MuseSwarmDeckCard(
     subAgents: List<com.pocketforge.core.runtime.SubAgentLiveStatus>,

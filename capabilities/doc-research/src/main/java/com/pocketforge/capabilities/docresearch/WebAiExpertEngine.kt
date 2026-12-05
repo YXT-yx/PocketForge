@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -17,6 +18,7 @@ import com.pocketforge.core.runtime.buildToolSchema
 import com.pocketforge.core.runtime.optInt
 import com.pocketforge.core.runtime.optString
 import com.pocketforge.core.runtime.reqString
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -70,10 +72,18 @@ data class WebExpertTaskSession(
     val taskId: String = "wx_${UUID.randomUUID().toString().take(8)}",
     val expertId: String,
     val expertName: String,
+    val expertCategory: String = "",
     val expertUrl: String,
     val prompt: String,
+    val stage: String = "CONNECTING", // CONNECTING | VERIFYING | INJECTING | STREAMING | DONE | NEED_HUMAN
     val status: String,
+    val livePreviewText: String = "",
+    val activeStreamCount: Int = 0,
+    val charCount: Int = 0,
+    val mediaCount: Int = 0,
+    val isRunning: Boolean = true,
     val needHumanAction: Boolean = false,
+    val startedAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
@@ -185,6 +195,10 @@ class WebAiExpertEngine(
 
     private val _activeTaskFlow = MutableStateFlow<WebExpertTaskSession?>(null)
     val activeTaskFlow: StateFlow<WebExpertTaskSession?> = _activeTaskFlow.asStateFlow()
+
+    fun dismissActiveTask() {
+        _activeTaskFlow.value = null
+    }
 
     private fun loadExperts(): List<WebAiExpert> {
         val loaded = if (storageFile.exists()) {
@@ -344,28 +358,52 @@ class WebAiExpertEngine(
     suspend fun dispatchToWebExpert(
         expert: WebAiExpert,
         prompt: String,
-        waitSeconds: Int = 25,
-        downloadMediaDir: String = ""
+        waitSeconds: Int = 35,
+        downloadMediaDir: String = "",
+        onProgress: (String) -> Unit = {}
     ): WebExpertDispatchResult {
-        val clampedWait = waitSeconds.coerceIn(8, 60)
-        _activeTaskFlow.value = WebExpertTaskSession(
-            expertId = expert.id,
-            expertName = expert.name,
-            expertUrl = expert.url,
-            prompt = prompt,
-            status = "正在连接 ${expert.name} 网页会话..."
-        )
-        persist(_expertsFlow.value.map { if (it.id == expert.id) it.copy(lastUsedAtMs = System.currentTimeMillis()) else it })
-
-        val webOutcome = runWebViewDispatch(expert, prompt, clampedWait)
-        if (webOutcome.needHumanAction) {
+        val clampedWait = waitSeconds.coerceIn(10, 90)
+        val startedAt = System.currentTimeMillis()
+        fun emitStage(
+            stage: String,
+            status: String,
+            preview: String = _activeTaskFlow.value?.livePreviewText.orEmpty(),
+            streams: Int = _activeTaskFlow.value?.activeStreamCount ?: 0,
+            chars: Int = _activeTaskFlow.value?.charCount ?: 0,
+            media: Int = _activeTaskFlow.value?.mediaCount ?: 0,
+            running: Boolean = true,
+            needHuman: Boolean = false
+        ) {
             _activeTaskFlow.value = WebExpertTaskSession(
                 expertId = expert.id,
                 expertName = expert.name,
+                expertCategory = expert.category,
                 expertUrl = expert.url,
                 prompt = prompt,
+                stage = stage,
+                status = status,
+                livePreviewText = preview.takeLast(600),
+                activeStreamCount = streams,
+                charCount = chars,
+                mediaCount = media,
+                isRunning = running,
+                needHumanAction = needHuman,
+                startedAtMs = startedAt,
+                updatedAtMs = System.currentTimeMillis()
+            )
+        }
+
+        emitStage("CONNECTING", "正在建立 ${expert.name} 网页会话...")
+        onProgress("正在连接 ${expert.name} (${expert.domain})...")
+        persist(_expertsFlow.value.map { if (it.id == expert.id) it.copy(lastUsedAtMs = System.currentTimeMillis()) else it })
+
+        val webOutcome = runWebViewDispatch(expert, prompt, clampedWait, onProgress, ::emitStage)
+        if (webOutcome.needHumanAction) {
+            emitStage(
+                stage = "NEED_HUMAN",
                 status = webOutcome.humanActionReason,
-                needHumanAction = true
+                running = false,
+                needHuman = true
             )
             return webOutcome
         }
@@ -373,6 +411,7 @@ class WebAiExpertEngine(
         // Download generated media URLs if requested
         val downloaded = mutableListOf<String>()
         if (downloadMediaDir.isNotBlank() && webOutcome.mediaUrls.isNotEmpty()) {
+            emitStage("STREAMING", "正在下载 ${webOutcome.mediaUrls.size} 个生成媒体文件到工作区...")
             val targetDir = workspace.resolveSafePath(downloadMediaDir).apply { mkdirs() }
             val cookieHeader = runCatching { CookieManager.getInstance().getCookie(expert.url) }.getOrNull().orEmpty()
             webOutcome.mediaUrls.take(4).forEachIndexed { idx, mediaUrl ->
@@ -412,13 +451,20 @@ class WebAiExpertEngine(
             saveCapturedOutput(expert, prompt, webOutcome.responseText)
         } else null
 
-        _activeTaskFlow.value = WebExpertTaskSession(
-            expertId = expert.id,
-            expertName = expert.name,
-            expertUrl = expert.url,
-            prompt = prompt,
-            status = if (webOutcome.success) "已获取 ${expert.name} 响应" else "等待用户在网页中查看或接管",
-            needHumanAction = !webOutcome.success
+        emitStage(
+            stage = if (webOutcome.success) "DONE" else "NEED_HUMAN",
+            status = if (webOutcome.success) {
+                "协作完成 · 已接收 ${webOutcome.responseText.length} 字" +
+                    if (downloaded.isNotEmpty()) " + ${downloaded.size} 个媒体" else ""
+            } else {
+                "等待用户在网页中查看或接管"
+            },
+            preview = webOutcome.responseText.takeLast(600),
+            streams = 0,
+            chars = webOutcome.responseText.length,
+            media = webOutcome.mediaUrls.size,
+            running = false,
+            needHuman = !webOutcome.success
         )
 
         return webOutcome.copy(
@@ -427,14 +473,135 @@ class WebAiExpertEngine(
         )
     }
 
+    /**
+     * Event-Driven Zero-Polling WebView Engine:
+     * Uses MutationObserver (0ms DOM delta push) + window.fetch SSE stream hook (exact stream-end detection)
+     * bridged directly to Kotlin via @JavascriptInterface.
+     */
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun runWebViewDispatch(
         expert: WebAiExpert,
         prompt: String,
-        waitSeconds: Int
+        waitSeconds: Int,
+        onProgress: (String) -> Unit,
+        emitStage: (stage: String, status: String, preview: String, streams: Int, chars: Int, media: Int, running: Boolean, needHuman: Boolean) -> Unit
     ): WebExpertDispatchResult {
-        val totalTimeoutMs = (waitSeconds + 18) * 1000L
+        val totalTimeoutMs = (waitSeconds + 20) * 1000L
         return withTimeoutOrNull(totalTimeoutMs) {
+            val mainHandler = Handler(Looper.getMainLooper())
+            val completion = CompletableDeferred<WebExpertDispatchResult>()
+            var baselineLen = 0
+            var latestText = ""
+            var latestMedia = emptyList<String>()
+            var activeStreams = 0
+            var sawGrowth = false
+            var settleRunnable: Runnable? = null
+
+            fun scheduleSettleCheck() {
+                settleRunnable?.let { mainHandler.removeCallbacks(it) }
+                if (!sawGrowth || activeStreams > 0) return
+                val r = Runnable {
+                    if (!completion.isCompleted && activeStreams == 0 && sawGrowth) {
+                        val diffText = if (latestText.length > baselineLen) {
+                            latestText.substring((baselineLen - 120).coerceAtLeast(0)).trim()
+                        } else {
+                            latestText.trim()
+                        }
+                        completion.complete(
+                            WebExpertDispatchResult(
+                                success = diffText.isNotBlank() || latestMedia.isNotEmpty(),
+                                expertId = expert.id,
+                                expertName = expert.name,
+                                responseText = diffText.take(12_000),
+                                mediaUrls = latestMedia.distinct().take(8)
+                            )
+                        )
+                    }
+                }
+                settleRunnable = r
+                // Wait 1.8s of DOM quiet AFTER all fetch/SSE streams close -> zero premature truncation!
+                mainHandler.postDelayed(r, 1_800L)
+            }
+
+            val jsBridge = object {
+                @JavascriptInterface
+                fun onStreamState(count: Int) {
+                    activeStreams = count.coerceAtLeast(0)
+                    val deltaChars = (latestText.length - baselineLen).coerceAtLeast(0)
+                    emitStage(
+                        "STREAMING",
+                        if (activeStreams > 0) {
+                            "实时流式接收中 · 活跃网络流 $activeStreams · 已收 $deltaChars 字"
+                        } else {
+                            "网络流已结束 · 正在汇总最终内容 ($deltaChars 字)"
+                        },
+                        if (latestText.length > baselineLen) latestText.substring(baselineLen).takeLast(600) else latestText.takeLast(600),
+                        activeStreams,
+                        deltaChars,
+                        latestMedia.size,
+                        true,
+                        false
+                    )
+                    if (activeStreams == 0 && sawGrowth) {
+                        scheduleSettleCheck()
+                    } else if (activeStreams > 0) {
+                        settleRunnable?.let { mainHandler.removeCallbacks(it) }
+                    }
+                }
+
+                @JavascriptInterface
+                fun onDomDelta(url: String, fullText: String, mediaJson: String) {
+                    if (completion.isCompleted) return
+                    val gate = detectAntiBotOrLoginGate(url, fullText, hasInput = true)
+                    if (gate != null) {
+                        completion.complete(
+                            WebExpertDispatchResult(
+                                success = false,
+                                expertId = expert.id,
+                                expertName = expert.name,
+                                needHumanAction = true,
+                                humanActionReason = gate
+                            )
+                        )
+                        return
+                    }
+                    latestText = fullText
+                    val mediaList = runCatching {
+                        json.parseToJsonElement(mediaJson).jsonArray.mapNotNull { it.jsonPrimitive.content }
+                    }.getOrDefault(emptyList())
+                    if (mediaList.isNotEmpty()) latestMedia = mediaList
+
+                    val deltaChars = (fullText.length - baselineLen).coerceAtLeast(0)
+                    if (deltaChars > 24 || latestMedia.isNotEmpty()) {
+                        sawGrowth = true
+                    }
+                    val preview = if (fullText.length > baselineLen) {
+                        fullText.substring(baselineLen).trim().takeLast(600)
+                    } else {
+                        fullText.trim().takeLast(600)
+                    }
+                    emitStage(
+                        "STREAMING",
+                        if (activeStreams > 0) {
+                            "实时流式输出中 · 活跃流 $activeStreams · 已收 $deltaChars 字" +
+                                if (latestMedia.isNotEmpty()) " · ${latestMedia.size} 个媒体" else ""
+                        } else {
+                            "实时监听页面变化 · 已收 $deltaChars 字" +
+                                if (latestMedia.isNotEmpty()) " · ${latestMedia.size} 个媒体" else ""
+                        },
+                        preview,
+                        activeStreams,
+                        deltaChars,
+                        latestMedia.size,
+                        true,
+                        false
+                    )
+                    if (sawGrowth && activeStreams == 0) {
+                        scheduleSettleCheck()
+                    }
+                }
+            }
+
             val holder = withContext(Dispatchers.Main) {
                 val cm = CookieManager.getInstance()
                 cm.setAcceptCookie(true)
@@ -443,20 +610,21 @@ class WebAiExpertEngine(
                 wv.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
-                    databaseEnabled = true
                     mediaPlaybackRequiresUserGesture = false
                     userAgentString = DESKTOP_CHROME_UA
                     mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 }
+                wv.addJavascriptInterface(jsBridge, "PFExpertBridge")
                 wv
             }
 
             try {
                 // 1. Load target URL and wait for initial hydration
                 val loadedUrl = loadPageSuspend(holder, expert.url, 12_000L)
-                delay(2_200L)
+                delay(2_000L)
 
                 // 2. Inspect page state for login walls or anti-bot/CAPTCHA gates (NEVER bypass!)
+                emitStage("VERIFYING", "正在校验 ${expert.name} 登录态与输入框...", "", 0, 0, 0, true, false)
                 val probe = evalJson(holder, JS_PROBE_PAGE)
                 val pageUrl = probe?.get("url")?.jsonPrimitive?.content.orEmpty().ifBlank { loadedUrl }
                 val pageText = probe?.get("text")?.jsonPrimitive?.content.orEmpty()
@@ -473,8 +641,15 @@ class WebAiExpertEngine(
                     )
                 }
 
-                // 3. Inject prompt and submit
-                val baselineLen = pageText.length
+                // 3. Install zero-polling MutationObserver + fetch SSE hook BEFORE submitting prompt!
+                baselineLen = pageText.length
+                emitStage("INJECTING", "已注入实时流式监听，正在向 ${expert.name} 发送 Prompt...", "", 0, 0, 0, true, false)
+                onProgress("已连接 ${expert.name}，正在发送 Prompt 并实时监听流式输出...")
+                withContext(Dispatchers.Main) {
+                    holder.evaluateJavascript(JS_INSTALL_EVENT_STREAM_HOOK, null)
+                }
+
+                // 4. Inject prompt and submit
                 val escapedPrompt = json.encodeToString(prompt)
                 val submitRes = evalJson(holder, buildJsInjectAndSubmit(escapedPrompt))
                 val submitted = submitRes?.get("submitted")?.jsonPrimitive?.content == "true"
@@ -484,64 +659,48 @@ class WebAiExpertEngine(
                         expertId = expert.id,
                         expertName = expert.name,
                         needHumanAction = true,
-                        humanActionReason = "未能自动定位 ${expert.name} 的输入框或发送按钮（页面可能改版或需要先选择功能模式）。Prompt 已为你准备好，请在「协同浏览器 -> AI 专家工坊」中直接粘贴发送。"
+                        humanActionReason = "未能自动定位 ${expert.name} 的输入框或发送按钮（页面可能改版或需要先选择功能模式）。Prompt 已为你准备好，点击「全屏查看/接管」即可直接粘贴发送。"
                     )
                 }
 
-                // 4. Poll for response stabilization & newly generated media
-                var lastText = ""
-                var stableTicks = 0
-                var latestMedia = emptyList<String>()
-                val pollIterations = (waitSeconds / 2).coerceIn(4, 30)
-                for (tick in 1..pollIterations) {
-                    delay(2_000L)
-                    val snap = evalJson(holder, JS_CAPTURE_OUTPUT) ?: continue
-                    val curText = snap["text"]?.jsonPrimitive?.content.orEmpty()
-                    val mediaArr = snap["media"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content }.orEmpty()
-                    if (mediaArr.isNotEmpty()) latestMedia = mediaArr
+                emitStage("STREAMING", "Prompt 已发送，等待 ${expert.name} 首字响应...", "", activeStreams, 0, 0, true, false)
 
-                    val curGate = detectAntiBotOrLoginGate(
-                        snap["url"]?.jsonPrimitive?.content.orEmpty(),
-                        curText,
-                        hasInput = true
-                    )
-                    if (curGate != null) {
-                        return@withTimeoutOrNull WebExpertDispatchResult(
+                // 5. Event-driven wait (ZERO polling! Wakes instantly when SSE stream ends + DOM settles)
+                val res = withTimeoutOrNull(waitSeconds * 1000L) { completion.await() }
+                runCatching { CookieManager.getInstance().flush() }
+
+                if (res != null) {
+                    res
+                } else {
+                    // Timeout reached: return whatever real-time content we already captured!
+                    val diffText = if (latestText.length > baselineLen) {
+                        latestText.substring((baselineLen - 120).coerceAtLeast(0)).trim()
+                    } else {
+                        latestText.trim()
+                    }
+                    if (diffText.length > 20 || latestMedia.isNotEmpty()) {
+                        WebExpertDispatchResult(
+                            success = true,
+                            expertId = expert.id,
+                            expertName = expert.name,
+                            responseText = diffText.take(12_000),
+                            mediaUrls = latestMedia.distinct().take(8)
+                        )
+                    } else {
+                        WebExpertDispatchResult(
                             success = false,
                             expertId = expert.id,
                             expertName = expert.name,
                             needHumanAction = true,
-                            humanActionReason = curGate
+                            humanActionReason = "等待 ${expert.name} 响应超过 ${waitSeconds}s（视频/音乐生成通常需要 1~3 分钟），可点击「全屏查看/接管」查看实时进度。"
                         )
                     }
-
-                    val grew = curText.length > baselineLen + 30
-                    if (grew && curText == lastText && curText.isNotBlank()) {
-                        stableTicks++
-                        if (stableTicks >= 2) break
-                    } else {
-                        stableTicks = 0
-                    }
-                    lastText = curText
                 }
-
-                runCatching { CookieManager.getInstance().flush() }
-                val diffText = if (lastText.length > baselineLen) {
-                    lastText.substring((baselineLen - 120).coerceAtLeast(0)).trim()
-                } else {
-                    lastText.trim()
-                }
-
-                WebExpertDispatchResult(
-                    success = diffText.isNotBlank() || latestMedia.isNotEmpty(),
-                    expertId = expert.id,
-                    expertName = expert.name,
-                    responseText = diffText.take(12_000),
-                    mediaUrls = latestMedia.distinct().take(8)
-                )
             } finally {
-                Handler(Looper.getMainLooper()).post {
+                settleRunnable?.let { mainHandler.removeCallbacks(it) }
+                mainHandler.post {
                     runCatching {
+                        holder.removeJavascriptInterface("PFExpertBridge")
                         holder.stopLoading()
                         holder.destroy()
                     }
@@ -552,7 +711,7 @@ class WebAiExpertEngine(
             expertId = expert.id,
             expertName = expert.name,
             needHumanAction = true,
-            humanActionReason = "等待 ${expert.name} 生成超时（视频/音乐生成通常需要 1~3 分钟），可在「协同浏览器 -> AI 专家工坊」中直接查看进度并取回成品。"
+            humanActionReason = "等待 ${expert.name} 响应超时，可点击「全屏查看/接管」直接查看页面进度。"
         )
     }
 
@@ -681,23 +840,81 @@ class WebAiExpertEngine(
             })();
         """.trimIndent()
 
-        private val JS_CAPTURE_OUTPUT = """
+        private val JS_INSTALL_EVENT_STREAM_HOOK = """
             (function() {
-              try {
-                var txt = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 14000) : '';
-                var media = [];
-                document.querySelectorAll('video source, video, audio source, audio, img').forEach(function(m) {
-                  var src = m.currentSrc || m.src || '';
-                  if (!src || src.indexOf('http') !== 0) return;
-                  if (m.tagName === 'IMG') {
-                    var r = m.getBoundingClientRect();
-                    if (r.width < 220 || r.height < 160) return;
-                  }
-                  if (media.indexOf(src) === -1) media.push(src);
-                });
-                return JSON.stringify({ url: location.href, text: txt, media: media.slice(0, 8) });
-              } catch (e) {
-                return JSON.stringify({ url: location.href, text: '', media: [] });
+              if (window.__pfExpertHookInstalled) return;
+              window.__pfExpertHookInstalled = true;
+              var activeStreams = 0;
+              function notifyStreams() {
+                try { if (window.PFExpertBridge) window.PFExpertBridge.onStreamState(activeStreams); } catch (e) {}
+              }
+              // 1. Non-destructive window.fetch SSE/stream lifecycle hook
+              if (window.fetch) {
+                var origFetch = window.fetch;
+                window.fetch = function() {
+                  activeStreams++;
+                  notifyStreams();
+                  var p = origFetch.apply(this, arguments);
+                  p.then(function(resp) {
+                    try {
+                      var ct = (resp.headers && resp.headers.get('content-type')) ? resp.headers.get('content-type').toLowerCase() : '';
+                      if (resp.body && (ct.indexOf('event-stream') >= 0 || ct.indexOf('stream') >= 0 || ct.indexOf('ndjson') >= 0)) {
+                        var cloned = resp.clone();
+                        var reader = cloned.body.getReader();
+                        function pump() {
+                          reader.read().then(function(chunk) {
+                            if (chunk.done) {
+                              activeStreams = Math.max(0, activeStreams - 1);
+                              notifyStreams();
+                            } else {
+                              pump();
+                            }
+                          }).catch(function() {
+                            activeStreams = Math.max(0, activeStreams - 1);
+                            notifyStreams();
+                          });
+                        }
+                        pump();
+                        return;
+                      }
+                    } catch (e) {}
+                    activeStreams = Math.max(0, activeStreams - 1);
+                    notifyStreams();
+                  }).catch(function() {
+                    activeStreams = Math.max(0, activeStreams - 1);
+                    notifyStreams();
+                  });
+                  return p;
+                };
+              }
+              // 2. Zero-polling MutationObserver DOM delta push (debounced 180ms)
+              var pushTimer = null;
+              function pushSnapshot() {
+                try {
+                  if (!window.PFExpertBridge) return;
+                  var txt = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 14000) : '';
+                  var media = [];
+                  document.querySelectorAll('video source, video, audio source, audio, img').forEach(function(m) {
+                    var src = m.currentSrc || m.src || '';
+                    if (!src || src.indexOf('http') !== 0) return;
+                    if (m.tagName === 'IMG') {
+                      var r = m.getBoundingClientRect();
+                      if (r.width < 220 || r.height < 160) return;
+                    }
+                    if (media.indexOf(src) === -1) media.push(src);
+                  });
+                  window.PFExpertBridge.onDomDelta(location.href || '', txt, JSON.stringify(media.slice(0, 8)));
+                } catch (e) {}
+              }
+              var observer = new MutationObserver(function() {
+                if (pushTimer) return;
+                pushTimer = setTimeout(function() {
+                  pushTimer = null;
+                  pushSnapshot();
+                }, 180);
+              });
+              if (document.body) {
+                observer.observe(document.body, { childList: true, subtree: true, characterData: true });
               }
             })();
         """.trimIndent()
@@ -760,7 +977,8 @@ object WebExpertTools {
                     expert = expert,
                     prompt = prompt,
                     waitSeconds = waitSec,
-                    downloadMediaDir = dlDir
+                    downloadMediaDir = dlDir,
+                    onProgress = context.onProgressLog
                 )
                 if (res.needHumanAction) {
                     return ToolOutput(

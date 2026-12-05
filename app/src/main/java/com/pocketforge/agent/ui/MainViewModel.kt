@@ -1255,6 +1255,10 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
         showToastMessage("已清除该专家网站登录态")
     }
 
+    fun dismissActiveWebExpertTask() {
+        container.webExpertEngine.dismissActiveTask()
+    }
+
     fun addCustomWebExpert(name: String, url: String, category: String, capabilities: String) {
         val created = container.webExpertEngine.addCustomExpert(name, url, category, capabilities)
         showToastMessage("已添加 AI 专家：${created.name}")
