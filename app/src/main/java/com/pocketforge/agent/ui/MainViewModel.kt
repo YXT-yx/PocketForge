@@ -2422,7 +2422,13 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
             return
         }
         val svcIntent = Intent(context, FloatingCapsuleService::class.java)
-        if (enable) context.startService(svcIntent) else context.stopService(svcIntent)
+        if (enable) {
+            context.startService(svcIntent)
+            showToastMessage("灵动岛已开启，离开应用后将自动在顶部状态栏显示")
+        } else {
+            context.stopService(svcIntent)
+            showToastMessage("已关闭灵动岛")
+        }
     }
 
     fun requestShizukuAuth() {

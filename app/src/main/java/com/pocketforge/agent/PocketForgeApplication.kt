@@ -228,6 +228,26 @@ class PocketForgeApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        // Track host app foreground/background so the Dynamic Island auto-hides in-app
+        // and immediately appears inside the top status bar when switching out of the app.
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            private var startedActivities = 0
+            override fun onActivityStarted(activity: android.app.Activity) {
+                startedActivities++
+                FloatingCapsuleService.setHostAppForeground(true)
+            }
+            override fun onActivityStopped(activity: android.app.Activity) {
+                startedActivities = (startedActivities - 1).coerceAtLeast(0)
+                if (startedActivities == 0) {
+                    FloatingCapsuleService.setHostAppForeground(false)
+                }
+            }
+            override fun onActivityCreated(activity: android.app.Activity, savedInstanceState: android.os.Bundle?) {}
+            override fun onActivityResumed(activity: android.app.Activity) {}
+            override fun onActivityPaused(activity: android.app.Activity) {}
+            override fun onActivitySaveInstanceState(activity: android.app.Activity, outState: android.os.Bundle) {}
+            override fun onActivityDestroyed(activity: android.app.Activity) {}
+        })
         val autoElevate = (container.vault.getSecret(SecureVault.KEY_SHIZUKU_AUTO_AUTH) ?: "true")
             .toBooleanStrictOrNull() ?: true
         ShizukuPrivilegeBridge.autoRequestEnabled = autoElevate

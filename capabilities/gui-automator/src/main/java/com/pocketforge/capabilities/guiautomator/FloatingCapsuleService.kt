@@ -6,29 +6,25 @@ import android.os.Build
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.FrameLayout
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,7 +41,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.OpenInNew
@@ -61,10 +56,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.text.font.FontWeight
@@ -73,6 +71,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
@@ -86,6 +85,7 @@ import com.pocketforge.core.runtime.PlanStepStatus
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -105,6 +105,11 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
 
         private val _isRunningFlow = MutableStateFlow(false)
         val isRunningFlow: StateFlow<Boolean> = _isRunningFlow.asStateFlow()
+
+        private val _hostInForeground = MutableStateFlow(true)
+        fun setHostAppForeground(inForeground: Boolean) {
+            _hostInForeground.value = inForeground
+        }
     }
 
     private val savedStateController = SavedStateRegistryController.create(this)
@@ -142,7 +147,13 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             x = 0
             y = anchorY
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // Critical on Android 11+ real phones: disable system bar inset pushing so the
+                // Dynamic Island actually sits INSIDE the status bar aligned with the front camera!
+                fitInsetsTypes = 0
+                fitInsetsSides = 0
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
@@ -230,25 +241,48 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
         }
 
         container.addView(composeView)
+        container.visibility = if (_hostInForeground.value) View.GONE else View.VISIBLE
         rootContainer = container
         runCatching { windowManager?.addView(container, params) }
+
+        // Auto-hide inside host app; appear inside the top status bar the instant app goes to background!
+        lifecycleScope.launch {
+            _hostInForeground.collect { inForeground ->
+                if (inForeground) {
+                    expandedState.value = false
+                    rootContainer?.visibility = View.GONE
+                } else {
+                    rootContainer?.visibility = View.VISIBLE
+                }
+            }
+        }
     }
 
     /**
-     * Detects the front camera DisplayCutout position on Android 11+ (API 30+)
-     * so the Dynamic Island wraps naturally around the punch-hole bar.
+     * Detects the front camera DisplayCutout / Status Bar position on Android 11+ (API 30+)
+     * so the Dynamic Island sits directly inside the status bar centered on the punch-hole.
      */
     private fun computeCameraCutoutMetrics(density: Float): Pair<Int, Dp> {
-        val fallbackY = (8 * density).roundToInt()
-        val cutout = runCatching {
-            windowManager?.currentWindowMetrics?.windowInsets?.displayCutout
+        val pillHeightPx = 34f * density
+        val fallbackY = (6 * density).roundToInt()
+        val insets = runCatching {
+            windowManager?.currentWindowMetrics?.windowInsets
         }.getOrNull() ?: return fallbackY to 18.dp
 
-        val topRect = cutout.boundingRectTop
-        if (topRect.width() > 0 && topRect.height() > 0) {
-            val yPx = (topRect.top - (3 * density)).roundToInt().coerceAtLeast((4 * density).roundToInt())
-            val gapDp = ((topRect.width() / density) + 8f).coerceIn(22f, 56f).dp
+        val topRect = insets.displayCutout?.boundingRectTop
+        if (topRect != null && topRect.width() > 0 && topRect.height() > 0) {
+            val cutoutCenterY = (topRect.top + topRect.bottom) / 2f
+            val yPx = (cutoutCenterY - pillHeightPx / 2f).roundToInt().coerceAtLeast((2 * density).roundToInt())
+            val gapDp = ((topRect.width() / density) + 6f).coerceIn(20f, 52f).dp
             return yPx to gapDp
+        }
+
+        val statusBarHeight = runCatching {
+            insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
+        }.getOrDefault(0)
+        if (statusBarHeight > 0) {
+            val yPx = ((statusBarHeight - pillHeightPx) / 2f).roundToInt().coerceAtLeast((3 * density).roundToInt())
+            return yPx to 18.dp
         }
         return fallbackY to 18.dp
     }
@@ -306,28 +340,16 @@ private fun DynamicIslandSurface(
         label = "islandAccent"
     )
 
-    val targetWidth by animateDpAsState(
-        targetValue = when {
-            expanded -> 346.dp
-            needsAttention -> 244.dp
-            isBusy -> 228.dp
-            else -> 148.dp
-        },
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMediumLow
-        ),
-        label = "islandWidth"
-    )
+    // Discrete width avoids per-frame WindowManager.relayoutWindow() / GraphicBuffer reallocations
+    // (which caused 5-10fps stutter on real phones). Expansion animates purely on GPU via graphicsLayer!
+    val targetWidth = when {
+        expanded -> 346.dp
+        needsAttention -> 244.dp
+        isBusy -> 228.dp
+        else -> 152.dp
+    }
 
-    val targetCorner by animateDpAsState(
-        targetValue = if (expanded) 28.dp else 20.dp,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMedium
-        ),
-        label = "islandCorner"
-    )
+    val targetCorner = if (expanded) 28.dp else 20.dp
 
     val borderColor by animateColorAsState(
         targetValue = when {
@@ -336,70 +358,90 @@ private fun DynamicIslandSurface(
             isBusy -> Color(0x5538BDF8)
             else -> Color(0x28FFFFFF)
         },
-        animationSpec = tween(260),
+        animationSpec = tween(220),
         label = "islandBorder"
     )
 
-    Surface(
-        modifier = Modifier
-            .width(targetWidth)
-            .pointerInput(Unit) {
-                detectDragGestures(
-                    onDragEnd = { onDragEnd() },
-                    onDragCancel = { onDragEnd() }
-                ) { change, dragAmount ->
-                    change.consume()
-                    onDragDelta(dragAmount.x, dragAmount.y)
-                }
-            },
-        shape = RoundedCornerShape(targetCorner),
-        color = if (expanded) Color(0xF70A0C12) else Color(0xFF000000),
-        border = BorderStroke(if (needsAttention) 1.1.dp else 0.75.dp, borderColor),
-        shadowElevation = 0.dp
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .animateContentSize(
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessMediumLow
-                    )
+    val revealProgress = remember { Animatable(1f) }
+    LaunchedEffect(expanded) {
+        if (expanded) {
+            revealProgress.snapTo(0f)
+            revealProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.84f,
+                    stiffness = Spring.StiffnessMedium
                 )
+            )
+        } else {
+            revealProgress.snapTo(1f)
+        }
+    }
+
+    val gpuScaleX = if (expanded) 0.78f + 0.22f * revealProgress.value else 1f
+    val gpuScaleY = if (expanded) 0.65f + 0.35f * revealProgress.value else 1f
+    val gpuAlpha = if (expanded) (0.55f + 0.45f * revealProgress.value).coerceIn(0f, 1f) else 1f
+
+    // Use long-press drag ONLY so normal taps on a real phone touchscreen NEVER get stolen by drag touch-slop!
+    val dragModifier = Modifier.pointerInput(Unit) {
+        detectDragGesturesAfterLongPress(
+            onDragEnd = { onDragEnd() },
+            onDragCancel = { onDragEnd() }
+        ) { change, dragAmount ->
+            change.consume()
+            onDragDelta(dragAmount.x, dragAmount.y)
+        }
+    }
+
+    if (!expanded) {
+        Surface(
+            onClick = onToggleExpand,
+            modifier = Modifier
+                .width(targetWidth)
+                .then(dragModifier),
+            shape = RoundedCornerShape(targetCorner),
+            color = Color(0xFF000000),
+            border = BorderStroke(if (needsAttention) 1.1.dp else 0.75.dp, borderColor),
+            shadowElevation = 0.dp
         ) {
-            AnimatedContent(
-                targetState = expanded,
-                transitionSpec = {
-                    fadeIn(tween(180)) togetherWith fadeOut(tween(120))
-                },
-                label = "islandModeSwitch"
-            ) { isExpanded ->
-                if (!isExpanded) {
-                    CompactIslandPill(
-                        state = state,
-                        isBusy = isBusy,
-                        needsAttention = needsAttention,
-                        accentColor = accentColor,
-                        cutoutGapDp = cutoutGapDp,
-                        onClick = onToggleExpand
-                    )
-                } else {
-                    ExpandedIslandCard(
-                        state = state,
-                        vdState = vdState,
-                        isBusy = isBusy,
-                        needsAttention = needsAttention,
-                        accentColor = accentColor,
-                        onCollapse = onCollapse,
-                        onOpenApp = onOpenApp,
-                        onApproveOnce = onApproveOnce,
-                        onApproveSession = onApproveSession,
-                        onDeny = onDeny,
-                        onStopTask = onStopTask,
-                        onCloseIsland = onCloseIsland
-                    )
+            CompactIslandPill(
+                state = state,
+                isBusy = isBusy,
+                needsAttention = needsAttention,
+                accentColor = accentColor,
+                cutoutGapDp = cutoutGapDp
+            )
+        }
+    } else {
+        Surface(
+            modifier = Modifier
+                .width(targetWidth)
+                .graphicsLayer {
+                    transformOrigin = TransformOrigin(0.5f, 0f)
+                    scaleX = gpuScaleX
+                    scaleY = gpuScaleY
+                    alpha = gpuAlpha
                 }
-            }
+                .then(dragModifier),
+            shape = RoundedCornerShape(targetCorner),
+            color = Color(0xF70A0C12),
+            border = BorderStroke(if (needsAttention) 1.1.dp else 0.75.dp, borderColor),
+            shadowElevation = 0.dp
+        ) {
+            ExpandedIslandCard(
+                state = state,
+                vdState = vdState,
+                isBusy = isBusy,
+                needsAttention = needsAttention,
+                accentColor = accentColor,
+                onCollapse = onCollapse,
+                onOpenApp = onOpenApp,
+                onApproveOnce = onApproveOnce,
+                onApproveSession = onApproveSession,
+                onDeny = onDeny,
+                onStopTask = onStopTask,
+                onCloseIsland = onCloseIsland
+            )
         }
     }
 }
@@ -410,8 +452,7 @@ private fun CompactIslandPill(
     isBusy: Boolean,
     needsAttention: Boolean,
     accentColor: Color,
-    cutoutGapDp: Dp,
-    onClick: () -> Unit
+    cutoutGapDp: Dp
 ) {
     val doneSteps = state.planSteps.count { it.status == PlanStepStatus.DONE }
     val totalSteps = state.planSteps.size
@@ -434,7 +475,6 @@ private fun CompactIslandPill(
         modifier = Modifier
             .fillMaxWidth()
             .height(34.dp)
-            .clickable(onClick = onClick)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
