@@ -8,9 +8,9 @@ import org.junit.Test
 class WebAiExpertEngineTest {
 
     @Test
-    fun presetsContainNineSpecialistWebAiModels() {
+    fun presetsContainTenSpecialistWebAiModels() {
         val presets = WebAiExpertPresets.defaults
-        assertEquals(9, presets.size)
+        assertEquals(10, presets.size)
         val ids = presets.map { it.id }.toSet()
         assertTrue("keling" in ids)
         assertTrue("jimeng" in ids)
@@ -19,6 +19,7 @@ class WebAiExpertEngineTest {
         assertTrue("perplexity" in ids)
         assertTrue("notebooklm" in ids)
         assertTrue("gamma" in ids)
+        assertTrue("gemini_web" in ids)
         presets.forEach {
             assertTrue("Preset ${it.id} must use https", it.url.startsWith("https://"))
             assertTrue("Preset ${it.id} must have domain", it.domain.contains("."))

@@ -299,7 +299,7 @@ object ToolGroupRouter {
         if (Regex("电脑|远程|windows|home-pc|cloud-linux|云端服务器|桌面").containsMatchIn(low)) out += GROUP_REMOTE
         if (Regex("apk|编译|打包|安卓应用|android\\s*app|安装到手机|造一个app|写个app").containsMatchIn(low)) out += GROUP_APK
         if (Regex("打开|点击|帮我操作|无障碍|虚拟屏|adb|shizuku|shell|截屏|屏幕|微信|抖音|淘宝|美团|设置").containsMatchIn(low)) out += GROUP_GUI
-        if (Regex("ppt|pptx|pdf|docx|word|幻灯片|演示文稿|报告|浏览器|网页|可灵|即梦|suno|kimi|豆包|perplexity|notebooklm|gamma|专家工坊|外包给").containsMatchIn(low)) out += GROUP_DOC
+        if (Regex("ppt|pptx|pdf|docx|word|幻灯片|演示文稿|报告|浏览器|网页|可灵|即梦|suno|kimi|豆包|perplexity|notebooklm|gamma|gemini|专家工坊|外包给").containsMatchIn(low)) out += GROUP_DOC
         if (Regex("github|git|仓库|repo|pull request|issue|commit|push|分支").containsMatchIn(low)) out += GROUP_GITHUB
         if (Regex("图片|画一张|生成图|音频|视频|海报|ocr|识别文字|配音|解说|短视频|剪辑|字幕|bgm|成片|做个视频|出个视频|出视频").containsMatchIn(low)) out += GROUP_MEDIA
         if (Regex("通知|日程|日历|提醒|电量|设备信息|定时|每天|每小时|自动巡检|自动化任务").containsMatchIn(low)) out += GROUP_DEVICE

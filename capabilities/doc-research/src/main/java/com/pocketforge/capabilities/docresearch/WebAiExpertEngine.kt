@@ -161,6 +161,14 @@ object WebAiExpertPresets {
             url = "https://chat.deepseek.com/",
             domain = "chat.deepseek.com",
             capabilities = "深度逻辑推理、数学与算法推导、复杂架构方案审查"
+        ),
+        WebAiExpert(
+            id = "gemini_web",
+            name = "Gemini 网页版",
+            category = "全能多模态",
+            url = "https://gemini.google.com/app",
+            domain = "gemini.google.com",
+            capabilities = "Google Gemini 深度研究 (Deep Research)、Canvas 写作与代码协作、Imagen 绘图、超长上下文分析"
         )
     )
 }
@@ -616,13 +624,14 @@ class WebAiExpertEngine(
                     mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 }
                 wv.addJavascriptInterface(jsBridge, "PFExpertBridge")
-                // CRITICAL: Give detached off-screen WebView a real 1080x1920 layout viewport!
-                // Without measure()+layout(), Chromium reports 0x0 getBoundingClientRect() for every element!
+                // Give detached off-screen WebView a real 1280x900 desktop layout viewport!
+                // Skips mobile "Download App" interstitial walls (Doubao/Jimeng/Kimi) and ensures
+                // Chromium reports real non-zero getBoundingClientRect() for every composer element.
                 wv.measure(
-                    View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY)
+                    View.MeasureSpec.makeMeasureSpec(1280, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(900, View.MeasureSpec.EXACTLY)
                 )
-                wv.layout(0, 0, 1080, 1920)
+                wv.layout(0, 0, 1280, 900)
                 wv
             }
 
@@ -781,17 +790,27 @@ class WebAiExpertEngine(
         runCatching { URI(url).host?.removePrefix("www.").orEmpty() }.getOrDefault(url.take(32))
 
     companion object {
+        // Desktop Chrome UA skips mobile "Download App" interstitials on Doubao / Jimeng / Kimi / Gemini
         private const val DESKTOP_CHROME_UA =
-            "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36"
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
 
         private val JS_PROBE_PAGE = """
             (function() {
               try {
-                var inputs = document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"], input[type="text"]');
+                function queryDeep(sel, root) {
+                  var res = [];
+                  try { res = Array.prototype.slice.call((root || document).querySelectorAll(sel)); } catch (e) {}
+                  var all = (root || document).querySelectorAll('*');
+                  for (var i = 0; i < all.length; i++) {
+                    if (all[i].shadowRoot) res = res.concat(queryDeep(sel, all[i].shadowRoot));
+                  }
+                  return res;
+                }
+                var inputs = queryDeep('textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"], input[type="text"]');
                 var visible = false;
                 for (var i = 0; i < inputs.length; i++) {
                   var el = inputs[i];
-                  if (el.disabled) continue;
+                  if (el.disabled || el.readOnly) continue;
                   var r = el.getBoundingClientRect();
                   if ((r.width > 40 && r.height > 16) || (el.tagName === 'TEXTAREA' && el.offsetParent !== null)) {
                     visible = true; break;
@@ -809,17 +828,26 @@ class WebAiExpertEngine(
             (function() {
               try {
                 var promptText = $jsonEncodedPrompt;
-                var all = Array.prototype.slice.call(
-                  document.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"], input[type="text"]')
-                ).filter(function(el) {
+                function queryDeep(sel, root) {
+                  var res = [];
+                  try { res = Array.prototype.slice.call((root || document).querySelectorAll(sel)); } catch (e) {}
+                  var all = (root || document).querySelectorAll('*');
+                  for (var i = 0; i < all.length; i++) {
+                    if (all[i].shadowRoot) res = res.concat(queryDeep(sel, all[i].shadowRoot));
+                  }
+                  return res;
+                }
+                var all = queryDeep('textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"], input[type="text"]').filter(function(el) {
                   if (el.disabled || el.readOnly) return false;
                   var r = el.getBoundingClientRect();
                   return (r.width > 40 && r.height > 16) || el.tagName === 'TEXTAREA';
                 });
                 if (!all.length) return JSON.stringify({ submitted: false, reason: 'no_input' });
                 all.sort(function(a, b) {
-                  var aScore = (a.tagName === 'TEXTAREA' ? 100000 : 0) + (a.getBoundingClientRect().width * a.getBoundingClientRect().height);
-                  var bScore = (b.tagName === 'TEXTAREA' ? 100000 : 0) + (b.getBoundingClientRect().width * b.getBoundingClientRect().height);
+                  var aIsEditor = (a.tagName === 'TEXTAREA' || a.isContentEditable || a.getAttribute('role') === 'textbox') ? 100000 : 0;
+                  var bIsEditor = (b.tagName === 'TEXTAREA' || b.isContentEditable || b.getAttribute('role') === 'textbox') ? 100000 : 0;
+                  var aScore = aIsEditor + (a.getBoundingClientRect().width * a.getBoundingClientRect().height);
+                  var bScore = bIsEditor + (b.getBoundingClientRect().width * b.getBoundingClientRect().height);
                   return bScore - aScore;
                 });
                 var el = all[0];
@@ -832,8 +860,16 @@ class WebAiExpertEngine(
                   el.dispatchEvent(new Event('input', { bubbles: true }));
                   el.dispatchEvent(new Event('change', { bubbles: true }));
                 } else {
-                  el.textContent = promptText;
-                  el.dispatchEvent(new InputEvent('input', { bubbles: true, data: promptText }));
+                  // Works natively with Slate / ProseMirror / Quill / Lexical (Doubao, Jimeng, Gemini, Kimi, Claude)
+                  var okExec = false;
+                  try {
+                    document.execCommand('selectAll', false, null);
+                    okExec = document.execCommand('insertText', false, promptText);
+                  } catch (e) {}
+                  if (!okExec || (el.innerText || '').trim().length < 2) {
+                    el.textContent = promptText;
+                    el.dispatchEvent(new InputEvent('input', { bubbles: true, data: promptText, inputType: 'insertText' }));
+                  }
                 }
                 setTimeout(function() {
                   function fireClick(node) {
@@ -843,7 +879,7 @@ class WebAiExpertEngine(
                       node.click();
                     } catch (e) {}
                   }
-                  var btns = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"]'));
+                  var btns = queryDeep('button, [role="button"]');
                   var clicked = false;
                   // 1. Labeled send/generate button
                   for (var i = 0; i < btns.length; i++) {
@@ -854,14 +890,14 @@ class WebAiExpertEngine(
                       if (r.width > 14 && r.height > 14) { fireClick(b); clicked = true; break; }
                     }
                   }
-                  // 2. Rightmost SVG icon button inside the composer container (DeepSeek / Kimi / Doubao blue arrow!)
+                  // 2. Rightmost SVG icon button inside the composer container (DeepSeek / Doubao / Kimi / Gemini)
                   if (!clicked) {
                     var box = el.parentElement;
-                    for (var depth = 0; depth < 5 && box && !clicked; depth++) {
+                    for (var depth = 0; depth < 6 && box && !clicked; depth++) {
                       var localBtns = Array.prototype.slice.call(box.querySelectorAll('button, [role="button"]')).filter(function(b) {
                         if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
                         var txt = (b.innerText || '').trim().toLowerCase();
-                        if (/深度思考|智能搜索|联网|搜索|附件|上传|deepthink|search|upload|attach|reason/.test(txt)) return false;
+                        if (/深度思考|智能搜索|联网|搜索|附件|上传|语音|麦克风|deepthink|search|upload|attach|reason|mic|voice/.test(txt)) return false;
                         var r = b.getBoundingClientRect();
                         return r.width >= 20 && r.height >= 20 && (b.querySelector('svg') || txt === '');
                       });
