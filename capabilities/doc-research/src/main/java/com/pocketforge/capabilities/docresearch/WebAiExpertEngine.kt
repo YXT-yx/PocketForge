@@ -249,8 +249,12 @@ class WebAiExpertEngine(
         }
     }
 
-    fun markLoginCompleted(expertId: String, currentUrl: String = ""): Boolean {
-        if (currentUrl.isNotBlank() && isLoginPageUrl(currentUrl)) {
+    fun markLoginCompleted(
+        expertId: String,
+        currentUrl: String = "",
+        forceAllowIfChatReady: Boolean = false
+    ): Boolean {
+        if (!forceAllowIfChatReady && currentUrl.isNotBlank() && isLoginPageUrl(currentUrl)) {
             return false
         }
         runCatching { CookieManager.getInstance().flush() }

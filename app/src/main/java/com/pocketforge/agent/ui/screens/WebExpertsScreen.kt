@@ -187,7 +187,54 @@ fun WebExpertsFullScreen(
                     color = V5Tokens.Colors.Brand,
                     shape = RoundedCornerShape(V5Tokens.Radius.pill),
                     modifier = Modifier.clickable {
-                        vm.markWebExpertLoggedIn(openedExpert.id, currentLoadedUrl.ifBlank { openedExpert.url })
+                        val wv = webViewRef
+                        if (wv == null) {
+                            vm.showToastMessage("网页尚未加载完成")
+                        } else {
+                            wv.evaluateJavascript(
+                                """
+                                (function(){
+                                  try {
+                                    var href = location.href || '';
+                                    var pwd = document.querySelector('input[type="password"]');
+                                    var hasPwd = !!(pwd && pwd.getBoundingClientRect().width > 20 && pwd.getBoundingClientRect().height > 10);
+                                    var inputs = document.querySelectorAll('textarea, [contenteditable="true"]');
+                                    var hasChat = false;
+                                    for (var i = 0; i < inputs.length; i++) {
+                                      var r = inputs[i].getBoundingClientRect();
+                                      if (r.width > 80 && r.height > 18) { hasChat = true; break; }
+                                    }
+                                    var hasAuthStorage = false;
+                                    try {
+                                      for (var j = 0; j < localStorage.length; j++) {
+                                        var k = (localStorage.key(j) || '').toLowerCase();
+                                        if (/token|auth|user|session|sid|uid|account|login/.test(k)) { hasAuthStorage = true; break; }
+                                      }
+                                    } catch (e) {}
+                                    return JSON.stringify({ url: href, hasPwd: hasPwd, hasChat: hasChat, hasAuthStorage: hasAuthStorage });
+                                  } catch (e) {
+                                    return JSON.stringify({ url: location.href || '', hasPwd: false, hasChat: false, hasAuthStorage: false });
+                                  }
+                                })();
+                                """.trimIndent()
+                            ) { raw ->
+                                val decoded = runCatching { Json.decodeFromString<String>(raw) }.getOrDefault("{}")
+                                val obj = runCatching { Json.parseToJsonElement(decoded) as? kotlinx.serialization.json.JsonObject }.getOrNull()
+                                val liveUrl = obj?.get("url")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }.orEmpty()
+                                    .ifBlank { wv.url.orEmpty().ifBlank { currentLoadedUrl } }
+                                val hasPwd = obj?.get("hasPwd")?.toString() == "true"
+                                val hasChat = obj?.get("hasChat")?.toString() == "true"
+                                val hasAuthStorage = obj?.get("hasAuthStorage")?.toString() == "true"
+                                if (liveUrl.isNotBlank()) currentLoadedUrl = liveUrl
+                                vm.verifyAndSaveWebExpertLogin(
+                                    expertId = openedExpert.id,
+                                    liveUrl = liveUrl,
+                                    hasPasswordInput = hasPwd,
+                                    hasChatInput = hasChat,
+                                    hasAuthStorage = hasAuthStorage
+                                )
+                            }
+                        }
                     }
                 ) {
                     Row(
@@ -244,6 +291,11 @@ fun WebExpertsFullScreen(
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     if (!url.isNullOrBlank()) currentLoadedUrl = url
                                     runCatching { CookieManager.getInstance().flush() }
+                                }
+
+                                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                                    super.doUpdateVisitedHistory(view, url, isReload)
+                                    if (!url.isNullOrBlank()) currentLoadedUrl = url
                                 }
                             }
                             webViewRef = this

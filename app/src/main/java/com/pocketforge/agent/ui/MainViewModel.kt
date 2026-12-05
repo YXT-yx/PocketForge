@@ -1217,6 +1217,30 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
         showToastMessage("已清除 $domain 授权登录态")
     }
 
+    fun verifyAndSaveWebExpertLogin(
+        expertId: String,
+        liveUrl: String,
+        hasPasswordInput: Boolean,
+        hasChatInput: Boolean,
+        hasAuthStorage: Boolean
+    ) {
+        if (hasPasswordInput) {
+            showToastMessage("页面仍显示密码登录框，请先完成登录再保存")
+            return
+        }
+        val onLoginUrl = container.webExpertEngine.isLoginPageUrl(liveUrl)
+        if (onLoginUrl && !hasChatInput) {
+            showToastMessage("当前仍在登录页，请先完成登录进入主界面后再保存")
+            return
+        }
+        val ok = container.webExpertEngine.markLoginCompleted(expertId, liveUrl, forceAllowIfChatReady = hasChatInput || hasAuthStorage)
+        if (ok) {
+            showToastMessage("已验证并保存登录态，Agent 后续可直接协同调用")
+        } else {
+            showToastMessage("未检测到有效登录态，请先完成登录")
+        }
+    }
+
     fun markWebExpertLoggedIn(expertId: String, currentUrl: String = "") {
         val ok = container.webExpertEngine.markLoginCompleted(expertId, currentUrl)
         if (ok) {
