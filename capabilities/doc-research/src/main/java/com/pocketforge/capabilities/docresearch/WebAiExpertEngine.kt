@@ -4,6 +4,9 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -675,18 +678,53 @@ class WebAiExpertEngine(
                     holder.evaluateJavascript(JS_INSTALL_EVENT_STREAM_HOOK, null)
                 }
 
-                // 4. Inject prompt and submit
+                // 4. Inject prompt into editor, then submit with 100% REAL isTrusted=true native WebView MotionEvent/KeyEvent!
                 val escapedPrompt = json.encodeToString(prompt)
-                val submitRes = evalJson(holder, buildJsInjectAndSubmit(escapedPrompt))
-                val submitted = submitRes?.get("submitted")?.jsonPrimitive?.content == "true"
-                if (!submitted) {
+                val submitRes = evalJson(holder, buildJsInjectAndLocateSend(escapedPrompt))
+                val injected = submitRes?.get("injected")?.jsonPrimitive?.content == "true"
+                if (!injected) {
                     return@withTimeoutOrNull WebExpertDispatchResult(
                         success = false,
                         expertId = expert.id,
                         expertName = expert.name,
                         needHumanAction = true,
-                        humanActionReason = "未能自动定位 ${expert.name} 的输入框或发送按钮（页面可能改版或需要先选择功能模式）。Prompt 已为你准备好，点击「全屏查看/接管」即可直接粘贴发送。"
+                        humanActionReason = "未能自动定位 ${expert.name} 的输入框（页面可能改版或需要先选择功能模式）。Prompt 已为你准备好，点击「立即全屏接管」即可直接粘贴发送。"
                     )
+                }
+
+                // Wait 450ms for React/Slate to enable the send button after text insertion, then locate its exact viewport coords
+                delay(450L)
+                val btnCoords = evalJson(holder, JS_LOCATE_SEND_BUTTON)
+                val btnX = btnCoords?.get("x")?.jsonPrimitive?.content?.toFloatOrNull() ?: -1f
+                val btnY = btnCoords?.get("y")?.jsonPrimitive?.content?.toFloatOrNull() ?: -1f
+
+                withContext(Dispatchers.Main) {
+                    if (btnX > 0f && btnY > 0f) {
+                        // Dispatch 100% REAL isTrusted=true native touch tap directly on the Send button!
+                        val t0 = SystemClock.uptimeMillis()
+                        val down = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, btnX, btnY, 0)
+                        val up = MotionEvent.obtain(t0, t0 + 45L, MotionEvent.ACTION_UP, btnX, btnY, 0)
+                        holder.dispatchTouchEvent(down)
+                        holder.dispatchTouchEvent(up)
+                        down.recycle()
+                        up.recycle()
+                    } else {
+                        // Dispatch 100% REAL isTrusted=true native Enter key!
+                        holder.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+                        holder.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+                    }
+                }
+
+                // Verify 500ms later: if prompt is still sitting unsent in the editor, send native KEYCODE_ENTER!
+                delay(500L)
+                val stillHasPrompt = evalJson(holder, JS_CHECK_EDITOR_NON_EMPTY)
+                    ?.get("nonEmpty")?.jsonPrimitive?.content == "true"
+                if (stillHasPrompt) {
+                    withContext(Dispatchers.Main) {
+                        holder.requestFocus()
+                        holder.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+                        holder.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+                    }
                 }
 
                 emitStage("STREAMING", "Prompt 已发送，等待 ${expert.name} 首字响应...", "", activeStreams, 0, 0, true, false)
@@ -828,7 +866,7 @@ class WebAiExpertEngine(
             })();
         """.trimIndent()
 
-        private fun buildJsInjectAndSubmit(jsonEncodedPrompt: String): String = """
+        private fun buildJsInjectAndLocateSend(jsonEncodedPrompt: String): String = """
             (function() {
               try {
                 var promptText = $jsonEncodedPrompt;
@@ -846,7 +884,7 @@ class WebAiExpertEngine(
                   var r = el.getBoundingClientRect();
                   return (r.width > 40 && r.height > 16) || el.tagName === 'TEXTAREA';
                 });
-                if (!all.length) return JSON.stringify({ submitted: false, reason: 'no_input' });
+                if (!all.length) return JSON.stringify({ injected: false, reason: 'no_input' });
                 all.sort(function(a, b) {
                   var aIsEditor = (a.tagName === 'TEXTAREA' || a.isContentEditable || a.getAttribute('role') === 'textbox') ? 100000 : 0;
                   var bIsEditor = (b.tagName === 'TEXTAREA' || b.isContentEditable || b.getAttribute('role') === 'textbox') ? 100000 : 0;
@@ -855,6 +893,7 @@ class WebAiExpertEngine(
                   return bScore - aScore;
                 });
                 var el = all[0];
+                window.__pfActiveEditor = el;
                 el.focus();
                 if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
                   var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -864,7 +903,6 @@ class WebAiExpertEngine(
                   el.dispatchEvent(new Event('input', { bubbles: true }));
                   el.dispatchEvent(new Event('change', { bubbles: true }));
                 } else {
-                  // Works natively with Slate / ProseMirror / Quill / Lexical (Doubao, Jimeng, Gemini, Kimi, Claude)
                   var okExec = false;
                   try {
                     document.execCommand('selectAll', false, null);
@@ -875,77 +913,81 @@ class WebAiExpertEngine(
                     el.dispatchEvent(new InputEvent('input', { bubbles: true, data: promptText, inputType: 'insertText' }));
                   }
                 }
-                setTimeout(function() {
-                  function fireClick(node) {
-                    try {
-                      node.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-                      node.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
-                      node.click();
-                    } catch (e) {}
-                  }
-                  function currentInputText() {
-                    return (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') ? (el.value || '') : (el.innerText || el.textContent || '');
-                  }
-                  function fireEnter() {
-                    var evInit = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
-                    el.focus();
-                    el.dispatchEvent(new KeyboardEvent('keydown', evInit));
-                    el.dispatchEvent(new KeyboardEvent('keypress', evInit));
-                    el.dispatchEvent(new KeyboardEvent('keyup', evInit));
-                  }
-                  var clicked = false;
-                  // 1. Explicit send button selectors (Doubao, DeepSeek, Kimi, Gemini, ChatGPT, Claude)
-                  var explicitBtns = queryDeep('[data-testid*="send" i], #flow-end-msg-send, button[type="submit"], [aria-label*="发送" i], [aria-label*="Send" i], [title*="发送" i]');
-                  for (var eIdx = 0; eIdx < explicitBtns.length; eIdx++) {
-                    var eb = explicitBtns[eIdx];
-                    if (eb.disabled || eb.getAttribute('aria-disabled') === 'true') continue;
-                    var er = eb.getBoundingClientRect();
-                    if (er.width > 14 && er.height > 14) { fireClick(eb); clicked = true; break; }
-                  }
-                  // 2. Labeled send/generate button
-                  if (!clicked) {
-                    var btns = queryDeep('button, [role="button"]');
-                    for (var i = 0; i < btns.length; i++) {
-                      var b = btns[i];
-                      var label = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
-                      if (/发送|生成|创作|立即生成|send|submit|generate|create|ask/.test(label) && !b.disabled && b.getAttribute('aria-disabled') !== 'true') {
-                        var r = b.getBoundingClientRect();
-                        if (r.width > 14 && r.height > 14) { fireClick(b); clicked = true; break; }
-                      }
-                    }
-                  }
-                  // 3. Rightmost SVG icon button inside the composer container (excluding voice/call/mic/search/upload)
-                  if (!clicked) {
-                    var box = el.parentElement;
-                    for (var depth = 0; depth < 6 && box && !clicked; depth++) {
-                      var localBtns = Array.prototype.slice.call(box.querySelectorAll('button, [role="button"]')).filter(function(b) {
-                        if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
-                        var meta = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '')).trim().toLowerCase();
-                        if (/深度思考|智能搜索|联网|搜索|附件|上传|语音|麦克风|通话|电话|deepthink|search|upload|attach|reason|mic|voice|call|phone/.test(meta)) return false;
-                        var r = b.getBoundingClientRect();
-                        return r.width >= 20 && r.height >= 20 && (b.querySelector('svg') || meta === '');
-                      });
-                      if (localBtns.length > 0) {
-                        localBtns.sort(function(a, b) {
-                          return b.getBoundingClientRect().right - a.getBoundingClientRect().right;
-                        });
-                        fireClick(localBtns[0]);
-                        clicked = true;
-                        break;
-                      }
-                      box = box.parentElement;
-                    }
-                  }
-                  // 4. Always verify 400ms later: if prompt is still sitting unsent inside the editor, fire Enter!
-                  setTimeout(function() {
-                    if (currentInputText().trim().length >= Math.min(12, promptText.length)) {
-                      fireEnter();
-                    }
-                  }, 400);
-                }, 450);
-                return JSON.stringify({ submitted: true });
+                return JSON.stringify({ injected: true });
               } catch (e) {
-                return JSON.stringify({ submitted: false, err: String(e) });
+                return JSON.stringify({ injected: false, err: String(e) });
+              }
+            })();
+        """.trimIndent()
+
+        private val JS_LOCATE_SEND_BUTTON = """
+            (function() {
+              try {
+                function queryDeep(sel, root) {
+                  var res = [];
+                  try { res = Array.prototype.slice.call((root || document).querySelectorAll(sel)); } catch (e) {}
+                  var all = (root || document).querySelectorAll('*');
+                  for (var i = 0; i < all.length; i++) {
+                    if (all[i].shadowRoot) res = res.concat(queryDeep(sel, all[i].shadowRoot));
+                  }
+                  return res;
+                }
+                var dpr = window.devicePixelRatio || 1;
+                function coordsOf(node) {
+                  var r = node.getBoundingClientRect();
+                  return JSON.stringify({ x: Math.round((r.left + r.width / 2) * dpr), y: Math.round((r.top + r.height / 2) * dpr) });
+                }
+                // 1. Explicit send button selectors (Doubao, DeepSeek, Kimi, Gemini, ChatGPT, Claude)
+                var explicit = queryDeep('[data-testid*="send" i], #flow-end-msg-send, button[type="submit"], [aria-label*="发送" i], [aria-label*="Send" i], [title*="发送" i]');
+                for (var i = 0; i < explicit.length; i++) {
+                  var eb = explicit[i];
+                  if (eb.disabled || eb.getAttribute('aria-disabled') === 'true') continue;
+                  var er = eb.getBoundingClientRect();
+                  if (er.width > 14 && er.height > 14) return coordsOf(eb);
+                }
+                // 2. Labeled button
+                var btns = queryDeep('button, [role="button"]');
+                for (var j = 0; j < btns.length; j++) {
+                  var b = btns[j];
+                  var label = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
+                  if (/发送|生成|创作|立即生成|send|submit|generate|create|ask/.test(label) && !b.disabled && b.getAttribute('aria-disabled') !== 'true') {
+                    var r = b.getBoundingClientRect();
+                    if (r.width > 14 && r.height > 14) return coordsOf(b);
+                  }
+                }
+                // 3. Rightmost SVG icon button inside the editor's composer container
+                var el = window.__pfActiveEditor;
+                var box = el ? el.parentElement : null;
+                for (var depth = 0; depth < 6 && box; depth++) {
+                  var localBtns = Array.prototype.slice.call(box.querySelectorAll('button, [role="button"]')).filter(function(b) {
+                    if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+                    var meta = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '')).trim().toLowerCase();
+                    if (/深度思考|智能搜索|联网|搜索|附件|上传|语音|麦克风|通话|电话|deepthink|search|upload|attach|reason|mic|voice|call|phone/.test(meta)) return false;
+                    var r = b.getBoundingClientRect();
+                    return r.width >= 20 && r.height >= 20 && (b.querySelector('svg') || meta === '');
+                  });
+                  if (localBtns.length > 0) {
+                    localBtns.sort(function(a, b) { return b.getBoundingClientRect().right - a.getBoundingClientRect().right; });
+                    return coordsOf(localBtns[0]);
+                  }
+                  box = box.parentElement;
+                }
+                return JSON.stringify({ x: -1, y: -1 });
+              } catch (e) {
+                return JSON.stringify({ x: -1, y: -1 });
+              }
+            })();
+        """.trimIndent()
+
+        private val JS_CHECK_EDITOR_NON_EMPTY = """
+            (function() {
+              try {
+                var el = window.__pfActiveEditor;
+                if (!el) return JSON.stringify({ nonEmpty: false });
+                var txt = (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') ? (el.value || '') : (el.innerText || el.textContent || '');
+                return JSON.stringify({ nonEmpty: txt.trim().length > 8 });
+              } catch (e) {
+                return JSON.stringify({ nonEmpty: false });
               }
             })();
         """.trimIndent()
