@@ -1218,8 +1218,17 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     }
 
     fun markWebExpertLoggedIn(expertId: String, currentUrl: String = "") {
-        container.webExpertEngine.markLoginCompleted(expertId, currentUrl)
-        showToastMessage("已持久化保存该专家网站登录态，Agent 后续可直接协同调用")
+        val ok = container.webExpertEngine.markLoginCompleted(expertId, currentUrl)
+        if (ok) {
+            showToastMessage("已保存该专家网站登录态，Agent 后续可直接协同调用")
+        } else {
+            showToastMessage("当前仍在登录页，请先完成登录进入主界面后再点击保存")
+        }
+    }
+
+    fun clearWebExpertLogin(expertId: String) {
+        container.webExpertEngine.clearExpertLogin(expertId)
+        showToastMessage("已清除该专家网站登录态")
     }
 
     fun addCustomWebExpert(name: String, url: String, category: String, capabilities: String) {

@@ -4,6 +4,11 @@ import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.view.MotionEvent
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputConnectionWrapper
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
@@ -210,7 +215,11 @@ fun WebExpertsFullScreen(
             Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
                 AndroidView(
                     factory = { c ->
-                        WebView(c).apply {
+                        StableInputWebView(c).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
                             val cm = CookieManager.getInstance()
                             cm.setAcceptCookie(true)
                             cm.setAcceptThirdPartyCookies(this, true)
@@ -224,6 +233,7 @@ fun WebExpertsFullScreen(
                                 displayZoomControls = false
                                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                                 javaScriptCanOpenWindowsAutomatically = true
+                                userAgentString = "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36"
                             }
                             webChromeClient = object : WebChromeClient() {
                                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -240,7 +250,6 @@ fun WebExpertsFullScreen(
                             loadUrl(openedExpert.url)
                         }
                     },
-                    update = { wv -> webViewRef = wv },
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -432,6 +441,14 @@ fun WebExpertsFullScreen(
                                     fontWeight = FontWeight.SemiBold,
                                     color = if (exp.isLoggedIn) V5Tokens.Colors.Success else V5Tokens.Colors.Warning
                                 )
+                                if (exp.isLoggedIn) {
+                                    Text(
+                                        "重置",
+                                        fontSize = 11.sp,
+                                        color = V5Tokens.Colors.TextSecondary,
+                                        modifier = Modifier.clickable { vm.clearWebExpertLogin(exp.id) }
+                                    )
+                                }
                                 if (exp.isCustom) {
                                     IconButton(
                                         onClick = { vm.removeCustomWebExpert(exp.id) },
@@ -502,7 +519,11 @@ fun WebExpertsFullScreen(
             Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
                 AndroidView(
                     factory = { c ->
-                        WebView(c).apply {
+                        StableInputWebView(c).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
                             val cm = CookieManager.getInstance()
                             cm.setAcceptCookie(true)
                             cm.setAcceptThirdPartyCookies(this, true)
@@ -514,6 +535,7 @@ fun WebExpertsFullScreen(
                                 setSupportZoom(true)
                                 builtInZoomControls = true
                                 displayZoomControls = false
+                                userAgentString = "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36"
                             }
                             webChromeClient = WebChromeClient()
                             webViewClient = WebViewClient()
@@ -521,9 +543,43 @@ fun WebExpertsFullScreen(
                             loadUrl(curTab.url)
                         }
                     },
-                    update = { wv -> browserWebViewRef = wv },
                     modifier = Modifier.fillMaxSize()
                 )
+            }
+        }
+    }
+}
+
+/**
+ * Custom WebView that fixes the cursor-jump-to-index-0 bug (e.g. typing "yxt" -> "txy")
+ * seen when hosting Chromium WebView inside Jetpack Compose AndroidView on emulators / hardware keyboards
+ * whose IME sends commitText(text, newCursorPosition = 0).
+ */
+private class StableInputWebView(context: Context) : WebView(context) {
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.action == MotionEvent.ACTION_DOWN) {
+            parent?.requestDisallowInterceptTouchEvent(true)
+            if (!hasFocus()) requestFocus()
+        }
+        return super.onTouchEvent(event)
+    }
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        val base = super.onCreateInputConnection(outAttrs) ?: return null
+        return object : InputConnectionWrapper(base, true) {
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                val fixedPos = if (!text.isNullOrEmpty() && newCursorPosition == 0) 1 else newCursorPosition
+                return super.commitText(text, fixedPos)
+            }
+
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                val fixedPos = if (!text.isNullOrEmpty() && newCursorPosition == 0) 1 else newCursorPosition
+                return super.setComposingText(text, fixedPos)
             }
         }
     }

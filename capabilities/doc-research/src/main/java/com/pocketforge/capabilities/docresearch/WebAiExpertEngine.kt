@@ -199,7 +199,7 @@ class WebAiExpertEngine(
             val existingIds = loaded.map { it.id }.toSet()
             loaded + WebAiExpertPresets.defaults.filter { it.id !in existingIds }
         }
-        return merged.map { refreshCookieFlag(it) }
+        return merged.map { verifyPersistedLoginNotEmpty(it) }
     }
 
     private fun persist(list: List<WebAiExpert>) {
@@ -211,18 +211,33 @@ class WebAiExpertEngine(
     }
 
     fun refreshCookieStatusAll() {
-        val updated = _expertsFlow.value.map { refreshCookieFlag(it) }
+        val updated = _expertsFlow.value.map { verifyPersistedLoginNotEmpty(it) }
         _expertsFlow.value = updated
     }
 
-    private fun refreshCookieFlag(expert: WebAiExpert): WebAiExpert {
-        val hasCookie = runCatching {
+    /**
+     * Never auto-mark as logged in just because a site dropped anonymous/tracking cookies!
+     * Only keep isLoggedIn=true if the user explicitly confirmed login AND cookies still exist.
+     */
+    private fun verifyPersistedLoginNotEmpty(expert: WebAiExpert): WebAiExpert {
+        if (!expert.isLoggedIn) return expert
+        val hasAnyCookie = runCatching {
             val cm = CookieManager.getInstance()
             val c1 = cm.getCookie(expert.url).orEmpty()
             val c2 = cm.getCookie("https://${expert.domain}").orEmpty()
-            (c1.length + c2.length) > 12
+            c1.isNotBlank() || c2.isNotBlank()
         }.getOrDefault(false)
-        return if (hasCookie && !expert.isLoggedIn) expert.copy(isLoggedIn = true) else expert
+        return if (hasAnyCookie) expert else expert.copy(isLoggedIn = false)
+    }
+
+    fun isLoginPageUrl(url: String): Boolean {
+        val low = url.lowercase()
+        return low.contains("/login") ||
+            low.contains("/sign_in") ||
+            low.contains("/signin") ||
+            low.contains("/auth") ||
+            low.contains("passport.") ||
+            low.contains("accounts.google.com")
     }
 
     fun getExpert(idOrName: String): WebAiExpert? {
@@ -234,13 +249,16 @@ class WebAiExpertEngine(
         }
     }
 
-    fun markLoginCompleted(expertId: String, currentUrl: String = "") {
+    fun markLoginCompleted(expertId: String, currentUrl: String = ""): Boolean {
+        if (currentUrl.isNotBlank() && isLoginPageUrl(currentUrl)) {
+            return false
+        }
         runCatching { CookieManager.getInstance().flush() }
         val updated = _expertsFlow.value.map { e ->
             if (e.id == expertId) {
                 e.copy(
                     isLoggedIn = true,
-                    url = if (currentUrl.startsWith("http") && currentUrl.contains(e.domain, ignoreCase = true)) currentUrl else e.url
+                    url = if (currentUrl.startsWith("http") && currentUrl.contains(e.domain, ignoreCase = true) && !isLoginPageUrl(currentUrl)) currentUrl else e.url
                 )
             } else e
         }
@@ -248,6 +266,22 @@ class WebAiExpertEngine(
         _activeTaskFlow.update { cur ->
             if (cur?.expertId == expertId) cur.copy(needHumanAction = false, status = "已完成登录，可继续协作") else cur
         }
+        return true
+    }
+
+    fun clearExpertLogin(expertId: String) {
+        val target = _expertsFlow.value.firstOrNull { it.id == expertId } ?: return
+        runCatching {
+            val cm = CookieManager.getInstance()
+            listOf(target.url, "https://${target.domain}").forEach { u ->
+                cm.getCookie(u).orEmpty().split(";").forEach { pair ->
+                    val name = pair.substringBefore("=").trim()
+                    if (name.isNotEmpty()) cm.setCookie(u, "$name=; Max-Age=0")
+                }
+            }
+            cm.flush()
+        }
+        persist(_expertsFlow.value.map { if (it.id == expertId) it.copy(isLoggedIn = false) else it })
     }
 
     fun addCustomExpert(
