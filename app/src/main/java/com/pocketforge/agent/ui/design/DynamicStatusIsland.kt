@@ -87,11 +87,12 @@ fun DynamicStatusIsland(
                 color = if (virtualAlert) V5Tokens.Colors.Warning.copy(alpha = 0.6f)
                 else V5Tokens.Colors.CardBorder
             ),
-            modifier = Modifier
-                .widthIn(max = 380.dp)
-                .animateContentSize(animationSpec = V5Motion.standardSpring())
+            modifier = Modifier.widthIn(max = 380.dp)
         ) {
-            AnimatedContent(
+            Box(
+                modifier = Modifier.animateContentSize(animationSpec = V5Motion.standardSpring())
+            ) {
+                AnimatedContent(
                 targetState = expanded,
                 transitionSpec = { fadeIn() togetherWith fadeOut() },
                 label = "islandMorph"
@@ -234,6 +235,7 @@ fun DynamicStatusIsland(
                         }
                     }
                 }
+            }
             }
         }
     }

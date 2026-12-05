@@ -1199,11 +1199,14 @@ private fun MuseLiveStreamingTurn(
             shape = RoundedCornerShape(V5Tokens.Radius.lg),
             border = BorderStroke(1.dp, V5Tokens.Colors.BrandBorder.copy(alpha = 0.45f)),
             shadowElevation = if (V5Tokens.isDark) 0.dp else 1.dp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .animateContentSize(animationSpec = V5Motion.standardSpring())
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .animateContentSize(animationSpec = V5Motion.standardSpring())
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 // LAYER 1: Plain-language Live Summary
                 Row(
                     modifier = Modifier
@@ -2545,9 +2548,7 @@ private fun MuseAskUserDecisionCard(
         radius = V5Tokens.Radius.lg,
         selected = true,
         padding = PaddingValues(16.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .animateContentSize(animationSpec = V5Motion.standardSpring())
+        modifier = Modifier.fillMaxWidth()
     ) {
         // Header Row
         Row(

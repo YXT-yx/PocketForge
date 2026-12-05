@@ -156,11 +156,15 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
                 return super.onTouchEvent(event)
             }
         }.apply {
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            clipChildren = false
+            clipToPadding = false
             setViewTreeLifecycleOwner(this@FloatingCapsuleService)
             setViewTreeSavedStateRegistryOwner(this@FloatingCapsuleService)
         }
 
         val composeView = ComposeView(this).apply {
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
             setViewTreeLifecycleOwner(this@FloatingCapsuleService)
             setViewTreeSavedStateRegistryOwner(this@FloatingCapsuleService)
             setContent {
@@ -339,12 +343,6 @@ private fun DynamicIslandSurface(
     Surface(
         modifier = Modifier
             .width(targetWidth)
-            .animateContentSize(
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioMediumBouncy,
-                    stiffness = Spring.StiffnessMediumLow
-                )
-            )
             .pointerInput(Unit) {
                 detectDragGestures(
                     onDragEnd = { onDragEnd() },
@@ -356,40 +354,51 @@ private fun DynamicIslandSurface(
             },
         shape = RoundedCornerShape(targetCorner),
         color = if (expanded) Color(0xF70A0C12) else Color(0xFF000000),
-        border = BorderStroke(if (needsAttention) 1.1.dp else 0.7.dp, borderColor),
-        shadowElevation = if (expanded) 20.dp else 10.dp
+        border = BorderStroke(if (needsAttention) 1.1.dp else 0.75.dp, borderColor),
+        shadowElevation = 0.dp
     ) {
-        AnimatedContent(
-            targetState = expanded,
-            transitionSpec = {
-                fadeIn(tween(180)) togetherWith fadeOut(tween(120))
-            },
-            label = "islandModeSwitch"
-        ) { isExpanded ->
-            if (!isExpanded) {
-                CompactIslandPill(
-                    state = state,
-                    isBusy = isBusy,
-                    needsAttention = needsAttention,
-                    accentColor = accentColor,
-                    cutoutGapDp = cutoutGapDp,
-                    onClick = onToggleExpand
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .animateContentSize(
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMediumLow
+                    )
                 )
-            } else {
-                ExpandedIslandCard(
-                    state = state,
-                    vdState = vdState,
-                    isBusy = isBusy,
-                    needsAttention = needsAttention,
-                    accentColor = accentColor,
-                    onCollapse = onCollapse,
-                    onOpenApp = onOpenApp,
-                    onApproveOnce = onApproveOnce,
-                    onApproveSession = onApproveSession,
-                    onDeny = onDeny,
-                    onStopTask = onStopTask,
-                    onCloseIsland = onCloseIsland
-                )
+        ) {
+            AnimatedContent(
+                targetState = expanded,
+                transitionSpec = {
+                    fadeIn(tween(180)) togetherWith fadeOut(tween(120))
+                },
+                label = "islandModeSwitch"
+            ) { isExpanded ->
+                if (!isExpanded) {
+                    CompactIslandPill(
+                        state = state,
+                        isBusy = isBusy,
+                        needsAttention = needsAttention,
+                        accentColor = accentColor,
+                        cutoutGapDp = cutoutGapDp,
+                        onClick = onToggleExpand
+                    )
+                } else {
+                    ExpandedIslandCard(
+                        state = state,
+                        vdState = vdState,
+                        isBusy = isBusy,
+                        needsAttention = needsAttention,
+                        accentColor = accentColor,
+                        onCollapse = onCollapse,
+                        onOpenApp = onOpenApp,
+                        onApproveOnce = onApproveOnce,
+                        onApproveSession = onApproveSession,
+                        onDeny = onDeny,
+                        onStopTask = onStopTask,
+                        onCloseIsland = onCloseIsland
+                    )
+                }
             }
         }
     }
@@ -818,9 +827,10 @@ private fun IslandActionButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector? = null
 ) {
     Surface(
+        onClick = onClick,
         color = bg,
         shape = RoundedCornerShape(999.dp),
-        modifier = modifier.clickable(onClick = onClick)
+        modifier = modifier
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
