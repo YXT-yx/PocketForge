@@ -418,7 +418,13 @@ class WebAiExpertEngine(
         onProgress("正在连接 ${expert.name} (${expert.domain})...")
         persist(_expertsFlow.value.map { if (it.id == expert.id) it.copy(lastUsedAtMs = System.currentTimeMillis()) else it })
 
-        val webOutcome = runWebViewDispatch(expert, prompt, clampedWait, onProgress, ::emitStage)
+        val webOutcome = try {
+            runWebViewDispatch(expert, prompt, clampedWait, onProgress, ::emitStage)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            _activeTaskFlow.value = null
+            _activeWebViewFlow.value = null
+            throw ce
+        }
         if (webOutcome.needHumanAction) {
             emitStage(
                 stage = "NEED_HUMAN",

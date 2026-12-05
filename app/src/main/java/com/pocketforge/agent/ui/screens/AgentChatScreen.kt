@@ -1552,28 +1552,26 @@ private fun MuseWebExpertLiveCard(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                             )
                         }
-                        if (!task.isRunning) {
-                            Text(
-                                "关闭",
-                                fontSize = 10.sp,
-                                color = V5Tokens.Colors.TextSecondary,
-                                modifier = Modifier
-                                    .padding(start = 2.dp)
-                                    .v5Pressable(onClick = onDismiss)
-                            )
-                        }
+                        Text(
+                            "关闭",
+                            fontSize = 10.sp,
+                            color = V5Tokens.Colors.TextSecondary,
+                            modifier = Modifier
+                                .padding(start = 2.dp)
+                                .v5Pressable(onClick = onDismiss)
+                        )
                     }
                 }
 
-                // Right: sleek 168x86dp live PiP WebView when collapsed (keeps window attached + real isTrusted input!)
+                // Right: sleek 192x96dp proportional live PiP WebView when collapsed (keeps window attached + real isTrusted input!)
                 if (liveWebView != null && !expanded) {
                     Surface(
                         color = V5Tokens.Colors.Bg,
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(0.6.dp, V5Tokens.Colors.CardBorder),
                         modifier = Modifier
-                            .width(168.dp)
-                            .height(86.dp)
+                            .width(192.dp)
+                            .height(96.dp)
                     ) {
                         androidx.compose.runtime.key(liveWebView) {
                             androidx.compose.ui.viewinterop.AndroidView(
@@ -1583,8 +1581,10 @@ private fun MuseWebExpertLiveCard(
                                         android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                                         android.view.ViewGroup.LayoutParams.MATCH_PARENT
                                     )
+                                    liveWebView.setInitialScale(28)
                                     liveWebView
                                 },
+                                update = { wv -> wv.setInitialScale(28) },
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -1592,7 +1592,7 @@ private fun MuseWebExpertLiveCard(
                 }
             }
 
-            // Expanded live WebView preview (user-triggered, 210dp)
+            // Expanded live WebView preview (user-triggered, 230dp with 55% proportional overview zoom)
             if (liveWebView != null && expanded) {
                 Surface(
                     color = V5Tokens.Colors.Bg,
@@ -1600,7 +1600,7 @@ private fun MuseWebExpertLiveCard(
                     border = BorderStroke(0.8.dp, V5Tokens.Colors.Brand.copy(alpha = 0.4f)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(210.dp)
+                        .height(230.dp)
                 ) {
                     androidx.compose.runtime.key(liveWebView) {
                         androidx.compose.ui.viewinterop.AndroidView(
@@ -1610,8 +1610,10 @@ private fun MuseWebExpertLiveCard(
                                     android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                                     android.view.ViewGroup.LayoutParams.MATCH_PARENT
                                 )
+                                liveWebView.setInitialScale(55)
                                 liveWebView
                             },
+                            update = { wv -> wv.setInitialScale(55) },
                             modifier = Modifier.fillMaxSize()
                         )
                     }

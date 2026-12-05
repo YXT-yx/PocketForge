@@ -2106,6 +2106,7 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
 
     fun emergencyStop(context: Context) {
         container.agentLoop.emergencyStop()
+        container.webExpertEngine.dismissActiveTask()
         // If another Space/session is still running in the background, keep the
         // foreground service alive so Android does not kill its runtime.
         if (!container.agentLoop.hasRunningJobs()) {
