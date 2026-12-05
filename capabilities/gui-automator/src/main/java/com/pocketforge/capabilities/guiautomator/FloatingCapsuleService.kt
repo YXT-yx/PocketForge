@@ -71,6 +71,7 @@ import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
@@ -618,11 +619,13 @@ private fun FocusIslandOverlay(
             )
         }
     } else {
-        // Full-width top transparent animation canvas: pill glides & blooms directly from
-        // (pillAnchorXPx, pillAnchorYPx) in the status bar into the centered frosted-glass Focus Card!
+        // Explicit finite canvas dimensions (screenWidthDp x 340.dp) guarantee bounded Constraints
+        // even on frame 0 while WindowManager.updateViewLayout transitions from WRAP_CONTENT!
+        val screenWidthDp = LocalConfiguration.current.screenWidthDp.dp
         Box(
             modifier = Modifier
-                .fillMaxSize()
+                .width(screenWidthDp)
+                .height(340.dp)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -634,17 +637,26 @@ private fun FocusIslandOverlay(
             val cornerRadius = lerp(11.dp, 28.dp, clampedP)
 
             SubcomposeLayout(modifier = Modifier.fillMaxSize()) { constraints ->
-                val pillHPx = 22.dp.roundToPx()
+                val safeMaxW = if (constraints.hasBoundedWidth) constraints.maxWidth.coerceAtLeast(1) else screenWidthDp.roundToPx()
+                val safeMaxH = if (constraints.hasBoundedHeight) constraints.maxHeight.coerceAtLeast(1) else 340.dp.roundToPx()
+                val pillHPx = 22.dp.roundToPx().coerceAtMost(safeMaxH)
                 val pillMeasured = subcompose("pill_measure") {
                     StatusBarCompactPillContent(
                         label = pillLabel,
                         accentColor = accentColor,
                         needsAttention = needsAttention
                     )
-                }.firstOrNull()?.measure(Constraints(minHeight = pillHPx, maxHeight = pillHPx))
-                val pillWPx = (pillMeasured?.width ?: 96.dp.roundToPx()).coerceIn(72.dp.roundToPx(), 150.dp.roundToPx())
+                }.firstOrNull()?.measure(Constraints(minHeight = 0, maxHeight = pillHPx))
+                val minPillW = 72.dp.roundToPx().coerceAtMost(safeMaxW)
+                val maxPillW = 150.dp.roundToPx().coerceAtLeast(minPillW).coerceAtMost(safeMaxW)
+                val pillWPx = (pillMeasured?.width ?: 96.dp.roundToPx()).coerceIn(minPillW, maxPillW)
 
-                val cardMaxW = (constraints.maxWidth - 28.dp.roundToPx()).coerceAtMost(360.dp.roundToPx()).coerceAtLeast(280.dp.roundToPx())
+                // Wait cleanly if WindowManager hasn't delivered the expanded MATCH_PARENT frame yet
+                val marginPx = 28.dp.roundToPx()
+                val cardMaxW = (safeMaxW - marginPx)
+                    .coerceAtMost(360.dp.roundToPx())
+                    .coerceAtLeast(pillWPx)
+                    .coerceAtMost(safeMaxW)
                 val cardMeasured = subcompose("card_measure") {
                     FrostedFocusCardContent(
                         state = state,
@@ -661,17 +673,19 @@ private fun FocusIslandOverlay(
                         onCloseIsland = onCloseIsland
                     )
                 }.firstOrNull()?.measure(Constraints.fixedWidth(cardMaxW))
-                val cardHPx = (cardMeasured?.height ?: 176.dp.roundToPx()).coerceAtLeast(120.dp.roundToPx())
+                val cardHPx = (cardMeasured?.height ?: 176.dp.roundToPx())
+                    .coerceAtLeast(pillHPx)
+                    .coerceAtMost(safeMaxH)
 
-                val targetCardX = ((constraints.maxWidth - cardMaxW) / 2).coerceAtLeast(0)
-                val targetCardY = statusBarHeightPx + 10.dp.roundToPx()
+                val targetCardX = ((safeMaxW - cardMaxW) / 2).coerceAtLeast(0)
+                val targetCardY = (statusBarHeightPx + 10.dp.roundToPx()).coerceAtMost((safeMaxH - cardHPx).coerceAtLeast(0))
 
-                val curWPx = (pillWPx + (cardMaxW - pillWPx) * p).roundToInt().coerceIn(pillWPx, constraints.maxWidth)
-                val curHPx = (pillHPx + (cardHPx - pillHPx) * p).roundToInt().coerceIn(pillHPx, constraints.maxHeight)
+                val curWPx = (pillWPx + (cardMaxW - pillWPx) * p).roundToInt().coerceIn(pillWPx, safeMaxW)
+                val curHPx = (pillHPx + (cardHPx - pillHPx) * p).roundToInt().coerceIn(pillHPx, safeMaxH)
                 val curX = (pillAnchorXPx + (targetCardX - pillAnchorXPx) * p).roundToInt()
-                    .coerceIn(0, (constraints.maxWidth - curWPx).coerceAtLeast(0))
+                    .coerceIn(0, (safeMaxW - curWPx).coerceAtLeast(0))
                 val curY = (pillAnchorYPx + (targetCardY - pillAnchorYPx) * p).roundToInt()
-                    .coerceIn(0, (constraints.maxHeight - curHPx).coerceAtLeast(0))
+                    .coerceIn(0, (safeMaxH - curHPx).coerceAtLeast(0))
 
                 // Smoothly blend pill coral -> frosted icy-glass card surface
                 val glassTop = lerpColor(pillBgColor, Color(0xE8DDEEF9), clampedP)
@@ -749,7 +763,7 @@ private fun FocusIslandOverlay(
                     }
                 }.first().measure(Constraints.fixed(curWPx, curHPx))
 
-                layout(constraints.maxWidth, constraints.maxHeight) {
+                layout(safeMaxW, safeMaxH) {
                     morphPlaceable.placeRelative(x = curX, y = curY)
                 }
             }
