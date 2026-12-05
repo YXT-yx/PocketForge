@@ -515,7 +515,7 @@ class WebAiExpertEngine(
         onProgress: (String) -> Unit,
         emitStage: (stage: String, status: String, preview: String, streams: Int, chars: Int, media: Int, running: Boolean, needHuman: Boolean) -> Unit
     ): WebExpertDispatchResult {
-        val totalTimeoutMs = (waitSeconds + 20) * 1000L
+        val totalTimeoutMs = (waitSeconds + 38) * 1000L
         return withTimeoutOrNull(totalTimeoutMs) {
             val mainHandler = Handler(Looper.getMainLooper())
             val completion = CompletableDeferred<WebExpertDispatchResult>()
@@ -689,20 +689,24 @@ class WebAiExpertEngine(
             }
 
             try {
-                // 1. Load target URL and wait for React/Vue SPA hydration (up to 5s until input mounts)
-                val loadedUrl = loadPageSuspend(holder, expert.url, 14_000L)
-                emitStage("VERIFYING", "正在等待 ${expert.name} 页面渲染并校验登录态...", "", 0, 0, 0, true, false)
+                // 1. Load target URL and wait patiently for React/Vue SPA hydration (up to 20s until input mounts!)
+                val loadedUrl = loadPageSuspend(holder, expert.url, 18_000L)
+                emitStage("VERIFYING", "正在等待 ${expert.name} 页面渲染与输入框加载...", "", 0, 0, 0, true, false)
                 var probe: JsonObject? = null
                 var pageUrl = loadedUrl
                 var pageText = ""
                 var hasInput = false
-                for (hydrateTry in 1..6) {
+                for (hydrateTry in 1..25) {
                     delay(800L)
                     probe = evalJson(holder, JS_PROBE_PAGE)
                     pageUrl = probe?.get("url")?.jsonPrimitive?.content.orEmpty().ifBlank { loadedUrl }
                     pageText = probe?.get("text")?.jsonPrimitive?.content.orEmpty()
                     hasInput = probe?.get("hasInput")?.jsonPrimitive?.content == "true"
                     if (hasInput || isLoginPageUrl(pageUrl)) break
+                    if (hydrateTry % 3 == 0) {
+                        val waited = (hydrateTry * 800) / 1000
+                        emitStage("VERIFYING", "网页正在加载渲染中 (${waited}s)，等待输入框出现...", "", 0, 0, 0, true, false)
+                    }
                 }
 
                 val botGate = detectAntiBotOrLoginGate(pageUrl, pageText, hasInput)

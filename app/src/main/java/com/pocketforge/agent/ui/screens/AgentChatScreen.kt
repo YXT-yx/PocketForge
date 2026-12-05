@@ -484,27 +484,28 @@ fun AgentChatScreen(
                     }
                 }
             }
-        }
 
-        // Docked outside LazyColumn to prevent Compose removeViewInLayout focus crash when WebView detaches!
-        activeWebExpertTask?.let { expertTask ->
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-            ) {
-                MuseWebExpertLiveCard(
-                    task = expertTask,
-                    liveWebView = activeWebExpertWebView,
-                    onOpenFullscreen = { vm.openFullscreenSub(FullscreenSubScreen.WEB_EXPERTS) },
-                    onCopyPrompt = {
-                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                        cm.setPrimaryClip(android.content.ClipData.newPlainText("Prompt", expertTask.prompt))
-                        vm.showToastMessage("已复制派发 Prompt")
-                    },
-                    onDismiss = { vm.dismissActiveWebExpertTask() }
-                )
+            // Docked inside Column (below chat thread, above composer) — zero overlap with top bar, zero LazyColumn focus crash!
+            activeWebExpertTask?.let { expertTask ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                ) {
+                    MuseWebExpertLiveCard(
+                        task = expertTask,
+                        liveWebView = activeWebExpertWebView,
+                        onOpenFullscreen = { vm.openFullscreenSub(FullscreenSubScreen.WEB_EXPERTS) },
+                        onCopyPrompt = {
+                            val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText("Prompt", expertTask.prompt))
+                            vm.showToastMessage("已复制派发 Prompt")
+                        },
+                        onDismiss = { vm.dismissActiveWebExpertTask() }
+                    )
+                }
             }
+            Spacer(Modifier.height(78.dp))
         }
 
         // Floating Tactile Messaging Composer (Zero bottom bar obstruction!)
