@@ -210,6 +210,12 @@ class AppContainer(context: Context) {
         }
         FloatingCapsuleService.boundLoop = agentLoop
         FloatingCapsuleService.boundPhantomEngine = phantomVirtualEngine
+        FloatingCapsuleService.onOpenHostApp = {
+            val intent = android.content.Intent(appContext, MainActivity::class.java).apply {
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            appContext.startActivity(intent)
+        }
     }
 }
 
