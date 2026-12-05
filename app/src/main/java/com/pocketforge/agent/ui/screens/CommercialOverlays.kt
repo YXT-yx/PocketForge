@@ -457,6 +457,20 @@ fun V5SessionDrawerSheet(
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    DrawerUtilityChip(
+                        label = "AI 专家工坊 · 浏览器",
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            onCloseDrawer()
+                            vm.openModal(CommercialModalType.LIVE_BROWSER)
+                        }
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Surface(
