@@ -510,7 +510,7 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
                 LoopPhase.REFLECTING -> "反思中"
                 LoopPhase.COMPACTING -> "整理中"
                 LoopPhase.COMPLETED -> "已完成"
-                else -> "Muse"
+                else -> "Loom"
             }
             val shortChip = when {
                 pendingApproval != null -> "待确认"
@@ -522,10 +522,10 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
             val titleText = when {
                 pendingApproval != null -> "待确认 · ${pendingApproval.toolName}"
                 pendingAsk != null -> "待决策 · ${pendingAsk.title}"
-                isBusy && total > 0 -> "Muse · ${state.phase.label} ($done/$total)"
-                isBusy -> "Muse · ${state.phase.label}"
-                state.phase == LoopPhase.COMPLETED -> "Muse · 任务已完成"
-                else -> "PocketForge · Muse"
+                isBusy && total > 0 -> "Loom · ${state.phase.label} ($done/$total)"
+                isBusy -> "Loom · ${state.phase.label}"
+                state.phase == LoopPhase.COMPLETED -> "Loom · 任务已完成"
+                else -> "Loom · 智能待命"
             }
 
             val subtitleText = when {
