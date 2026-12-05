@@ -685,13 +685,13 @@ class WebAiExpertEngine(
                 if (res != null) {
                     res
                 } else {
-                    // Timeout reached: return whatever real-time content we already captured!
+                    // Timeout reached: ONLY mark success if page genuinely grew after submit!
                     val diffText = if (latestText.length > baselineLen) {
-                        latestText.substring((baselineLen - 120).coerceAtLeast(0)).trim()
+                        latestText.substring(baselineLen).trim()
                     } else {
-                        latestText.trim()
+                        ""
                     }
-                    if (diffText.length > 20 || latestMedia.isNotEmpty()) {
+                    if ((sawGrowth && diffText.length > 20) || latestMedia.isNotEmpty()) {
                         WebExpertDispatchResult(
                             success = true,
                             expertId = expert.id,
@@ -705,7 +705,7 @@ class WebAiExpertEngine(
                             expertId = expert.id,
                             expertName = expert.name,
                             needHumanAction = true,
-                            humanActionReason = "等待 ${expert.name} 响应超过 ${waitSeconds}s（视频/音乐生成通常需要 1~3 分钟），可点击「全屏查看/接管」查看实时进度。"
+                            humanActionReason = "未能收到 ${expert.name} 的新回复（可能发送按钮未触发或仍在排队生成）。请点击「立即全屏接管」查看页面状态或直接粘贴发送。"
                         )
                     }
                 }
@@ -836,24 +836,54 @@ class WebAiExpertEngine(
                   el.dispatchEvent(new InputEvent('input', { bubbles: true, data: promptText }));
                 }
                 setTimeout(function() {
+                  function fireClick(node) {
+                    try {
+                      node.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+                      node.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+                      node.click();
+                    } catch (e) {}
+                  }
                   var btns = Array.prototype.slice.call(document.querySelectorAll('button, [role="button"]'));
                   var clicked = false;
+                  // 1. Labeled send/generate button
                   for (var i = 0; i < btns.length; i++) {
                     var b = btns[i];
                     var label = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '')).toLowerCase();
                     if (/发送|生成|创作|立即生成|send|submit|generate|create|ask/.test(label) && !b.disabled && b.getAttribute('aria-disabled') !== 'true') {
                       var r = b.getBoundingClientRect();
-                      if (r.width > 14 && r.height > 14) { b.click(); clicked = true; break; }
+                      if (r.width > 14 && r.height > 14) { fireClick(b); clicked = true; break; }
                     }
                   }
+                  // 2. Rightmost SVG icon button inside the composer container (DeepSeek / Kimi / Doubao blue arrow!)
                   if (!clicked) {
-                    // React chat apps (e.g. DeepSeek, Kimi, Doubao) submit on Enter keydown inside textarea
+                    var box = el.parentElement;
+                    for (var depth = 0; depth < 5 && box && !clicked; depth++) {
+                      var localBtns = Array.prototype.slice.call(box.querySelectorAll('button, [role="button"]')).filter(function(b) {
+                        if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+                        var txt = (b.innerText || '').trim().toLowerCase();
+                        if (/深度思考|智能搜索|联网|搜索|附件|上传|deepthink|search|upload|attach|reason/.test(txt)) return false;
+                        var r = b.getBoundingClientRect();
+                        return r.width >= 20 && r.height >= 20 && (b.querySelector('svg') || txt === '');
+                      });
+                      if (localBtns.length > 0) {
+                        localBtns.sort(function(a, b) {
+                          return b.getBoundingClientRect().right - a.getBoundingClientRect().right;
+                        });
+                        fireClick(localBtns[0]);
+                        clicked = true;
+                        break;
+                      }
+                      box = box.parentElement;
+                    }
+                  }
+                  // 3. Fallback Enter keydown
+                  if (!clicked) {
                     var evInit = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
                     el.dispatchEvent(new KeyboardEvent('keydown', evInit));
                     el.dispatchEvent(new KeyboardEvent('keypress', evInit));
                     el.dispatchEvent(new KeyboardEvent('keyup', evInit));
                   }
-                }, 400);
+                }, 450);
                 return JSON.stringify({ submitted: true });
               } catch (e) {
                 return JSON.stringify({ submitted: false, err: String(e) });

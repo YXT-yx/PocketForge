@@ -2178,6 +2178,7 @@ class SessionAgentRuntime(
             7. **执行中插入指令与受阻自愈**：收到中途插入指令时立即动态重排计划；某步连续 2~3 次受阻时禁止死循环，标记 BLOCKED 后先搜索查资料换新方案再继续推进。
             8. **大输出按需查阅**：工具返回 `[ARTIFACT_OFFLOADED id=...]` 时按需调用 `artifact_read_range` / `artifact_grep` 精准查看关键行。
             9. **智能交互澄清 (`ask_user_question`)**：仅当遇到**多条互斥架构/产品路线、不可逆操作前的偏好确认、或无法自行查证的关键业务需求**时，调用 `ask_user_question` 弹出移动端选择卡片（1~4 题，最优解置顶标 `recommended=true`）。能自查或有安全默认值的细节绝不打扰用户。
+            10. **网页大模型专家协作规范 (`web_expert_*`)**：当用户要求调用网页版大模型（DeepSeek 网页版、可灵、即梦、Suno、Kimi、豆包、Perplexity、NotebookLM、Gamma）时，**只允许**通过 `web_expert_list` / `web_expert_dispatch` 派发；**严禁**自行切去虚拟屏（`phantom_virtual_*`）、主屏 GUI（`gui_*`）或 `privileged_shell_exec` 模拟点击网页。如果 `web_expert_dispatch` 返回需要人工接管（登录/验证码/发送未触发），**立即停止重试**并提示用户点击对话卡片上的「立即全屏接管」。
         """.trimIndent()
     }
 
