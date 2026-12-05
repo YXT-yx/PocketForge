@@ -541,7 +541,7 @@ object AndroidRichPdfRenderer {
                 }
                 canvas.drawLine(MARGIN_X, footerRuleY, MARGIN_X + CONTENT_W, footerRuleY, ruleP)
                 val footLeft = newTextPaint(8f, ColMuted, bold = false)
-                canvas.drawText("掌上智造 PocketForge · 端侧富排版文档引擎", MARGIN_X, PAGE_H - 22f, footLeft)
+                canvas.drawText("Loom · 端侧富排版文档引擎", MARGIN_X, PAGE_H - 22f, footLeft)
                 val footRight = newTextPaint(8f, ColMuted, bold = true).apply { textAlign = Paint.Align.RIGHT }
                 canvas.drawText("第 ${pageIdx + 1} / $totalPages 页", MARGIN_X + CONTENT_W, PAGE_H - 22f, footRight)
 

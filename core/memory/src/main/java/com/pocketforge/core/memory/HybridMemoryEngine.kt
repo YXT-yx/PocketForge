@@ -359,8 +359,37 @@ class HybridMemoryEngine(
     }
 
     suspend fun initializeSeedData() = withContext(Dispatchers.IO) {
+        migrateLegacyBrandMemory(writableDatabase)
         seedBuiltInProceduralSkills()
         refreshStats()
+    }
+
+    /**
+     * Automatically migrates legacy "PocketForge / 掌上智造" L0 persona memory blocks
+     * in existing installations to the new "Loom" brand identity on startup.
+     */
+    private fun migrateLegacyBrandMemory(db: SQLiteDatabase) {
+        val now = System.currentTimeMillis()
+        val newPersona = "Loom：纯 Android 原生全能工程与生产力智能体，擅长端侧无容器 APK 编译自愈、跨应用视觉操控、深度研究文档生成、硬件加速音视频剪辑与 GitHub 协同。"
+        runCatching {
+            db.execSQL(
+                """
+                UPDATE core_memory_blocks
+                SET content = ?, updated_at = ?
+                WHERE block_key = 'persona' AND (content LIKE '%PocketForge%' OR content LIKE '%掌上智造%')
+                """.trimIndent(),
+                arrayOf(newPersona, now)
+            )
+            db.execSQL(
+                """
+                UPDATE core_memory_blocks
+                SET content = REPLACE(REPLACE(content, 'PocketForge（掌上智造）', 'Loom'), '掌上智造 PocketForge', 'Loom'),
+                    updated_at = ?
+                WHERE content LIKE '%PocketForge%' OR content LIKE '%掌上智造%'
+                """.trimIndent(),
+                arrayOf(now)
+            )
+        }
     }
 
     // -------------------- L0: Core Pinned Memory --------------------

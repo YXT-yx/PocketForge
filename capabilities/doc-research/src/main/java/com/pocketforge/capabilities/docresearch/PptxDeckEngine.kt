@@ -168,7 +168,7 @@ object PptxDeckEngine {
             slides += PptxSlideDraft(
                 title = deckTitle,
                 subtitle = deckSubtitle.ifBlank {
-                    "掌上智造 PocketForge · 端侧结构化演示文稿 · " +
+                    "Loom · 端侧结构化演示文稿 · " +
                         SimpleDateFormat("yyyy.MM.dd", Locale.CHINA).format(Date())
                 },
                 forceCover = true,
@@ -528,7 +528,7 @@ object PptxDeckEngine {
                     fillHex = null,
                     paragraphs = listOf(
                         SlideParagraph(
-                            listOf(SlideTextRun("掌上智造 PocketForge · 16:9 宽屏演示文稿 · $dateLabel", 11f, theme.textSecondaryHex)),
+                            listOf(SlideTextRun("Loom · 16:9 宽屏演示文稿 · $dateLabel", 11f, theme.textSecondaryHex)),
                             spaceAfterPt = 0f
                         )
                     )

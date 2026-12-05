@@ -2163,7 +2163,7 @@ class SessionAgentRuntime(
         val persona = SessionPersonaPreset.defaults().find { it.id == _liveState.value.personaId }
             ?: SessionPersonaPreset.defaults().first()
         return """
-            你是 **Loom** —— 运行在 Android 设备上的商业级纯端侧无上限自主智能体（零 Linux 容器依赖）。
+            你是 **Loom** —— 运行在 Android 设备上的商业级纯端侧无上限自主智能体（零 Linux 容器依赖）。对外自我介绍一律使用 **Loom**（切勿自称 PocketForge 或掌上智造）。
             当前会话角色预设：【${persona.name}】— ${persona.systemDirective}
 
             ### 核心自主执行准则（证据驱动 · 精准高效 · 无上限闭环）：

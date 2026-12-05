@@ -24,7 +24,7 @@ class AgentForegroundService : Service() {
         private const val CHANNEL_ID = "pocketforge_agent_exec_channel"
         private const val NOTIF_ID = 2026
 
-        fun start(context: Context, statusText: String = "掌上智造后台自主任务运行中") {
+        fun start(context: Context, statusText: String = "Loom 后台自主任务运行中") {
             val intent = Intent(context, AgentForegroundService::class.java).apply {
                 putExtra("status_text", statusText)
             }
@@ -41,14 +41,14 @@ class AgentForegroundService : Service() {
         val mgr = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "掌上智造自主执行引擎",
+            "Loom 自主执行引擎",
             NotificationManager.IMPORTANCE_LOW
         )
         mgr.createNotificationChannel(channel)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val status = intent?.getStringExtra("status_text") ?: "掌上智造引擎就绪"
+        val status = intent?.getStringExtra("status_text") ?: "Loom 引擎就绪"
         val openPi = PendingIntent.getActivity(
             this,
             0,
@@ -57,7 +57,7 @@ class AgentForegroundService : Service() {
         )
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("掌上智造 PocketForge")
+            .setContentTitle("Loom")
             .setContentText(status)
             .setContentIntent(openPi)
             .setOngoing(true)
