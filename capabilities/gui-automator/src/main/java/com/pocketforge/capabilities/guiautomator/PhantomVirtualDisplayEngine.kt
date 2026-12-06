@@ -1045,6 +1045,54 @@ class PhantomVirtualDisplayEngine(
     }
 
     /**
+     * Seamlessly hands off the current off-screen VirtualDisplay app to the user's physical main screen (Display 0)
+     * when human intervention is required (payment, password, captcha, login, high-risk confirmation).
+     * Once the user completes the action and confirms, calling `launchPackageInVirtualDisplay(pkg)` moves
+     * the task right back into the background off-screen display.
+     */
+    suspend fun handoffToMainScreenForUser(
+        reason: String,
+        bringTargetAppToMainScreen: Boolean = true
+    ): String {
+        val pkg = _stateFlow.value.targetPackage.trim()
+        val label = _stateFlow.value.targetAppTitle.ifBlank { pkg.ifBlank { "目标应用" } }
+        val note = "等待您接管：$reason"
+        _stateFlow.update {
+            it.copy(
+                passwordPrivacyIntercepted = true,
+                stepSubtitle = note,
+                actionHistory = (it.actionHistory + "主屏接管：$reason").takeLast(20)
+            )
+        }
+
+        var broughtToMain = false
+        if (bringTargetAppToMainScreen && pkg.isNotBlank()) {
+            val launchIntent = appContext.packageManager.getLaunchIntentForPackage(pkg)
+            val comp = launchIntent?.component?.flattenToShortString()
+            if (comp != null && ShizukuPrivilegeBridge.isAvailableAndGranted()) {
+                val (code, _) = ShizukuPrivilegeBridge.executePrivilegedShell(
+                    "am start --display 0 -n $comp"
+                )
+                broughtToMain = (code == 0)
+            }
+            if (!broughtToMain && launchIntent != null) {
+                runCatching {
+                    launchIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                    appContext.startActivity(launchIntent)
+                    broughtToMain = true
+                }
+            }
+        }
+
+        val status = if (broughtToMain) {
+            "已暂停后台虚拟副屏操作，并将「$label」拉到您的主屏幕等待您亲自处理（原因：$reason）。"
+        } else {
+            "已暂停后台虚拟副屏操作，等待您亲自处理（原因：$reason）。"
+        }
+        return "$status\n请立即调用 `ask_user_question` 弹出接管交互卡片（选项：「我已操作完成，切回后台继续」/「取消本次任务」），待用户确认后再调用 `phantom_virtual_launch_app(\"$pkg\")` 切回后台虚拟副屏继续静默执行。"
+    }
+
+    /**
      * Extracts real Set-of-Mark (`[#1]..[#N]`) interactive elements from an external Activity
      * running on `displayId` via Android 11+ `AccessibilityService.getWindowsOnAllDisplays()`,
      * WITHOUT overwriting `ImageReader`'s live SurfaceFlinger hardware frame!

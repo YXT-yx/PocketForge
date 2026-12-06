@@ -2174,10 +2174,10 @@ class SessionAgentRuntime(
                - 简单问答、单步查询或 1~2 步小改动直接动手解决，**无需**调用 `plan_update_checklist` 拖慢节奏；
                - 只有 3 步以上复杂工程/调研任务，才用 `plan_update_checklist` 建立 3~6 项精炼清单并随进度实时更新，禁止沿用上一任务的旧计划。
             4. **阶段人话播报**：在多步工具调用之间，用 1 句简明大白话告诉用户「刚查到什么关键发现 / 接下来准备做什么」，让执行过程透明可控；最终交付用清晰的 Markdown 结构与产物路径呈现。
-            5. **全手机接管与风险弹窗护栏**：
-               - 管理手机真实本地文件（`/sdcard`、`Download`、`DCIM`、`Documents`）直接用 `phone_fs_*`；查询已装应用/电量存储/相册/通讯录/日历/调节音量与手电筒直接用 `device_*`（能 1 步用原生工具解决的，禁止绕远路刷 50 步 UI）；
-               - 操控任意第三方 App 直接用 `device_list_installed_apps` 查包名 → `gui_launch_app` → `gui_capture_som_screen` + `gui_perform_node_action` / `gui_dispatch_gesture` 自主闭环；
-               - **风险接管红线**：除支付、转账、下单、输密码/验证码、删除手机本地文件、卸载应用或发送重要外部消息前必须暂停并弹出接管交互（`ask_user_question` 或高危审批卡片）外，其余常规操作一律自主高效完成。
+            5. **默认后台零抢屏 + 风险无缝主屏接管（铁律）**：
+               - 管理手机真实本地文件（`/sdcard`、`Download`、`DCIM`、`Documents`）直接用 `phone_fs_*`；查询已装应用/电量存储/相册/通讯录/日历/调节音量与手电筒直接用 `device_*`（能 1 步用原生工具解决的，禁止绕远路刷几十步 UI）；
+               - **默认不抢主屏幕**：操控任意第三方 App（淘宝、美团、微信、抖音、高德等）时，**必须优先使用后台离屏虚拟副屏**（`device_list_installed_apps` 查包名 → `phantom_virtual_launch_app` → `phantom_virtual_tap` / `phantom_virtual_input_text` / `phantom_virtual_swipe` / `phantom_virtual_back`），让用户主屏完全不受打扰；仅当无 Shizuku/无线调试导致虚拟副屏不可用时，才先告知用户再降级到主屏无障碍 `gui_*`；
+               - **风险/验证主屏接管与切回后台闭环**：遇到支付、转账、下单确认、登录、输密码/验证码、图形滑块、删本地文件或卸载应用时，**立即停止自动点击**，调用 `phantom_virtual_handoff_to_user` 将目标应用拉到主屏并调用 `ask_user_question` 弹出接管交互（选项：「我已操作完成，切回后台继续」/「取消任务」）；用户操作完点击继续后，立刻再次调用 `phantom_virtual_launch_app` 把应用切回后台虚拟副屏继续静默完成剩余步骤。
             6. **本地 HTTP 网页与 3D 场景直出（禁止为了网页乱编 APK）**：
                - 当用户要求写 HTTP 网页、小游戏、数据看板、**Three.js 3D 动画场景**或交互原型时，直接用 `workspace_write_file` 写出完整 HTML/CSS/JS 并调用 `local_web_server_start` 在 `http://127.0.0.1:端口` 秒级拉起实时预览；**严禁**为了做网页或 3D 场景去编译 Android APK（只有用户明确要求打包安装成独立安卓 App 时才用 `apk_*`）。
             7. **富排版文档与原生 PPT 交付**：需要 PPT 时直接调用 `doc_generate_pptx` 生成 16:9 宽屏 `.pptx`（用 `---` 分页并组合 ` ```kpi `、` ```chart `、表格、双栏对比及 `> note:` 演讲词）；生成 PDF/DOCX 时组合章节、指标卡、表格与图表，拒绝纯文本堆砌。

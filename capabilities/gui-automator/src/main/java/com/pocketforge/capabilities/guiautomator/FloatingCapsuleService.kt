@@ -491,12 +491,14 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
             )
             val pendingApproval = state.pendingApproval
             val pendingAsk = state.pendingAskUser
+            val vdTakeover = boundPhantomEngine?.stateFlow?.value?.passwordPrivacyIntercepted == true
+            val vdTakeoverNote = boundPhantomEngine?.stateFlow?.value?.stepSubtitle.orEmpty()
             val done = state.planSteps.count { it.status == PlanStepStatus.DONE }
             val total = state.planSteps.size
             val activeStep = state.planSteps.firstOrNull { it.status == PlanStepStatus.IN_PROGRESS }
 
             val accentColorInt = when {
-                pendingApproval != null || pendingAsk != null -> 0xFFF59E0B.toInt()
+                pendingApproval != null || pendingAsk != null || vdTakeover -> 0xFFF59E0B.toInt()
                 state.phase == LoopPhase.COMPLETED -> 0xFF10B981.toInt()
                 else -> 0xFFFF6B35.toInt()
             }
@@ -513,6 +515,7 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
                 else -> "Loom"
             }
             val shortChip = when {
+                vdTakeover -> "待接管"
                 pendingApproval != null -> "待确认"
                 pendingAsk != null -> "待决策"
                 isBusy && total > 0 -> "执行$done/$total"
@@ -520,6 +523,7 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
             }
 
             val titleText = when {
+                vdTakeover -> "Loom · 请您主屏接管"
                 pendingApproval != null -> "待确认 · ${pendingApproval.toolName}"
                 pendingAsk != null -> "待决策 · ${pendingAsk.title}"
                 isBusy && total > 0 -> "Loom · ${state.phase.label} ($done/$total)"
@@ -529,6 +533,7 @@ class FloatingCapsuleService : LifecycleService(), SavedStateRegistryOwner {
             }
 
             val subtitleText = when {
+                vdTakeover && vdTakeoverNote.isNotBlank() -> vdTakeoverNote
                 pendingApproval != null -> "点击允许或拒绝本次高危操作"
                 activeStep != null -> activeStep.title
                 state.statusHeadline.isNotBlank() -> state.statusHeadline

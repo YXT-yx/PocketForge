@@ -442,20 +442,30 @@ object GuiAutomatorTools {
         object : AgentTool {
             override val name = "phantom_virtual_tap"
             override val category = "Phantom Virtual Screen"
-            override val description = "向后台离屏虚拟屏幕注入真实点击事件（使用当前虚拟屏坐标系，默认 720×1440 竖屏 / 1440×720 横屏，绝不干扰物理主屏幕），并返回最新虚拟屏元素树与标注截图。"
+            override val description = "向后台离屏虚拟屏幕注入真实点击事件（使用当前虚拟屏坐标系，绝不干扰物理主屏幕），并返回最新虚拟屏元素树与标注截图。内置高危风控拦截：遇到支付、密码、转账、下单、删除、卸载等按钮自动暂停并要求交由用户接管。"
             override val allowedRoles = setOf(SubAgentRole.LEAD_ORCHESTRATOR, SubAgentRole.GUI_NAVIGATOR, SubAgentRole.APK_BUILDER)
             override val parametersSchema = buildToolSchema {
                 intParam("x", "虚拟屏 X 坐标 (0..当前虚拟屏宽度)", required = true)
                 intParam("y", "虚拟屏 Y 坐标 (0..当前虚拟屏高度)", required = true)
                 stringParam("note", "动作说明，如 点击[#2]开始专注")
+                booleanParam("user_confirmed_risk", "仅当用户已在接管交互中明确批准该风险操作时传 true，默认 false")
             }
 
             override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
                 val engine = phantomEngine ?: return ToolOutput(false, "虚拟副屏引擎未初始化")
+                val note = args.optString("note", "虚拟屏点击")
+                val confirmed = args["user_confirmed_risk"]?.toString()?.trim()?.lowercase() == "true"
+                val riskHit = PocketAccessibilityService.detectHighRiskKeyword(note)
+                if (riskHit != null && !confirmed) {
+                    return ToolOutput(
+                        false,
+                        "[RISK_TAKEOVER_REQUIRED] 虚拟副屏高危拦截：动作「$note」触发风险词「$riskHit」。请立即调用 `phantom_virtual_handoff_to_user` 将应用拉到主屏交由用户本人操作，再调用 `ask_user_question` 等待用户点「我已操作完成，切回后台继续」。"
+                    )
+                }
                 val msg = engine.injectTapInVirtualDisplay(
                     x = args.optInt("x", 360),
                     y = args.optInt("y", 720),
-                    actionNote = args.optString("note", "虚拟屏点击")
+                    actionNote = note
                 )
                 return ToolOutput(true, msg, attachedImages = listOfNotNull(engine.captureFrameForLlm()))
             }
@@ -528,6 +538,24 @@ object GuiAutomatorTools {
                 val engine = phantomEngine ?: return ToolOutput(false, "虚拟副屏引擎未初始化")
                 val msg = engine.pressBackInVirtualDisplay()
                 return ToolOutput(true, msg, attachedImages = listOfNotNull(engine.captureFrameForLlm()))
+            }
+        },
+        object : AgentTool {
+            override val name = "phantom_virtual_handoff_to_user"
+            override val category = "Phantom Virtual Screen"
+            override val description = "当后台虚拟副屏遇到需要用户亲自处理的风险或验证环节（支付、下单确认、输入密码、验证码、滑块、登录）时，暂停后台操作并一键将目标应用拉到用户主屏交由用户操作；用户操作完毕后可无缝切回后台虚拟副屏继续执行。"
+            override val allowedRoles = setOf(SubAgentRole.LEAD_ORCHESTRATOR, SubAgentRole.GUI_NAVIGATOR)
+            override val parametersSchema = buildToolSchema {
+                stringParam("reason", "需要用户主屏接管的清晰原因，如：已进入淘宝确认订单页，请核对价格与收货地址并完成支付", required = true)
+                booleanParam("bring_to_main_screen", "是否将目标应用自动拉到物理主屏前台，默认 true")
+            }
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val engine = phantomEngine ?: return ToolOutput(false, "虚拟副屏引擎未初始化")
+                val reason = args.reqString("reason")
+                val bring = args["bring_to_main_screen"]?.toString()?.trim()?.lowercase() != "false"
+                val msg = engine.handoffToMainScreenForUser(reason, bring)
+                return ToolOutput(true, msg)
             }
         },
         object : AgentTool {
