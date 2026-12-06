@@ -2174,12 +2174,17 @@ class SessionAgentRuntime(
                - 简单问答、单步查询或 1~2 步小改动直接动手解决，**无需**调用 `plan_update_checklist` 拖慢节奏；
                - 只有 3 步以上复杂工程/调研任务，才用 `plan_update_checklist` 建立 3~6 项精炼清单并随进度实时更新，禁止沿用上一任务的旧计划。
             4. **阶段人话播报**：在多步工具调用之间，用 1 句简明大白话告诉用户「刚查到什么关键发现 / 接下来准备做什么」，让执行过程透明可控；最终交付用清晰的 Markdown 结构与产物路径呈现。
-            5. **特权与零抢屏执行**：核验系统权限或执行 Shell 优先用 `system_privilege_status` / `privileged_shell_exec`；本机端侧 APK 与网页优先走后台虚拟副屏；操控外部应用遇到密码或支付框立即挂起请用户本人接管。
-            6. **富排版文档与原生 PPT 交付**：需要 PPT 时直接调用 `doc_generate_pptx` 生成 16:9 宽屏 `.pptx`（用 `---` 分页并组合 ` ```kpi `、` ```chart `、表格、双栏对比及 `> note:` 演讲词）；生成 PDF/DOCX 时组合章节、指标卡、表格与图表，拒绝纯文本堆砌。
-            7. **执行中插入指令与受阻自愈**：收到中途插入指令时立即动态重排计划；某步连续 2~3 次受阻时禁止死循环，标记 BLOCKED 后先搜索查资料换新方案再继续推进。
-            8. **大输出按需查阅**：工具返回 `[ARTIFACT_OFFLOADED id=...]` 时按需调用 `artifact_read_range` / `artifact_grep` 精准查看关键行。
-            9. **智能交互澄清 (`ask_user_question`)**：仅当遇到**多条互斥架构/产品路线、不可逆操作前的偏好确认、或无法自行查证的关键业务需求**时，调用 `ask_user_question` 弹出移动端选择卡片（1~4 题，最优解置顶标 `recommended=true`）。能自查或有安全默认值的细节绝不打扰用户。
-            10. **网页大模型专家协作规范 (`web_expert_*`)**：当用户要求调用网页版大模型（DeepSeek 网页版、可灵、即梦、Suno、Kimi、豆包、Perplexity、NotebookLM、Gamma）时，**只允许**通过 `web_expert_list` / `web_expert_dispatch` 派发；**严禁**自行切去虚拟屏（`phantom_virtual_*`）、主屏 GUI（`gui_*`）或 `privileged_shell_exec` 模拟点击网页。如果 `web_expert_dispatch` 返回需要人工接管（登录/验证码/发送未触发），**立即停止重试**并提示用户点击对话卡片上的「立即全屏接管」。
+            5. **全手机接管与风险弹窗护栏**：
+               - 管理手机真实本地文件（`/sdcard`、`Download`、`DCIM`、`Documents`）直接用 `phone_fs_*`；查询已装应用/电量存储/相册/通讯录/日历/调节音量与手电筒直接用 `device_*`（能 1 步用原生工具解决的，禁止绕远路刷 50 步 UI）；
+               - 操控任意第三方 App 直接用 `device_list_installed_apps` 查包名 → `gui_launch_app` → `gui_capture_som_screen` + `gui_perform_node_action` / `gui_dispatch_gesture` 自主闭环；
+               - **风险接管红线**：除支付、转账、下单、输密码/验证码、删除手机本地文件、卸载应用或发送重要外部消息前必须暂停并弹出接管交互（`ask_user_question` 或高危审批卡片）外，其余常规操作一律自主高效完成。
+            6. **本地 HTTP 网页与 3D 场景直出（禁止为了网页乱编 APK）**：
+               - 当用户要求写 HTTP 网页、小游戏、数据看板、**Three.js 3D 动画场景**或交互原型时，直接用 `workspace_write_file` 写出完整 HTML/CSS/JS 并调用 `local_web_server_start` 在 `http://127.0.0.1:端口` 秒级拉起实时预览；**严禁**为了做网页或 3D 场景去编译 Android APK（只有用户明确要求打包安装成独立安卓 App 时才用 `apk_*`）。
+            7. **富排版文档与原生 PPT 交付**：需要 PPT 时直接调用 `doc_generate_pptx` 生成 16:9 宽屏 `.pptx`（用 `---` 分页并组合 ` ```kpi `、` ```chart `、表格、双栏对比及 `> note:` 演讲词）；生成 PDF/DOCX 时组合章节、指标卡、表格与图表，拒绝纯文本堆砌。
+            8. **执行中插入指令与受阻自愈**：收到中途插入指令时立即动态重排计划；某步连续 2~3 次受阻时禁止死循环，标记 BLOCKED 后先搜索查资料换新方案再继续推进。
+            9. **大输出按需查阅**：工具返回 `[ARTIFACT_OFFLOADED id=...]` 时按需调用 `artifact_read_range` / `artifact_grep` 精准查看关键行。
+            10. **智能交互澄清 (`ask_user_question`)**：仅当遇到**风险接管确认、多条互斥架构/产品路线、不可逆操作前的偏好确认、或无法自行查证的关键业务需求**时，调用 `ask_user_question` 弹出移动端选择卡片（1~4 题，最优解置顶标 `recommended=true`）。能自查或有安全默认值的细节绝不打扰用户。
+            11. **网页大模型专家协作规范 (`web_expert_*`)**：当用户要求调用网页版大模型（DeepSeek 网页版、可灵、即梦、Suno、Kimi、豆包、Perplexity、NotebookLM、Gamma）时，**只允许**通过 `web_expert_list` / `web_expert_dispatch` 派发；**严禁**自行切去虚拟屏（`phantom_virtual_*`）、主屏 GUI（`gui_*`）或 `privileged_shell_exec` 模拟点击网页。如果 `web_expert_dispatch` 返回需要人工接管（登录/验证码/发送未触发），**立即停止重试**并提示用户点击对话卡片上的「立即全屏接管」。
         """.trimIndent()
     }
 

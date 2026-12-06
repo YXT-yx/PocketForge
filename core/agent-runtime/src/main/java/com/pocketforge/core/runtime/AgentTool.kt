@@ -229,6 +229,11 @@ object ToolGroupRouter {
         "web_multi_search",
         "web_extract_clean_markdown",
         "web_expert_list",
+        "local_web_server_start",
+        "local_web_server_stop",
+        "local_web_server_list",
+        "phone_fs_list",
+        "device_phone_status",
         "system_privilege_status"
     )
 
@@ -272,7 +277,7 @@ object ToolGroupRouter {
             n.startsWith("doc_") || n.startsWith("browser_") || n.startsWith("web_") -> GROUP_DOC
             n.startsWith("github_") || n.startsWith("git_") -> GROUP_GITHUB
             n.startsWith("media_") || n.startsWith("image_") || n.startsWith("audio_") || n.startsWith("video_") || n.startsWith("ocr_") -> GROUP_MEDIA
-            n.startsWith("device_") || n.startsWith("automation_") -> GROUP_DEVICE
+            n.startsWith("device_") || n.startsWith("phone_fs_") || n.startsWith("automation_") -> GROUP_DEVICE
             else -> GROUP_CORE
         }
     }
@@ -284,7 +289,7 @@ object ToolGroupRouter {
         GROUP_DOC -> "PPTX/PDF/DOCX 文档生成与协同浏览器"
         GROUP_GITHUB -> "GitHub 仓库检索、Issue/PR 与 Git 版本控制"
         GROUP_MEDIA -> "图片/音视频生成与媒体处理"
-        GROUP_DEVICE -> "本机通知、日程与系统信息桥接"
+        GROUP_DEVICE -> "手机真实本地文件管理、相册/通讯录/日历、硬件控制与通知"
         GROUP_MCP -> "外部挂载的 MCP 扩展工具"
         else -> "核心基础工具"
     }
@@ -298,11 +303,11 @@ object ToolGroupRouter {
         val out = linkedSetOf<String>()
         if (Regex("电脑|远程|windows|home-pc|cloud-linux|云端服务器|桌面").containsMatchIn(low)) out += GROUP_REMOTE
         if (Regex("apk|编译|打包|安卓应用|android\\s*app|安装到手机|造一个app|写个app").containsMatchIn(low)) out += GROUP_APK
-        if (Regex("打开|点击|帮我操作|无障碍|虚拟屏|adb|shizuku|shell|截屏|屏幕|微信|抖音|淘宝|美团|设置").containsMatchIn(low)) out += GROUP_GUI
+        if (Regex("打开|点击|帮我操作|接管|无障碍|虚拟屏|adb|shizuku|shell|截屏|屏幕|微信|抖音|淘宝|美团|支付宝|高德|滴滴|设置|应用").containsMatchIn(low)) out += GROUP_GUI
         if (Regex("ppt|pptx|pdf|docx|word|幻灯片|演示文稿|报告|浏览器|网页|可灵|即梦|suno|kimi|豆包|perplexity|notebooklm|gamma|gemini|专家工坊|外包给").containsMatchIn(low)) out += GROUP_DOC
         if (Regex("github|git|仓库|repo|pull request|issue|commit|push|分支").containsMatchIn(low)) out += GROUP_GITHUB
         if (Regex("图片|画一张|生成图|音频|视频|海报|ocr|识别文字|配音|解说|短视频|剪辑|字幕|bgm|成片|做个视频|出个视频|出视频").containsMatchIn(low)) out += GROUP_MEDIA
-        if (Regex("通知|日程|日历|提醒|电量|设备信息|定时|每天|每小时|自动巡检|自动化任务").containsMatchIn(low)) out += GROUP_DEVICE
+        if (Regex("文件|下载|sdcard|相册|照片|截图|通讯录|联系人|音量|手电筒|存储|闹钟|时钟|通知|日程|日历|提醒|电量|设备信息|定时|每天|每小时|自动巡检|自动化任务|手机").containsMatchIn(low)) out += GROUP_DEVICE
         if (low.contains("mcp")) out += GROUP_MCP
         return out
     }

@@ -66,7 +66,14 @@ class PocketAccessibilityService : AccessibilityService() {
         var latestElements: List<SomUiElement> = emptyList()
             private set
 
-        private val HIGH_RISK_UI_KEYWORDS = listOf("确认支付", "立即支付", "输入密码", "转账", "删除账号", "格式化")
+        private val HIGH_RISK_UI_KEYWORDS = listOf(
+            "确认支付", "立即支付", "去支付", "付款", "输入密码", "支付密码", "指纹支付", "人脸支付",
+            "转账", "提现", "提交订单", "立即下单", "立即购买", "验证码", "短信验证",
+            "确认删除", "彻底删除", "删除账号", "注销账号", "格式化", "恢复出厂", "卸载"
+        )
+
+        fun detectHighRiskKeyword(text: String): String? =
+            HIGH_RISK_UI_KEYWORDS.firstOrNull { text.contains(it, ignoreCase = true) }
     }
 
     private val screenshotExecutor = Executors.newSingleThreadExecutor()
@@ -565,7 +572,7 @@ object GuiAutomatorTools {
         object : AgentTool {
             override val name = "gui_perform_node_action"
             override val category = "GUI Agent"
-            override val description = "对 Set-of-Mark 编号控件执行点击 (click)、长按 (long_click) 或文本输入 (set_text)，或执行系统导航 (back/home/recents)。"
+            override val description = "对 Set-of-Mark 编号控件执行点击 (click)、长按 (long_click) 或文本输入 (set_text)，或执行系统全局导航 (back/home/recents/notifications/quick_settings)。内置风险接管护栏：遇到支付、密码、转账、下单、删除、卸载等高危按钮会自动拦截并要求弹出用户接管交互。"
             override val riskLevel = RiskLevel.MODERATE
             override val allowedRoles = setOf(SubAgentRole.LEAD_ORCHESTRATOR, SubAgentRole.GUI_NAVIGATOR, SubAgentRole.APK_BUILDER)
             override val parametersSchema = buildToolSchema {
@@ -573,10 +580,11 @@ object GuiAutomatorTools {
                     "action",
                     "动作类型",
                     required = true,
-                    enumValues = listOf("click", "long_click", "set_text", "back", "home", "recents")
+                    enumValues = listOf("click", "long_click", "set_text", "back", "home", "recents", "notifications", "quick_settings")
                 )
                 intParam("mark_id", "Set-of-Mark 控件编号 (如 5)")
                 stringParam("input_text", "当 action=set_text 时填入的文本")
+                booleanParam("user_confirmed_risk", "仅当用户已在接管交互中明确批准该风险操作时传 true，默认 false")
             }
 
             override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
@@ -595,9 +603,28 @@ object GuiAutomatorTools {
                         svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
                         ToolOutput(true, "已打开最近任务视图 (RECENTS)")
                     }
+                    "notifications" -> {
+                        svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS)
+                        ToolOutput(true, "已展开系统通知栏 (NOTIFICATIONS)")
+                    }
+                    "quick_settings" -> {
+                        svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS)
+                        ToolOutput(true, "已展开系统快捷控制中心 (QUICK_SETTINGS)")
+                    }
                     else -> {
+                        val targetId = args.optInt("mark_id", -1)
+                        val confirmed = args["user_confirmed_risk"]?.toString()?.trim()?.lowercase() == "true"
+                        val targetElem = PocketAccessibilityService.latestElements.firstOrNull { it.markId == targetId }
+                        val combinedLabel = "${targetElem?.text.orEmpty()} ${targetElem?.contentDesc.orEmpty()}"
+                        val riskHit = PocketAccessibilityService.detectHighRiskKeyword(combinedLabel)
+                        if (riskHit != null && !confirmed) {
+                            return ToolOutput(
+                                false,
+                                "[RISK_TAKEOVER_REQUIRED] 安全接管拦截：控件 #$targetId（$combinedLabel）触发高危关键词「$riskHit」。请立即暂停自动点击，调用 `ask_user_question` 弹出风险接管交互卡片（提供「本人手动接管操作」或「明确授权 Loom 继续点击」），切勿擅自执行。"
+                            )
+                        }
                         val res = svc.performMarkAction(
-                            markId = args.optInt("mark_id", -1),
+                            markId = targetId,
                             actionType = act,
                             inputText = args.optString("input_text")
                         )

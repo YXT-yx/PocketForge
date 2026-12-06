@@ -90,6 +90,8 @@ class AppContainer(context: Context) {
         registerAll(MediaStudioTools.createAll(mediaEngine))
         registerAll(GuiAutomatorTools.createAll(appContext, phantomVirtualEngine))
         registerAll(com.pocketforge.agent.service.NativeDeviceOsTools.createAll(appContext))
+        registerAll(com.pocketforge.agent.service.PhoneTakeoverTools.createAll(appContext))
+        registerAll(com.pocketforge.agent.service.LocalHttpWebServerTools.createAll(appContext, workspace))
         registerAll(com.pocketforge.agent.service.RemoteDeviceTools.createAll(remoteDeviceHub))
         registerAll(com.pocketforge.agent.service.AutomationTools.createAll(appContext, automationStore))
     }
