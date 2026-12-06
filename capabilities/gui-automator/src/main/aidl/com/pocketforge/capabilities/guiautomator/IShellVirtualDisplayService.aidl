@@ -12,5 +12,6 @@ interface IShellVirtualDisplayService {
     boolean moveTaskToDisplay(int taskId, int displayId) = 7;
     String execShell(String command) = 8;
     String getDiagnostics() = 9;
+    String injectText(int displayId, String text) = 10;
     void destroy() = 16777114;
 }

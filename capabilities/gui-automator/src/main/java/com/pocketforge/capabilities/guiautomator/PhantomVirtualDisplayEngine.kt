@@ -1266,7 +1266,8 @@ class PhantomVirtualDisplayEngine(
     suspend fun injectTextInVirtualDisplay(text: String): String {
         val displayId = ensureVirtualDisplayInitialized()
         if (externalActivityMode || presentation == null) {
-            var filledViaA11y = false
+            var filledMethod = ""
+            // Layer 1: Accessibility ACTION_FOCUS + ACTION_SET_TEXT (direct Unicode, instant when node exposed)
             val svc = PocketAccessibilityService.instanceFlow.value
             if (svc != null) {
                 runCatching {
@@ -1280,21 +1281,55 @@ class PhantomVirtualDisplayEngine(
                     windows.forEach { walkA11y(it.root) }
                     val target = edits.firstOrNull { it.isFocused } ?: edits.firstOrNull()
                     if (target != null) {
+                        if (!target.isFocused) {
+                            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                        }
                         val args = Bundle().apply {
                             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
                         }
-                        filledViaA11y = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                        if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                            filledMethod = "无障碍直填"
+                        }
                     }
                 }
             }
-            if (!filledViaA11y && ShizukuPrivilegeBridge.isAvailableAndGranted()) {
-                val safeAscii = text.replace("'", "").replace(" ", "%s")
-                ShizukuPrivilegeBridge.executePrivilegedShell("input -d $displayId text '$safeAscii'")
-                filledViaA11y = true
+
+            // Layer 2: Shell-UID IClipboard.setPrimaryClip + IInputManager KEYCODE_PASTE (279)
+            // Works for ALL Chinese/Unicode/Emoji text in Taobao/WeChat/WebView/Weex without popping Display #0 IME!
+            if (filledMethod.isEmpty() && shellDisplayId == displayId) {
+                val res = if (shellUsingDaemon) {
+                    shellDaemonClient.injectText(displayId, text)
+                } else {
+                    val shellSvc = shellVdClient.currentServiceOrNull()
+                    if (shellSvc != null) {
+                        withContext(Dispatchers.IO) {
+                            runCatching { shellSvc.injectText(displayId, text) }.getOrElse { "ERR:${it.message}" }
+                        }
+                    } else "ERR:no_shell_service"
+                }
+                if (res.startsWith("OK")) {
+                    filledMethod = "Shell 剪贴板粘贴 (${res.substringAfter(":", "paste")})"
+                }
             }
-            delay(260)
+
+            // Layer 3: ASCII-only shell fallback
+            if (filledMethod.isEmpty() && ShizukuPrivilegeBridge.isAvailableAndGranted()) {
+                val isPureAscii = text.all { it.code in 32..126 }
+                if (isPureAscii) {
+                    val safeAscii = text.replace("'", "").replace(" ", "%s")
+                    val (code, _) = ShizukuPrivilegeBridge.executePrivilegedShell("input -d $displayId text '$safeAscii'")
+                    if (code == 0) filledMethod = "Shell ASCII 注入"
+                }
+            }
+
+            delay(320)
+            pullFreshDaemonFrameIfNeeded(displayId)
             val somSummary = refreshExternalDisplaySom(displayId)
-            val msg = if (filledViaA11y) "已向虚拟屏外部应用填入「$text」" else "当前虚拟屏未找到可编辑输入框"
+            val msg = if (filledMethod.isNotEmpty()) {
+                "已向虚拟屏外部应用填入「$text」（方式：$filledMethod）"
+            } else {
+                "向虚拟屏填入「$text」失败：请先点击搜索框使其获得焦点后再试"
+            }
             _stateFlow.update {
                 it.copy(stepSubtitle = msg, actionHistory = (it.actionHistory + msg).takeLast(20))
             }

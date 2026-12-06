@@ -1,6 +1,7 @@
 package com.pocketforge.capabilities.guiautomator
 
 import android.annotation.SuppressLint
+import android.content.ClipData
 import android.os.Binder
 import android.os.IBinder
 import android.os.Parcel
@@ -278,6 +279,65 @@ class ShellVirtualDisplayService : IShellVirtualDisplayService.Stub() {
     override fun getDiagnostics(): String {
         val ids = displays.values.joinToString(",") { "${it.id}(0x${it.flags.toString(16)})" }
         return "uid=${Process.myUid()} displays=[$ids]"
+    }
+
+    override fun injectText(displayId: Int, text: String?): String {
+        if (text.isNullOrEmpty()) return "ERR:empty_text"
+        return try {
+            val clipOk = setClipboardAsShell(text)
+            if (clipOk) {
+                SystemClock.sleep(60L)
+                val pasteRes = injectKeyEvent(displayId, KeyEvent.KEYCODE_PASTE)
+                if (pasteRes == "OK") return "OK:clipboard_paste"
+            }
+            // Fallback for pure ASCII via KeyCharacterMap directly into displayId
+            val kcm = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)
+            var injectedAny = false
+            for (ch in text) {
+                val evs = kcm.getEvents(charArrayOf(ch)) ?: continue
+                for (e in evs) {
+                    val now = SystemClock.uptimeMillis()
+                    injectInputEvent(
+                        KeyEvent(now, now, e.action, e.keyCode, 0, e.metaState, -1, 0, 0, InputDevice.SOURCE_KEYBOARD),
+                        displayId
+                    )
+                    injectedAny = true
+                }
+            }
+            if (injectedAny) "OK:kcm" else "ERR:clipboard_and_kcm_failed"
+        } catch (t: Throwable) {
+            "ERR:${unwrap(t).message}"
+        }
+    }
+
+    private fun setClipboardAsShell(text: String): Boolean = try {
+        val binder = getSystemService("clipboard") ?: return false
+        val cb = Class.forName("android.content.IClipboard\$Stub")
+            .getMethod("asInterface", IBinder::class.java)
+            .invoke(null, binder) ?: return false
+        val clip = ClipData.newPlainText("loom", text)
+        val method = cb.javaClass.methods.firstOrNull {
+            it.name == "setPrimaryClip" &&
+                it.parameterTypes.isNotEmpty() &&
+                it.parameterTypes[0] == ClipData::class.java
+        } ?: return false
+        val args = arrayOfNulls<Any>(method.parameterTypes.size)
+        var stringIdx = 0
+        for (i in method.parameterTypes.indices) {
+            val pt = method.parameterTypes[i]
+            args[i] = when {
+                pt == ClipData::class.java -> clip
+                pt == String::class.java -> if (stringIdx++ == 0) CALLING_PKG else null
+                pt == Int::class.javaPrimitiveType -> 0 // userId=0 / deviceId=0
+                pt == Boolean::class.javaPrimitiveType -> false
+                else -> null
+            }
+        }
+        method.invoke(cb, *args)
+        true
+    } catch (t: Throwable) {
+        Log.w(TAG, "setClipboardAsShell failed: ${unwrap(t).message}")
+        false
     }
 
     // ---- internals ----
