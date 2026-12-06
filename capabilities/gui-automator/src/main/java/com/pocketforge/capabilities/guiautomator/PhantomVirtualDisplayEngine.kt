@@ -115,6 +115,14 @@ class PhantomVirtualDisplayEngine(
     private var rootStage: FrameLayout? = null
     private var activeWebView: WebView? = null
 
+    private val shellVdClient = ShellVirtualDisplayClient(appContext)
+
+    @Volatile
+    private var shellDisplayId: Int = -1
+
+    @Volatile
+    private var shellDisplayFlagsLabel: String = ""
+
     @Volatile
     private var externalActivityMode: Boolean = false
 
@@ -170,50 +178,27 @@ class PhantomVirtualDisplayEngine(
 
     @Synchronized
     fun ensureVirtualDisplayInitialized(): Int {
+        if (shellDisplayId > 0 && shellVdClient.currentServiceOrNull() != null) {
+            return shellDisplayId
+        }
         virtualDisplay?.display?.displayId?.let { if (it > 0) return it }
         return runCatching {
             val w = displayWidth
             val h = displayHeight
             Log.d(
                 "PhantomVD",
-                "ensureVirtualDisplay w=$w h=$h hostLandscape=$hostLandscape cfgOrientation=${appContext.resources.configuration.orientation}"
+                "ensureVirtualDisplay (local private) w=$w h=$h hostLandscape=$hostLandscape cfgOrientation=${appContext.resources.configuration.orientation}"
             )
             val reader = createImageReader(w, h)
-
             val dm = appContext.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-            // Progressive high-capability VirtualDisplay flags:
-            // SUPPORTS_TOUCH (1<<6) + SHOULD_SHOW_SYSTEM_DECORATIONS (1<<9) + TRUSTED (1<<10) + OWN_FOCUS (1<<14)
-            // keeps third-party apps (Taobao, WeChat, Douyin) focused inside the virtual display instead of bouncing to Display #0!
-            val flagTouch = 1 shl 6
-            val flagSysDecor = 1 shl 9
-            val flagTrusted = 1 shl 10
-            val flagOwnFocus = 1 shl 14
-            val flagOwnContent = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
-            val flagCandidates = listOf(
-                flagOwnContent or flagTouch or flagSysDecor or flagTrusted or flagOwnFocus,
-                flagOwnContent or flagTouch or flagTrusted or flagOwnFocus,
-                flagOwnContent or flagTouch or flagOwnFocus,
-                flagOwnContent or flagTouch,
-                flagOwnContent,
-                0
+            val vd = dm.createVirtualDisplay(
+                "LoomPhantomScreen",
+                w,
+                h,
+                VIRTUAL_DISPLAY_DPI,
+                reader.surface,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
             )
-            var vd: VirtualDisplay? = null
-            for (flags in flagCandidates) {
-                vd = runCatching {
-                    dm.createVirtualDisplay(
-                        "LoomPhantomScreen",
-                        w,
-                        h,
-                        VIRTUAL_DISPLAY_DPI,
-                        reader.surface,
-                        flags
-                    )
-                }.getOrNull()
-                if (vd != null && vd.display != null && vd.display.displayId > 0) {
-                    Log.d("PhantomVD", "Created VirtualDisplay #${vd.display.displayId} with flags=0x${flags.toString(16)}")
-                    break
-                }
-            }
 
             imageReader = reader
             virtualDisplay = vd
@@ -224,7 +209,7 @@ class PhantomVirtualDisplayEngine(
                     isReady = id > 0,
                     width = w,
                     height = h,
-                    stepSubtitle = if (id > 0) "真实离屏通道 #$id 已挂载 ($w×$h)" else "虚拟显示通道创建受限"
+                    stepSubtitle = if (id > 0) "本地离屏沙盒 #$id 已挂载 ($w×$h)" else "虚拟显示通道创建受限"
                 )
             }
             if (vd != null && id > 0) {
@@ -236,6 +221,84 @@ class PhantomVirtualDisplayEngine(
                 s.copy(displayId = -1, isReady = false, stepSubtitle = "虚拟屏初始化失败: ${e.message}")
             }
             -1
+        }
+    }
+
+    /**
+     * Upgrades the virtual display to a genuine `PUBLIC` VirtualDisplay owned by Shell UID 2000
+     * (`com.android.shell`) via Shizuku `UserService` ([ShellVirtualDisplayService]).
+     *
+     * Unlike a normal App-UID private VirtualDisplay (which causes Android's `ActivityStarter`
+     * to reject cross-UID third-party Activities and bounce them straight to physical Display #0),
+     * a Shell-UID `PUBLIC` VirtualDisplay with `SUPPORTS_TOUCH` + `OWN_FOCUS` + `DISPLAY_IME_POLICY_HIDE`
+     * + per-display WakeLock keeps Taobao / WeChat / Douyin genuinely isolated off-screen!
+     */
+    private suspend fun ensureShellPublicVirtualDisplayInitialized(): Pair<Int, String> {
+        val existingSvc = shellVdClient.currentServiceOrNull()
+        if (shellDisplayId > 0 && existingSvc != null) {
+            return shellDisplayId to shellDisplayFlagsLabel
+        }
+        val svc = shellVdClient.getOrBindService()
+            ?: return -1 to "Shizuku UserService 未连接（请确认 Shizuku 正在运行且已授权 Loom）"
+
+        val w = displayWidth
+        val h = displayHeight
+        withContext(Dispatchers.Main) { dismissPresentationForExternalAppSync() }
+
+        // Release any old unprivileged App-UID private VirtualDisplay before creating the Shell-UID PUBLIC display
+        synchronized(this) {
+            runCatching { virtualDisplay?.release() }
+            virtualDisplay = null
+            if (shellDisplayId > 0) {
+                runCatching { svc.releaseDisplay(shellDisplayId) }
+                shellDisplayId = -1
+            }
+            val oldReader = imageReader
+            val reader = createImageReader(w, h)
+            imageReader = reader
+            if (oldReader != null && oldReader !== reader) {
+                bgHandler.postDelayed({ runCatching { oldReader.close() } }, 600L)
+            }
+        }
+
+        val surface = imageReader?.surface ?: return -1 to "ImageReader Surface 创建失败"
+        val res = withContext(Dispatchers.IO) {
+            runCatching { svc.createDisplay(w, h, VIRTUAL_DISPLAY_DPI, surface) }
+                .getOrElse { "ERR:${it.message}" }
+        }
+        if (!res.startsWith("OK:")) {
+            Log.e("PhantomVD", "Shell-UID createDisplay failed: $res")
+            return -1 to res.removePrefix("ERR:")
+        }
+        // Format: OK:<displayId>:<flagsHex>:<flagsLabel>
+        val parts = res.split(":", limit = 4)
+        val newId = parts.getOrNull(1)?.toIntOrNull() ?: -1
+        val flagsLabel = parts.getOrNull(3).orEmpty().ifBlank { parts.getOrNull(2).orEmpty() }
+        if (newId <= 0) {
+            return -1 to "Shell-UID 返回无效 displayId: $res"
+        }
+        shellDisplayId = newId
+        shellDisplayFlagsLabel = flagsLabel
+        externalActivityMode = true
+        _stateFlow.update {
+            it.copy(
+                displayId = newId,
+                isReady = true,
+                width = w,
+                height = h,
+                stepSubtitle = "Shell 公共虚拟屏 #$newId 已就绪 [$flagsLabel]"
+            )
+        }
+        Log.i("PhantomVD", "Upgraded to Shell-UID PUBLIC VirtualDisplay #$newId ($w×$h) [$flagsLabel]")
+        return newId to flagsLabel
+    }
+
+    private fun releaseShellDisplayForLocalMode() {
+        val oldShellId = shellDisplayId
+        if (oldShellId > 0) {
+            shellDisplayId = -1
+            shellDisplayFlagsLabel = ""
+            runCatching { shellVdClient.currentServiceOrNull()?.releaseDisplay(oldShellId) }
         }
     }
 
@@ -328,8 +391,36 @@ class PhantomVirtualDisplayEngine(
      */
     @Synchronized
     private fun resizeVirtualDisplayTo(targetW: Int, targetH: Int): Boolean {
-        val vd = virtualDisplay
         val current = _stateFlow.value
+        val sId = shellDisplayId
+        val shellSvc = if (sId > 0) shellVdClient.currentServiceOrNull() else null
+        if (sId > 0 && shellSvc != null) {
+            if (current.width == targetW && current.height == targetH) return true
+            return runCatching {
+                val newReader = createImageReader(targetW, targetH)
+                val res = shellSvc.resizeAndSetSurface(sId, targetW, targetH, VIRTUAL_DISPLAY_DPI, newReader.surface)
+                if (!res.startsWith("OK")) error(res)
+                val oldReader = imageReader
+                imageReader = newReader
+                _latestFrameFlow.value = null
+                _stateFlow.update {
+                    it.copy(
+                        width = targetW,
+                        height = targetH,
+                        stepSubtitle = "Shell 虚拟屏 #$sId 已调整为 ${targetW}×${targetH}"
+                    )
+                }
+                if (oldReader != null && oldReader !== newReader) {
+                    bgHandler.postDelayed({ runCatching { oldReader.close() } }, 800L)
+                }
+                true
+            }.getOrElse { e ->
+                _stateFlow.update { it.copy(stepSubtitle = "虚拟屏方向切换失败: ${e.message}") }
+                false
+            }
+        }
+
+        val vd = virtualDisplay
         if (vd == null) {
             _stateFlow.update { it.copy(width = targetW, height = targetH) }
             return false
@@ -518,14 +609,14 @@ class PhantomVirtualDisplayEngine(
         displayLabel: String = packageName,
         explicitApkFile: File? = null
     ): String {
-        val displayId = ensureVirtualDisplayInitialized()
-        if (displayId <= 0) {
-            return "本设备系统不支持创建离屏 VirtualDisplay。"
-        }
-
         // 1. Check if this matches a PocketForge workspace project / compiled APK!
         val candidateApk = resolveWorkspaceApk(packageName, displayLabel, explicitApkFile)
         if (candidateApk != null && candidateApk.exists()) {
+            releaseShellDisplayForLocalMode()
+            val displayId = ensureVirtualDisplayInitialized()
+            if (displayId <= 0) {
+                return "本设备系统不支持创建离屏 VirtualDisplay。"
+            }
             lastTargetApk = candidateApk
             applyOrientationPolicyFor(packageName, candidateApk)
             val loadedOk = mountCompiledApkOffscreen(candidateApk, packageName, displayLabel)
@@ -553,7 +644,9 @@ class PhantomVirtualDisplayEngine(
             }
         }
 
-        // 2. External third-party / system app: dismiss host Presentation window FIRST so it never obscures BASE_APPLICATION!
+        // 2. External third-party / system app: MUST run on a Shell-UID (2000) PUBLIC VirtualDisplay!
+        // Launching a third-party app onto an unprivileged App-UID private VirtualDisplay causes
+        // Android ActivityStarter.canLaunchOnDisplay() to reject it and bounce it straight to Display #0.
         val launchIntent = appContext.packageManager.getLaunchIntentForPackage(packageName)
             ?: Intent(Intent.ACTION_MAIN).setPackage(packageName).let { probe ->
                 val resolved = appContext.packageManager.queryIntentActivities(probe, 0).firstOrNull()
@@ -565,6 +658,10 @@ class PhantomVirtualDisplayEngine(
         if (launchIntent != null && ShizukuPrivilegeBridge.isAvailableAndGranted()) {
             val comp = launchIntent.component?.flattenToShortString().orEmpty()
             if (comp.isNotBlank()) {
+                val (displayId, flagsOrErr) = ensureShellPublicVirtualDisplayInitialized()
+                if (displayId <= 0) {
+                    return "[VIRTUAL_DISPLAY_SHELL_UNAVAILABLE] 无法通过 Shizuku UserService (Shell UID 2000) 创建公共虚拟屏：$flagsOrErr。为防止 `$packageName` 强行抢占您的主屏，已阻止回退到普通 App 私有屏。请确认 Shizuku 正在运行且已授权 Loom 后重试。"
+                }
                 _latestFrameFlow.value = null
                 lastTargetApk = null
                 applyOrientationPolicyFor(packageName, null)
@@ -620,11 +717,11 @@ class PhantomVirtualDisplayEngine(
                     delay(180)
                     val somSummary = refreshExternalDisplaySom(displayId)
                     val statusTag = if (frameVerified) {
-                        "画面非黑屏校验通过 (第 $attemptUsed 次投屏)"
+                        "Shell UID 公共虚拟屏 [$flagsOrErr] · 画面非黑屏校验通过 (第 $attemptUsed 次投屏)"
                     } else {
-                        "已投屏但帧像素偏暗/可能黑屏，建议截屏复核"
+                        "Shell UID 公共虚拟屏 [$flagsOrErr] · 已投屏但帧像素偏暗，建议截屏复核"
                     }
-                    val traceLine = "已在离屏虚拟屏 #$displayId 启动外部应用 $packageName ($statusTag)"
+                    val traceLine = "已在 Shell 公共虚拟屏 #$displayId 启动外部应用 $packageName ($statusTag)"
                     _stateFlow.update {
                         it.copy(
                             targetAppTitle = displayLabel,
@@ -632,21 +729,21 @@ class PhantomVirtualDisplayEngine(
                             passwordPrivacyIntercepted = false,
                             pipMode = VirtualPipMode.MINI_WINDOW,
                             stepSubtitle = if (frameVerified) {
-                                "外部应用运行中 · 识别到 ${it.somNodes.size} 个交互控件"
+                                "Shell 虚拟屏运行中 · 识别到 ${it.somNodes.size} 个控件"
                             } else {
-                                "外部应用已投屏(弱画面) · 识别到 ${it.somNodes.size} 个控件"
+                                "Shell 虚拟屏已投屏(弱画面) · 识别到 ${it.somNodes.size} 个控件"
                             },
                             actionHistory = (it.actionHistory + traceLine).takeLast(20)
                         )
                     }
                     saveRingBufferSnapshotNote(traceLine)
                     return buildString {
-                        appendLine("已在独立离屏虚拟屏 #$displayId 启动 `$packageName`（$statusTag，已启用防逃逸守护）。")
+                        appendLine("已在独立 Shell 公共虚拟屏 #$displayId 启动 `$packageName`（$statusTag，已禁用主屏键盘弹出与息屏休眠）。")
                         if (reclaimNote.isNotBlank()) appendLine(reclaimNote)
                         if (somSummary.isNotBlank()) appendLine(somSummary)
                     }
                 }
-                return "[VIRTUAL_DISPLAY_LAUNCH_FAILED] 特权通道已等待 4.5s 并尝试 2 次投屏 `am start --display $displayId`，但 `$packageName` 未在虚拟副屏渲染有效画面。${if (reclaimNote.isNotBlank()) "$reclaimNote " else ""}最后回执：${lastLaunchOut.take(240)}。请勿擅自抢占主屏，可先用 `ask_user_question` 询问用户是否授权切换到主屏执行。"
+                return "[VIRTUAL_DISPLAY_LAUNCH_FAILED] 已通过 Shell UID 创建公共虚拟屏 #$displayId [$flagsOrErr] 并等待 4.5s 尝试 2 次投屏，但 `$packageName` 未在虚拟副屏渲染有效画面。${if (reclaimNote.isNotBlank()) "$reclaimNote " else ""}最后回执：${lastLaunchOut.take(240)}。请勿擅自抢占主屏，可先用 `ask_user_question` 询问用户是否授权切换到主屏执行。"
             }
             return "特权通道无法解析目标启动组件 (`$packageName`)。可改用 `gui_launch_app` 在主屏打开。"
         }
@@ -816,6 +913,7 @@ class PhantomVirtualDisplayEngine(
      */
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun launchWebUrlInVirtualDisplay(url: String, title: String = "离屏网页沙盒"): String {
+        releaseShellDisplayForLocalMode()
         val displayId = ensureVirtualDisplayInitialized()
         if (displayId <= 0) return "虚拟屏未就绪"
         val normalizedUrl = if (url.startsWith("http://") || url.startsWith("https://")) url else "https://$url"
@@ -888,7 +986,15 @@ class PhantomVirtualDisplayEngine(
         val safeY = y.coerceIn(1, maxY).toFloat()
 
         val somSummary = if (externalActivityMode || presentation == null) {
-            ShizukuPrivilegeBridge.executePrivilegedShell("input -d $displayId tap ${safeX.toInt()} ${safeY.toInt()}")
+            val shellSvc = if (shellDisplayId == displayId) shellVdClient.currentServiceOrNull() else null
+            val injectedViaBinder = if (shellSvc != null) {
+                withContext(Dispatchers.IO) {
+                    runCatching { shellSvc.injectTap(displayId, safeX, safeY) == "OK" }.getOrDefault(false)
+                }
+            } else false
+            if (!injectedViaBinder) {
+                ShizukuPrivilegeBridge.executePrivilegedShell("input -d $displayId tap ${safeX.toInt()} ${safeY.toInt()}")
+            }
             delay(360)
             val targetPkg = _stateFlow.value.targetPackage
             val reclaimNote = if (targetPkg.isNotBlank()) reclaimEscapedTaskIfNeeded(displayId, targetPkg) else ""
@@ -942,9 +1048,26 @@ class PhantomVirtualDisplayEngine(
         val ex = endX.coerceIn(1, maxX)
         val ey = endY.coerceIn(1, maxY)
         val somSummary = if (externalActivityMode || presentation == null) {
-            ShizukuPrivilegeBridge.executePrivilegedShell(
-                "input -d $displayId swipe $sx $sy $ex $ey $durationMs"
-            )
+            val shellSvc = if (shellDisplayId == displayId) shellVdClient.currentServiceOrNull() else null
+            val injectedViaBinder = if (shellSvc != null) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        shellSvc.injectSwipe(
+                            displayId,
+                            sx.toFloat(),
+                            sy.toFloat(),
+                            ex.toFloat(),
+                            ey.toFloat(),
+                            durationMs.toInt()
+                        ) == "OK"
+                    }.getOrDefault(false)
+                }
+            } else false
+            if (!injectedViaBinder) {
+                ShizukuPrivilegeBridge.executePrivilegedShell(
+                    "input -d $displayId swipe $sx $sy $ex $ey $durationMs"
+                )
+            }
             delay(360)
             refreshExternalDisplaySom(displayId)
         } else {
@@ -988,7 +1111,17 @@ class PhantomVirtualDisplayEngine(
     suspend fun pressBackInVirtualDisplay(): String {
         val displayId = ensureVirtualDisplayInitialized()
         val somSummary = if (externalActivityMode || presentation == null) {
-            ShizukuPrivilegeBridge.executePrivilegedShell("input -d $displayId keyevent 4")
+            val shellSvc = if (shellDisplayId == displayId) shellVdClient.currentServiceOrNull() else null
+            val injectedViaBinder = if (shellSvc != null) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        shellSvc.injectKeyEvent(displayId, android.view.KeyEvent.KEYCODE_BACK) == "OK"
+                    }.getOrDefault(false)
+                }
+            } else false
+            if (!injectedViaBinder) {
+                ShizukuPrivilegeBridge.executePrivilegedShell("input -d $displayId keyevent 4")
+            }
             delay(320)
             refreshExternalDisplaySom(displayId)
         } else {
@@ -1190,8 +1323,17 @@ class PhantomVirtualDisplayEngine(
 
         if (escapedTaskId <= 0) return ""
 
-        // Attempt 1: Direct Shizuku Binder IActivityTaskManager.moveRootTaskToDisplay(taskId, displayId)
-        var moved = tryMoveRootTaskViaShizukuBinder(escapedTaskId, displayId)
+        // Attempt 1: Direct Shell-UID UserService IActivityTaskManager.moveRootTaskToDisplay
+        var moved = shellVdClient.currentServiceOrNull()?.let { svc ->
+            withContext(Dispatchers.IO) {
+                runCatching { svc.moveTaskToDisplay(escapedTaskId, displayId) }.getOrDefault(false)
+            }
+        } ?: false
+
+        // Attempt 2: Direct Shizuku Binder IActivityTaskManager.moveRootTaskToDisplay(taskId, displayId)
+        if (!moved) {
+            moved = tryMoveRootTaskViaShizukuBinder(escapedTaskId, displayId)
+        }
 
         // Attempt 2: Privileged Shell fallback (am display move-stack / am task move)
         if (!moved) {
@@ -1339,7 +1481,8 @@ class PhantomVirtualDisplayEngine(
      */
     fun refreshStageSnapshotAndSom(): String {
         if (externalActivityMode) {
-            return refreshExternalDisplaySom(virtualDisplay?.display?.displayId ?: -1)
+            val activeId = shellDisplayId.takeIf { it > 0 } ?: virtualDisplay?.display?.displayId ?: -1
+            return refreshExternalDisplaySom(activeId)
         }
         val stage = rootStage ?: return ""
         val w = displayWidth
