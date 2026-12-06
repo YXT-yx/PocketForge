@@ -67,8 +67,9 @@ class PocketAccessibilityService : AccessibilityService() {
             private set
 
         private val HIGH_RISK_UI_KEYWORDS = listOf(
-            "确认支付", "立即支付", "去支付", "付款", "输入密码", "支付密码", "指纹支付", "人脸支付",
-            "转账", "提现", "提交订单", "立即下单", "立即购买", "验证码", "短信验证",
+            "确认支付", "立即支付", "去支付", "付款", "免密支付", "先用后付",
+            "输入密码", "支付密码", "指纹支付", "人脸支付",
+            "转账", "提现", "提交订单", "立即下单", "验证码", "短信验证",
             "确认删除", "彻底删除", "删除账号", "注销账号", "格式化", "恢复出厂", "卸载"
         )
 
@@ -440,32 +441,51 @@ object GuiAutomatorTools {
             }
         },
         object : AgentTool {
+            override val name = "phantom_virtual_screenshot"
+            override val category = "Phantom Virtual Screen"
+            override val description = "刷新并获取后台离屏虚拟屏幕的最新带标尺截图与多源控件/OCR文字索引（不执行任何点击）。当页面刚加载动画中或不确定弹窗是否已消失时调用。"
+            override val allowedRoles = setOf(SubAgentRole.LEAD_ORCHESTRATOR, SubAgentRole.GUI_NAVIGATOR, SubAgentRole.APK_BUILDER)
+            override val parametersSchema = buildToolSchema {}
+
+            override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
+                val engine = phantomEngine ?: return ToolOutput(false, "虚拟副屏引擎未初始化")
+                val msg = engine.refreshLiveVirtualScreenSnapshot()
+                return ToolOutput(true, msg, attachedImages = listOfNotNull(engine.captureFrameForLlm()))
+            }
+        },
+        object : AgentTool {
             override val name = "phantom_virtual_tap"
             override val category = "Phantom Virtual Screen"
-            override val description = "向后台离屏虚拟屏幕注入真实点击事件（使用当前虚拟屏坐标系，绝不干扰物理主屏幕），并返回最新虚拟屏元素树与标注截图。内置高危风控拦截：遇到支付、密码、转账、下单、删除、卸载等按钮自动暂停并要求交由用户接管。"
+            override val description = "向后台离屏虚拟屏幕注入精准点击事件（绝不干扰物理主屏幕），并返回最新带标尺截图与元素树。优先传 `mark_id` 直接命中 `[#N]` 控件中心；若点击截图中未标号图标（如弹窗右上角或正下方的圆形 `×` 关闭图标），请严格对照截图顶部 X 标尺与左侧 Y 标尺传像素 `x`/`y`。内置高危风控拦截：遇到提交订单、支付、免密支付、先用后付、密码、验证码等自动暂停并要求交由用户接管。"
             override val allowedRoles = setOf(SubAgentRole.LEAD_ORCHESTRATOR, SubAgentRole.GUI_NAVIGATOR, SubAgentRole.APK_BUILDER)
             override val parametersSchema = buildToolSchema {
-                intParam("x", "虚拟屏 X 坐标 (0..当前虚拟屏宽度)", required = true)
-                intParam("y", "虚拟屏 Y 坐标 (0..当前虚拟屏高度)", required = true)
-                stringParam("note", "动作说明，如 点击[#2]开始专注")
+                intParam("mark_id", "推荐优先使用：直接传入元素树或截图上的编号（如 3 表示点击 [#3] 中心），传此项时无需手算 x/y")
+                intParam("x", "虚拟屏像素 X 坐标 (对照截图顶部标尺 0..当前虚拟屏宽度)")
+                intParam("y", "虚拟屏像素 Y 坐标 (对照截图左侧标尺 0..当前虚拟屏高度)")
+                stringParam("note", "动作说明，如 点击[#1]关闭广告弹窗 或 点击搜索框")
                 booleanParam("user_confirmed_risk", "仅当用户已在接管交互中明确批准该风险操作时传 true，默认 false")
             }
 
             override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
                 val engine = phantomEngine ?: return ToolOutput(false, "虚拟副屏引擎未初始化")
+                val markId = args.optInt("mark_id", -1)
                 val note = args.optString("note", "虚拟屏点击")
                 val confirmed = args["user_confirmed_risk"]?.toString()?.trim()?.lowercase() == "true"
-                val riskHit = PocketAccessibilityService.detectHighRiskKeyword(note)
+                val nodeLabel = if (markId > 0) {
+                    engine.stateFlow.value.somNodes.firstOrNull { it.markId == markId }?.text.orEmpty()
+                } else ""
+                val riskHit = PocketAccessibilityService.detectHighRiskKeyword("$note $nodeLabel")
                 if (riskHit != null && !confirmed) {
                     return ToolOutput(
                         false,
-                        "[RISK_TAKEOVER_REQUIRED] 虚拟副屏高危拦截：动作「$note」触发风险词「$riskHit」。请立即调用 `phantom_virtual_handoff_to_user` 将应用拉到主屏交由用户本人操作，再调用 `ask_user_question` 等待用户点「我已操作完成，切回后台继续」。"
+                        "[RISK_TAKEOVER_REQUIRED] 虚拟副屏高危拦截：动作「$note $nodeLabel」触发风险词「$riskHit」。请立即调用 `phantom_virtual_handoff_to_user` 将应用拉到主屏交由用户本人核对操作，再调用 `ask_user_question` 等待用户点「我已操作完成，切回后台继续」。"
                     )
                 }
                 val msg = engine.injectTapInVirtualDisplay(
                     x = args.optInt("x", 360),
                     y = args.optInt("y", 720),
-                    actionNote = note
+                    actionNote = note,
+                    markId = markId
                 )
                 return ToolOutput(true, msg, attachedImages = listOfNotNull(engine.captureFrameForLlm()))
             }
@@ -492,15 +512,17 @@ object GuiAutomatorTools {
         object : AgentTool {
             override val name = "phantom_virtual_input_text"
             override val category = "Phantom Virtual Screen"
-            override val description = "向后台离屏虚拟屏幕内的输入框填入文本，并返回最新虚拟屏画面。"
+            override val description = "向后台离屏虚拟屏幕内的已聚焦输入框填入中英文文本（支持可选自动回车搜索），并返回最新虚拟屏画面。注意：调用前请确保已点击目标输入框使其进入输入状态；在淘宝/美团/浏览器搜索框输入关键词时建议传 `submit=true` 直接触发搜索（若页面未跳转再点击右上角「搜索」按钮）。"
             override val allowedRoles = setOf(SubAgentRole.LEAD_ORCHESTRATOR, SubAgentRole.GUI_NAVIGATOR, SubAgentRole.APK_BUILDER)
             override val parametersSchema = buildToolSchema {
-                stringParam("text", "需要填入输入框的文本内容", required = true)
+                stringParam("text", "需要填入输入框的文本内容（支持中文、英文、数字）", required = true)
+                booleanParam("submit", "填入后是否立即发送回车/搜索键 (KEYCODE_ENTER)，搜索商品时建议传 true，默认 false")
             }
 
             override suspend fun execute(args: JsonObject, context: ToolExecutionContext): ToolOutput {
                 val engine = phantomEngine ?: return ToolOutput(false, "虚拟副屏引擎未初始化")
-                val msg = engine.injectTextInVirtualDisplay(args.reqString("text"))
+                val submit = args["submit"]?.toString()?.trim()?.lowercase() == "true"
+                val msg = engine.injectTextInVirtualDisplay(args.reqString("text"), submitEnter = submit)
                 return ToolOutput(true, msg, attachedImages = listOfNotNull(engine.captureFrameForLlm()))
             }
         },

@@ -37,7 +37,7 @@ class ShellVirtualDisplayClient(private val appContext: Context) {
             .daemon(false)
             .processNameSuffix("vscreen")
             .debuggable(false)
-            .version(2)
+            .version(3)
     }
 
     private val serviceConnection = object : ServiceConnection {

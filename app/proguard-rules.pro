@@ -28,6 +28,7 @@
 -keep class moe.shizuku.** { *; }
 -keep class com.pocketforge.capabilities.guiautomator.ShellVirtualDisplayService { *; }
 -keep class com.pocketforge.capabilities.guiautomator.ShellVirtualDisplayDaemon { *; }
+-keep class com.pocketforge.capabilities.guiautomator.ShellUiTreeInspector { *; }
 -keep class com.pocketforge.capabilities.guiautomator.IShellVirtualDisplayService** { *; }
 
 # 4. Eclipse JGit, PDFBox, ML Kit OCR & WebRTC JNI

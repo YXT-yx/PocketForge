@@ -12,6 +12,7 @@ interface IShellVirtualDisplayService {
     boolean moveTaskToDisplay(int taskId, int displayId) = 7;
     String execShell(String command) = 8;
     String getDiagnostics() = 9;
-    String injectText(int displayId, String text) = 10;
+    String injectText(int displayId, String text, boolean pressEnter) = 10;
+    String dumpDisplayNodesJson(int displayId) = 11;
     void destroy() = 16777114;
 }

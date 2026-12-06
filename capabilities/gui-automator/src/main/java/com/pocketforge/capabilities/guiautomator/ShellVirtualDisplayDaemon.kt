@@ -211,7 +211,20 @@ object ShellVirtualDisplayDaemon {
                 "/text" -> {
                     val id = query["id"]?.toIntOrNull() ?: -1
                     val text = query["text"].orEmpty()
-                    writeText(out, 200, injectText(id, text))
+                    val enter = query["enter"] == "1" || query["enter"] == "true"
+                    writeText(out, 200, injectText(id, text, enter))
+                }
+                "/nodes" -> {
+                    val id = query["id"]?.toIntOrNull() ?: displays.keys.firstOrNull() ?: -1
+                    val dd = displays[id]
+                    val w = query["w"]?.toIntOrNull() ?: dd?.width ?: 720
+                    val h = query["h"]?.toIntOrNull() ?: dd?.height ?: 1440
+                    writeBytes(
+                        out,
+                        200,
+                        "application/json; charset=utf-8",
+                        ShellUiTreeInspector.dumpDisplayNodesJson(id, w, h).toByteArray(Charsets.UTF_8)
+                    )
                 }
                 "/move_task" -> {
                     val taskId = query["taskId"]?.toIntOrNull() ?: -1
@@ -446,29 +459,44 @@ object ShellVirtualDisplayDaemon {
         "ERR:${unwrap(t).message}"
     }
 
-    private fun injectText(displayId: Int, text: String): String {
+    private fun injectText(displayId: Int, text: String, pressEnter: Boolean = false): String {
         if (text.isEmpty()) return "ERR:empty_text"
         return try {
-            val clipOk = setClipboardAsShell(text)
-            if (clipOk) {
-                SystemClock.sleep(60L)
-                val pasteRes = injectKey(displayId, KeyEvent.KEYCODE_PASTE)
-                if (pasteRes == "OK") return "OK:clipboard_paste"
+            var mode = ""
+            if (ShellUiTreeInspector.trySetTextOnDisplay(displayId, text)) {
+                mode = "uiautomation_set_text"
             }
-            val kcm = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)
-            var injectedAny = false
-            for (ch in text) {
-                val evs = kcm.getEvents(charArrayOf(ch)) ?: continue
-                for (e in evs) {
-                    val now = SystemClock.uptimeMillis()
-                    injectInputEvent(
-                        KeyEvent(now, now, e.action, e.keyCode, 0, e.metaState, -1, 0, 0, InputDevice.SOURCE_KEYBOARD),
-                        displayId
-                    )
-                    injectedAny = true
+            if (mode.isEmpty()) {
+                val clipOk = setClipboardAsShell(text)
+                if (clipOk) {
+                    SystemClock.sleep(60L)
+                    val pasteRes = injectKey(displayId, KeyEvent.KEYCODE_PASTE)
+                    if (pasteRes == "OK") mode = "clipboard_paste"
                 }
             }
-            if (injectedAny) "OK:kcm" else "ERR:clipboard_and_kcm_failed"
+            if (mode.isEmpty()) {
+                val kcm = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)
+                var injectedAny = false
+                for (ch in text) {
+                    val evs = kcm.getEvents(charArrayOf(ch)) ?: continue
+                    for (e in evs) {
+                        val now = SystemClock.uptimeMillis()
+                        injectInputEvent(
+                            KeyEvent(now, now, e.action, e.keyCode, 0, e.metaState, -1, 0, 0, InputDevice.SOURCE_KEYBOARD),
+                            displayId
+                        )
+                        injectedAny = true
+                    }
+                }
+                if (injectedAny) mode = "kcm"
+            }
+            if (mode.isEmpty()) return "ERR:all_text_methods_failed"
+            if (pressEnter) {
+                SystemClock.sleep(140L)
+                injectKey(displayId, KeyEvent.KEYCODE_ENTER)
+                mode += "+enter"
+            }
+            "OK:$mode"
         } catch (t: Throwable) {
             "ERR:${unwrap(t).message}"
         }

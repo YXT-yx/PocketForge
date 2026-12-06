@@ -281,33 +281,52 @@ class ShellVirtualDisplayService : IShellVirtualDisplayService.Stub() {
         return "uid=${Process.myUid()} displays=[$ids]"
     }
 
-    override fun injectText(displayId: Int, text: String?): String {
+    override fun injectText(displayId: Int, text: String?, pressEnter: Boolean): String {
         if (text.isNullOrEmpty()) return "ERR:empty_text"
         return try {
-            val clipOk = setClipboardAsShell(text)
-            if (clipOk) {
-                SystemClock.sleep(60L)
-                val pasteRes = injectKeyEvent(displayId, KeyEvent.KEYCODE_PASTE)
-                if (pasteRes == "OK") return "OK:clipboard_paste"
+            var mode = ""
+            if (ShellUiTreeInspector.trySetTextOnDisplay(displayId, text)) {
+                mode = "uiautomation_set_text"
             }
-            // Fallback for pure ASCII via KeyCharacterMap directly into displayId
-            val kcm = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)
-            var injectedAny = false
-            for (ch in text) {
-                val evs = kcm.getEvents(charArrayOf(ch)) ?: continue
-                for (e in evs) {
-                    val now = SystemClock.uptimeMillis()
-                    injectInputEvent(
-                        KeyEvent(now, now, e.action, e.keyCode, 0, e.metaState, -1, 0, 0, InputDevice.SOURCE_KEYBOARD),
-                        displayId
-                    )
-                    injectedAny = true
+            if (mode.isEmpty()) {
+                val clipOk = setClipboardAsShell(text)
+                if (clipOk) {
+                    SystemClock.sleep(60L)
+                    val pasteRes = injectKeyEvent(displayId, KeyEvent.KEYCODE_PASTE)
+                    if (pasteRes == "OK") mode = "clipboard_paste"
                 }
             }
-            if (injectedAny) "OK:kcm" else "ERR:clipboard_and_kcm_failed"
+            if (mode.isEmpty()) {
+                val kcm = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)
+                var injectedAny = false
+                for (ch in text) {
+                    val evs = kcm.getEvents(charArrayOf(ch)) ?: continue
+                    for (e in evs) {
+                        val now = SystemClock.uptimeMillis()
+                        injectInputEvent(
+                            KeyEvent(now, now, e.action, e.keyCode, 0, e.metaState, -1, 0, 0, InputDevice.SOURCE_KEYBOARD),
+                            displayId
+                        )
+                        injectedAny = true
+                    }
+                }
+                if (injectedAny) mode = "kcm"
+            }
+            if (mode.isEmpty()) return "ERR:all_text_methods_failed"
+            if (pressEnter) {
+                SystemClock.sleep(140L)
+                injectKeyEvent(displayId, KeyEvent.KEYCODE_ENTER)
+                mode += "+enter"
+            }
+            "OK:$mode"
         } catch (t: Throwable) {
             "ERR:${unwrap(t).message}"
         }
+    }
+
+    override fun dumpDisplayNodesJson(displayId: Int): String {
+        val vd = displays[displayId]
+        return ShellUiTreeInspector.dumpDisplayNodesJson(displayId, vd?.width ?: 720, vd?.height ?: 1440)
     }
 
     private fun setClipboardAsShell(text: String): Boolean = try {

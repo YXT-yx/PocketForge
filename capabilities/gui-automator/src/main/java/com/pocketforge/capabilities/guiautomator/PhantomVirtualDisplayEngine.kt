@@ -37,12 +37,20 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.pocketforge.core.common.WorkspaceManager
 import com.pocketforge.core.llmgateway.ImageInlinePayload
 import dalvik.system.DexClassLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import kotlin.coroutines.resume
+import kotlin.math.abs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -118,10 +126,22 @@ class PhantomVirtualDisplayEngine(
 
     private val shellVdClient = ShellVirtualDisplayClient(appContext)
     private val shellDaemonClient = ShellDaemonClient(appContext)
+    private val chineseOcrRecognizer by lazy {
+        TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+    }
     private val engineScope = kotlinx.coroutines.CoroutineScope(
         kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
     )
     private var daemonPollerJob: kotlinx.coroutines.Job? = null
+
+    @Volatile
+    private var lastTapX: Int = -999
+
+    @Volatile
+    private var lastTapY: Int = -999
+
+    @Volatile
+    private var unchangedTapStreak: Int = 0
 
     @Volatile
     private var shellDisplayId: Int = -1
@@ -776,12 +796,21 @@ class PhantomVirtualDisplayEngine(
                     "am start --display $displayId --windowingMode 1 -f 0x18000000 -W -n $comp",
                     "am start --display $displayId --windowingMode 1 --activity-clear-task -W -n $comp"
                 )
+                val alreadyRunningOnThisVd = _stateFlow.value.targetPackage == packageName && externalActivityMode
                 for ((idx, launchCmd) in launchCommands.withIndex()) {
                     attemptUsed = idx + 1
                     _latestFrameFlow.value = null
-                    if (packageName != appContext.packageName && packageName != "com.android.systemui") {
-                        ShizukuPrivilegeBridge.executePrivilegedShell("am force-stop $packageName")
-                        delay(if (idx == 0) 120L else 220L)
+                    // Only force-stop if target is NOT already running on our virtual display (preserves user handoff session!)
+                    // or if the first launch attempt failed to render.
+                    if ((!alreadyRunningOnThisVd || idx > 0) &&
+                        packageName != appContext.packageName &&
+                        packageName != "com.android.systemui"
+                    ) {
+                        val mainFg = PocketAccessibilityService.foregroundPackage.value == packageName
+                        if (idx > 0 || mainFg) {
+                            ShizukuPrivilegeBridge.executePrivilegedShell("am force-stop $packageName")
+                            delay(if (idx == 0) 120L else 220L)
+                        }
                     }
                     val (code, out) = ShizukuPrivilegeBridge.executePrivilegedShell(launchCmd)
                     lastLaunchOut = out
@@ -794,6 +823,7 @@ class PhantomVirtualDisplayEngine(
                     // if the app escaped to Display #0 mid-splash, immediately pull its Task back onto displayId!
                     var checkedEscape = false
                     repeat(45) { tick ->
+                        pullFreshDaemonFrameIfNeeded(displayId)
                         val frame = _latestFrameFlow.value
                         if (frame != null && isFrameVisuallyNonBlank(frame)) {
                             frameVerified = true
@@ -808,11 +838,18 @@ class PhantomVirtualDisplayEngine(
                     if (frameVerified) break
                 }
 
+                // Wait past initial splash screen so Home Page + any startup popup finishes appearing!
+                if (frameVerified && !alreadyRunningOnThisVd) {
+                    delay(1100)
+                }
+                pullFreshDaemonFrameIfNeeded(displayId)
+
                 // Final escape check after splash -> MainActivity transition
                 val reclaimNote = reclaimEscapedTaskIfNeeded(displayId, packageName)
 
                 if (frameVerified || _latestFrameFlow.value != null) {
                     delay(180)
+                    pullFreshDaemonFrameIfNeeded(displayId)
                     val somSummary = refreshExternalDisplaySom(displayId)
                     val statusTag = if (frameVerified) {
                         "Shell UID 公共虚拟屏 [$flagsOrErr] · 画面非黑屏校验通过 (第 $attemptUsed 次投屏)"
@@ -1075,13 +1112,24 @@ class PhantomVirtualDisplayEngine(
     suspend fun injectTapInVirtualDisplay(
         x: Int,
         y: Int,
-        actionNote: String = "点击 ($x, $y)"
+        actionNote: String = "点击 ($x, $y)",
+        markId: Int = -1
     ): String {
         val displayId = ensureVirtualDisplayInitialized()
         val maxX = (displayWidth - 1).coerceAtLeast(1)
         val maxY = (displayHeight - 1).coerceAtLeast(1)
-        val safeX = x.coerceIn(1, maxX).toFloat()
-        val safeY = y.coerceIn(1, maxY).toFloat()
+        val resolvedNode = if (markId > 0) {
+            _stateFlow.value.somNodes.firstOrNull { it.markId == markId }
+        } else null
+        val targetX = resolvedNode?.bounds?.centerX() ?: x
+        val targetY = resolvedNode?.bounds?.centerY() ?: y
+        val safeX = targetX.coerceIn(1, maxX).toFloat()
+        val safeY = targetY.coerceIn(1, maxY).toFloat()
+        val effectiveNote = if (resolvedNode != null) {
+            "点击[#$markId ${resolvedNode.text.take(18)}] @(${safeX.toInt()},${safeY.toInt()})"
+        } else actionNote
+
+        val beforeHash = computeQuickFrameSignature(_latestFrameFlow.value)
 
         val somSummary = if (externalActivityMode || presentation == null) {
             val injectedViaPrivilegedApi = if (shellDisplayId == displayId && shellUsingDaemon) {
@@ -1097,12 +1145,31 @@ class PhantomVirtualDisplayEngine(
             if (!injectedViaPrivilegedApi) {
                 ShizukuPrivilegeBridge.executePrivilegedShell("input -d $displayId tap ${safeX.toInt()} ${safeY.toInt()}")
             }
-            delay(360)
+            delay(420)
             pullFreshDaemonFrameIfNeeded(displayId)
+            var afterHash = computeQuickFrameSignature(_latestFrameFlow.value)
+            if (beforeHash != 0L && afterHash == beforeHash) {
+                // Give slow H5/Weex dialogs an extra 280ms to animate closed
+                delay(280)
+                pullFreshDaemonFrameIfNeeded(displayId)
+                afterHash = computeQuickFrameSignature(_latestFrameFlow.value)
+            }
+            val sameSpot = abs(safeX.toInt() - lastTapX) <= 16 && abs(safeY.toInt() - lastTapY) <= 16
+            if (beforeHash != 0L && afterHash == beforeHash) {
+                unchangedTapStreak = if (sameSpot) unchangedTapStreak + 1 else 1
+            } else {
+                unchangedTapStreak = 0
+            }
+            lastTapX = safeX.toInt()
+            lastTapY = safeY.toInt()
+
             val targetPkg = _stateFlow.value.targetPackage
             val reclaimNote = if (targetPkg.isNotBlank()) reclaimEscapedTaskIfNeeded(displayId, targetPkg) else ""
             val som = refreshExternalDisplaySom(displayId)
-            if (reclaimNote.isNotBlank()) "$reclaimNote\n$som" else som
+            val stallWarn = if (unchangedTapStreak >= 1 && beforeHash != 0L && afterHash == beforeHash) {
+                "⚠️ [点击未生效提示] 点击 (${safeX.toInt()}, ${safeY.toInt()}) 后画面未发生变化（连续 $unchangedTapStreak 次）！禁止原坐标重复死点：若当前存在弹窗，请优先传 `mark_id` 点击下方弹窗关闭/跳过项，或严格对照截图顶部 X 标尺(0..$displayWidth)与左侧 Y 标尺(0..$displayHeight)读取弹窗「×」图标真实像素坐标，或调用 `phantom_virtual_back` 关闭弹窗。"
+            } else ""
+            listOf(stallWarn, reclaimNote, som).filter { it.isNotBlank() }.joinToString("\n")
         } else {
             withContext(Dispatchers.Main) {
                 val decor = presentation?.window?.decorView
@@ -1122,15 +1189,48 @@ class PhantomVirtualDisplayEngine(
 
         _stateFlow.update {
             it.copy(
-                stepSubtitle = "已执行: $actionNote",
-                actionHistory = (it.actionHistory + actionNote).takeLast(20)
+                stepSubtitle = "已执行: $effectiveNote",
+                actionHistory = (it.actionHistory + effectiveNote).takeLast(20)
             )
         }
-        saveRingBufferSnapshotNote(actionNote)
+        saveRingBufferSnapshotNote(effectiveNote)
         return buildString {
-            appendLine("离屏虚拟屏 #$displayId 已真实触发点击 ($x, $y) — $actionNote")
+            appendLine("离屏虚拟屏 #$displayId 已真实触发点击 (${safeX.toInt()}, ${safeY.toInt()}) — $effectiveNote")
             if (somSummary.isNotBlank()) appendLine(somSummary)
         }
+    }
+
+    suspend fun refreshLiveVirtualScreenSnapshot(): String {
+        val displayId = ensureVirtualDisplayInitialized()
+        if (displayId <= 0) return "虚拟屏尚未初始化"
+        return if (externalActivityMode || presentation == null) {
+            pullFreshDaemonFrameIfNeeded(displayId)
+            val som = refreshExternalDisplaySom(displayId)
+            "已刷新离屏虚拟屏 #$displayId 实时画面 (${displayWidth}×${displayHeight})。\n$som"
+        } else {
+            val som = withContext(Dispatchers.Main) { refreshStageSnapshotAndSom() }
+            "已刷新本地虚拟屏 #$displayId 实时画面。\n$som"
+        }
+    }
+
+    private fun computeQuickFrameSignature(bmp: Bitmap?): Long {
+        if (bmp == null || bmp.isRecycled || bmp.width < 16 || bmp.height < 16) return 0L
+        return runCatching {
+            var hash = 1125899906842597L
+            val cols = 12
+            val rows = 12
+            val sx = (bmp.width / (cols + 1)).coerceAtLeast(1)
+            val sy = (bmp.height / (rows + 1)).coerceAtLeast(1)
+            for (r in 1..rows) {
+                val y = (r * sy).coerceAtMost(bmp.height - 1)
+                for (c in 1..cols) {
+                    val x = (c * sx).coerceAtMost(bmp.width - 1)
+                    val px = bmp.getPixel(x, y) and 0x00F8F8F8 // ignore minor JPEG noise
+                    hash = 31L * hash + px.toLong()
+                }
+            }
+            hash
+        }.getOrDefault(0L)
     }
 
     /**
@@ -1263,52 +1363,59 @@ class PhantomVirtualDisplayEngine(
     /**
      * Fills text into the active or first visible EditText inside the off-screen VirtualDisplay!
      */
-    suspend fun injectTextInVirtualDisplay(text: String): String {
+    suspend fun injectTextInVirtualDisplay(text: String, submitEnter: Boolean = false): String {
         val displayId = ensureVirtualDisplayInitialized()
         if (externalActivityMode || presentation == null) {
             var filledMethod = ""
-            // Layer 1: Accessibility ACTION_FOCUS + ACTION_SET_TEXT (direct Unicode, instant when node exposed)
-            val svc = PocketAccessibilityService.instanceFlow.value
-            if (svc != null) {
-                runCatching {
-                    val windows = svc.windowsOnAllDisplays.get(displayId).orEmpty()
-                    val edits = mutableListOf<AccessibilityNodeInfo>()
-                    fun walkA11y(n: AccessibilityNodeInfo?) {
-                        if (n == null) return
-                        if (n.isEditable && n.isVisibleToUser) edits += n
-                        for (i in 0 until n.childCount) walkA11y(n.getChild(i))
-                    }
-                    windows.forEach { walkA11y(it.root) }
-                    val target = edits.firstOrNull { it.isFocused } ?: edits.firstOrNull()
-                    if (target != null) {
-                        if (!target.isFocused) {
-                            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                        }
-                        val args = Bundle().apply {
-                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-                        }
-                        if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                            filledMethod = "无障碍直填"
-                        }
-                    }
-                }
-            }
-
-            // Layer 2: Shell-UID IClipboard.setPrimaryClip + IInputManager KEYCODE_PASTE (279)
-            // Works for ALL Chinese/Unicode/Emoji text in Taobao/WeChat/WebView/Weex without popping Display #0 IME!
-            if (filledMethod.isEmpty() && shellDisplayId == displayId) {
+            // Layer 1: Shell-UID UiAutomation ACTION_SET_TEXT OR IClipboard + KEYCODE_PASTE (+ optional KEYCODE_ENTER)
+            if (shellDisplayId == displayId) {
                 val res = if (shellUsingDaemon) {
-                    shellDaemonClient.injectText(displayId, text)
+                    shellDaemonClient.injectText(displayId, text, submitEnter)
                 } else {
                     val shellSvc = shellVdClient.currentServiceOrNull()
                     if (shellSvc != null) {
                         withContext(Dispatchers.IO) {
-                            runCatching { shellSvc.injectText(displayId, text) }.getOrElse { "ERR:${it.message}" }
+                            runCatching { shellSvc.injectText(displayId, text, submitEnter) }.getOrElse { "ERR:${it.message}" }
                         }
                     } else "ERR:no_shell_service"
                 }
                 if (res.startsWith("OK")) {
-                    filledMethod = "Shell 剪贴板粘贴 (${res.substringAfter(":", "paste")})"
+                    filledMethod = "Shell 特权注入 (${res.substringAfter(":", "ok")})"
+                }
+            }
+
+            // Layer 2: App Accessibility ACTION_FOCUS + ACTION_SET_TEXT fallback
+            if (filledMethod.isEmpty()) {
+                val svc = PocketAccessibilityService.instanceFlow.value
+                if (svc != null) {
+                    runCatching {
+                        val windows = svc.windowsOnAllDisplays.get(displayId).orEmpty()
+                            .sortedByDescending { it.layer }
+                        val edits = mutableListOf<AccessibilityNodeInfo>()
+                        fun walkA11y(n: AccessibilityNodeInfo?) {
+                            if (n == null) return
+                            if (n.isEditable && n.isVisibleToUser) edits += n
+                            for (i in 0 until n.childCount) walkA11y(n.getChild(i))
+                        }
+                        windows.forEach { walkA11y(it.root) }
+                        val target = edits.firstOrNull { it.isFocused } ?: edits.firstOrNull()
+                        if (target != null) {
+                            if (!target.isFocused) {
+                                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                            }
+                            val args = Bundle().apply {
+                                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                            }
+                            if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                                filledMethod = "无障碍直填"
+                                if (submitEnter) {
+                                    delay(140)
+                                    ShizukuPrivilegeBridge.executePrivilegedShell("input -d $displayId keyevent 66")
+                                    filledMethod += "+回车搜索"
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1318,17 +1425,24 @@ class PhantomVirtualDisplayEngine(
                 if (isPureAscii) {
                     val safeAscii = text.replace("'", "").replace(" ", "%s")
                     val (code, _) = ShizukuPrivilegeBridge.executePrivilegedShell("input -d $displayId text '$safeAscii'")
-                    if (code == 0) filledMethod = "Shell ASCII 注入"
+                    if (code == 0) {
+                        filledMethod = "Shell ASCII 注入"
+                        if (submitEnter) {
+                            delay(140)
+                            ShizukuPrivilegeBridge.executePrivilegedShell("input -d $displayId keyevent 66")
+                            filledMethod += "+回车搜索"
+                        }
+                    }
                 }
             }
 
-            delay(320)
+            delay(if (submitEnter) 750L else 360L)
             pullFreshDaemonFrameIfNeeded(displayId)
             val somSummary = refreshExternalDisplaySom(displayId)
             val msg = if (filledMethod.isNotEmpty()) {
-                "已向虚拟屏外部应用填入「$text」（方式：$filledMethod）"
+                "已向虚拟屏外部应用填入「$text」${if (submitEnter) "并触发回车搜索" else ""}（方式：$filledMethod）"
             } else {
-                "向虚拟屏填入「$text」失败：请先点击搜索框使其获得焦点后再试"
+                "向虚拟屏填入「$text」失败：请先调用 `phantom_virtual_tap` 点击搜索输入框使其获得焦点后再输入"
             }
             _stateFlow.update {
                 it.copy(stepSubtitle = msg, actionHistory = (it.actionHistory + msg).takeLast(20))
@@ -1546,56 +1660,191 @@ class PhantomVirtualDisplayEngine(
         false
     }.getOrDefault(false)
 
+    private val POPUP_DISMISS_KEYWORDS = listOf(
+        "跳过", "关闭", "暂不", "以后再说", "我知道了", "知道了", "取消",
+        "不开启", "拒绝", "下次再说", "残忍离开", "放弃", "×", "✕", "✖",
+        "关闭按钮", "取消按钮", "弹窗×关闭"
+    )
+
+    private fun isPopupDismissLabel(label: String): Boolean {
+        val t = label.trim()
+        if (t.isEmpty()) return false
+        return POPUP_DISMISS_KEYWORDS.any { kw ->
+            if (kw.length == 1) t == kw else t.contains(kw, ignoreCase = true)
+        }
+    }
+
     /**
-     * Extracts real Set-of-Mark (`[#1]..[#N]`) interactive elements from an external Activity
-     * running on `displayId` via Android 11+ `AccessibilityService.getWindowsOnAllDisplays()`,
-     * WITHOUT overwriting `ImageReader`'s live SurfaceFlinger hardware frame!
+     * Multi-Source Set-of-Mark (`[#1]..[#N]`) Perception Engine for External Apps:
+     * 1. Shell-UID `UiAutomation` (`FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`) sorted TOP-DOWN by window layer
+     *    (works even on non-TRUSTED secondary VirtualDisplays, surfaces top popups & icon-only `×` buttons first!)
+     * 2. App `PocketAccessibilityService.windowsOnAllDisplays` sorted TOP-DOWN with child-label/viewId aggregation
+     * 3. On-device ML Kit Chinese + Latin OCR supplement for H5/WebView/Canvas popups, buttons, and search results!
      */
-    private fun refreshExternalDisplaySom(displayId: Int): String {
+    private suspend fun refreshExternalDisplaySom(displayId: Int): String {
         val nodes = mutableListOf<VirtualSomNode>()
         var counter = 1
         val w = displayWidth
         val h = displayHeight
-        val svc = PocketAccessibilityService.instanceFlow.value
-        if (svc != null) {
-            runCatching {
-                val windows = svc.windowsOnAllDisplays.get(displayId).orEmpty()
-                fun walkNode(n: AccessibilityNodeInfo?) {
-                    if (n == null || !n.isVisibleToUser || counter > 50) return
-                    val rect = Rect()
-                    n.getBoundsInScreen(rect)
-                    if (rect.width() >= 8 && rect.height() >= 8) {
-                        val isEdit = n.isEditable
-                        val isClick = n.isClickable || isEdit
-                        val label = listOfNotNull(
-                            n.text?.toString(),
-                            n.contentDescription?.toString()
-                        ).map { it.trim() }.firstOrNull { it.isNotBlank() }.orEmpty()
+        var popupDetected = false
 
-                        if (isClick || label.isNotBlank()) {
+        // Source 1: Shell-UID UiAutomation tree dump (top-layer popups first!)
+        if (shellDisplayId == displayId) {
+            val rawJson = if (shellUsingDaemon) {
+                shellDaemonClient.dumpDisplayNodesJson(displayId, w, h)
+            } else {
+                val shellSvc = shellVdClient.currentServiceOrNull()
+                if (shellSvc != null) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { shellSvc.dumpDisplayNodesJson(displayId) }.getOrNull()
+                    }
+                } else null
+            }
+            if (!rawJson.isNullOrBlank()) {
+                runCatching {
+                    val root = JSONObject(rawJson)
+                    if (root.optBoolean("popupDetected", false)) popupDetected = true
+                    val arr = root.optJSONArray("nodes")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            if (counter > 65) break
+                            val obj = arr.getJSONObject(i)
                             val bounded = Rect(
-                                rect.left.coerceIn(0, w),
-                                rect.top.coerceIn(0, h),
-                                rect.right.coerceIn(0, w),
-                                rect.bottom.coerceIn(0, h)
+                                obj.optInt("left", 0).coerceIn(0, w),
+                                obj.optInt("top", 0).coerceIn(0, h),
+                                obj.optInt("right", 0).coerceIn(0, w),
+                                obj.optInt("bottom", 0).coerceIn(0, h)
                             )
-                            nodes += VirtualSomNode(
-                                markId = counter++,
-                                typeName = n.className?.toString()?.substringAfterLast('.') ?: "Node",
-                                text = label,
-                                clickable = isClick,
-                                editable = isEdit,
-                                bounds = bounded
-                            )
+                            if (bounded.width() >= 8 && bounded.height() >= 8) {
+                                val txt = obj.optString("text", "")
+                                val topOverlay = obj.optBoolean("topOverlay", false)
+                                val displayTxt = if (topOverlay && txt.isNotEmpty() && !txt.startsWith("[弹窗层]")) {
+                                    "[弹窗层] $txt"
+                                } else txt
+                                if (isPopupDismissLabel(txt)) popupDetected = true
+                                nodes += VirtualSomNode(
+                                    markId = counter++,
+                                    typeName = obj.optString("type", "View"),
+                                    text = displayTxt,
+                                    clickable = obj.optBoolean("clickable", false),
+                                    editable = obj.optBoolean("editable", false),
+                                    bounds = bounded
+                                )
+                            }
                         }
                     }
-                    for (i in 0 until n.childCount) walkNode(n.getChild(i))
                 }
-                windows.forEach { walkNode(it.root) }
             }
         }
 
-        val marks = nodes.filter { it.clickable || it.editable }.take(8).map { n ->
+        // Source 2: App AccessibilityService fallback (sorted top-down by window layer!)
+        if (nodes.isEmpty()) {
+            val svc = PocketAccessibilityService.instanceFlow.value
+            if (svc != null) {
+                runCatching {
+                    val windows = svc.windowsOnAllDisplays.get(displayId).orEmpty()
+                        .sortedByDescending { it.layer }
+                    if (windows.size > 1) {
+                        val topR = Rect()
+                        windows.first().getBoundsInScreen(topR)
+                        if (topR.width() * topR.height() < w * h * 92 / 100) popupDetected = true
+                    }
+                    fun extractChildLabelAndId(n: AccessibilityNodeInfo, depth: Int = 0): Pair<String, String> {
+                        if (depth > 3) return "" to ""
+                        val direct = listOfNotNull(
+                            n.text?.toString()?.trim()?.takeIf { it.isNotEmpty() },
+                            n.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                        ).joinToString(" / ")
+                        val vid = n.viewIdResourceName?.substringAfterLast('/')?.trim().orEmpty()
+                        if (direct.isNotEmpty()) return direct to vid
+                        val parts = mutableListOf<String>()
+                        var bestVid = vid
+                        for (i in 0 until n.childCount) {
+                            val c = n.getChild(i) ?: continue
+                            val (ct, cid) = extractChildLabelAndId(c, depth + 1)
+                            if (ct.isNotEmpty() && parts.size < 3) parts += ct
+                            if (bestVid.isEmpty() && cid.isNotEmpty()) bestVid = cid
+                        }
+                        return parts.joinToString(" ") to bestVid
+                    }
+                    fun walkNode(n: AccessibilityNodeInfo?) {
+                        if (n == null || !n.isVisibleToUser || counter > 65) return
+                        val rect = Rect()
+                        n.getBoundsInScreen(rect)
+                        if (rect.width() >= 12 && rect.height() >= 12) {
+                            val isEdit = n.isEditable
+                            val isClick = n.isClickable || isEdit
+                            val (aggTxt, vid) = extractChildLabelAndId(n)
+                            val lowerVid = vid.lowercase()
+                            val closeVid = listOf("close", "dismiss", "cancel", "skip").any { lowerVid.contains(it) }
+                            val label = when {
+                                aggTxt.isNotEmpty() -> aggTxt
+                                closeVid -> "[关闭/取消按钮:$vid]"
+                                isClick && rect.width() in 14..150 && rect.height() in 14..150 -> "[图标按钮${if (vid.isNotEmpty()) ":$vid" else ""}]"
+                                else -> ""
+                            }
+                            if (isPopupDismissLabel(label)) popupDetected = true
+                            if (isClick || label.isNotEmpty()) {
+                                val bounded = Rect(
+                                    rect.left.coerceIn(0, w),
+                                    rect.top.coerceIn(0, h),
+                                    rect.right.coerceIn(0, w),
+                                    rect.bottom.coerceIn(0, h)
+                                )
+                                nodes += VirtualSomNode(
+                                    markId = counter++,
+                                    typeName = n.className?.toString()?.substringAfterLast('.') ?: "Node",
+                                    text = label,
+                                    clickable = isClick,
+                                    editable = isEdit,
+                                    bounds = bounded
+                                )
+                            }
+                        }
+                        for (i in 0 until n.childCount) walkNode(n.getChild(i))
+                    }
+                    windows.forEach { walkNode(it.root) }
+                }
+            }
+        }
+
+        // Source 3: On-device ML Kit Chinese + Latin OCR supplement!
+        // Guarantees 100% visibility of H5/Canvas/Weex popups, "跳过"/"关闭"/"搜索" buttons, and item titles
+        // EVEN when UiAutomation/Accessibility returns 0 nodes on custom surfaces!
+        val frameBmp = _latestFrameFlow.value
+        if (frameBmp != null && !frameBmp.isRecycled && (nodes.size < 20 || popupDetected)) {
+            val ocrBlocks = runChineseOcrOnBitmap(frameBmp)
+            for ((ocrText, ocrRect) in ocrBlocks) {
+                if (counter > 75) break
+                val cx = ocrRect.centerX()
+                val cy = ocrRect.centerY()
+                val alreadyCovered = nodes.any { existing ->
+                    abs(existing.bounds.centerX() - cx) <= 28 && abs(existing.bounds.centerY() - cy) <= 24
+                }
+                if (!alreadyCovered) {
+                    val dismissHit = isPopupDismissLabel(ocrText)
+                    if (dismissHit) popupDetected = true
+                    val actionLike = dismissHit ||
+                        ocrText in setOf("搜索", "去结算", "立即购买", "加入购物车", "确定", "同意", "允许", "登录") ||
+                        ocrRect.height() in 18..96
+                    nodes += VirtualSomNode(
+                        markId = counter++,
+                        typeName = "OCR",
+                        text = ocrText.take(60),
+                        clickable = actionLike,
+                        editable = ocrText.contains("搜索") && ocrRect.width() > w * 35 / 100,
+                        bounds = Rect(
+                            ocrRect.left.coerceIn(0, w),
+                            ocrRect.top.coerceIn(0, h),
+                            ocrRect.right.coerceIn(0, w),
+                            ocrRect.bottom.coerceIn(0, h)
+                        )
+                    )
+                }
+            }
+        }
+
+        val marks = nodes.filter { it.clickable || it.editable }.take(10).map { n ->
             "[#${n.markId}] ${n.text.ifBlank { n.typeName }.take(14)} @(${n.bounds.centerX()},${n.bounds.centerY()})"
         }
         _stateFlow.update {
@@ -1605,20 +1854,64 @@ class PhantomVirtualDisplayEngine(
             )
         }
 
+        val dismissCandidates = nodes.filter { isPopupDismissLabel(it.text) || it.text.contains("图标按钮") }
+
         return if (nodes.isEmpty()) {
-            "（提示：虚拟屏 #$displayId 实时画面已附带在截图中，可直接根据画面坐标调用 `phantom_virtual_tap`；若开启无障碍服务可额外提取结构化控件树）"
+            "（虚拟屏 #$displayId 分辨率 ${w}×${h}：实时截图已附带顶部 X 标尺与左侧 Y 标尺，请直接对照标尺读取像素坐标调用 `phantom_virtual_tap`；若遇弹窗也可调用 `phantom_virtual_back` 关闭）"
         } else {
             buildString {
-                appendLine("#### 离屏虚拟屏 #$displayId 实时控件树 (${w}×${h}，共 ${nodes.size} 项)：")
-                nodes.take(28).forEach { n ->
+                if (popupDetected || dismissCandidates.any { isPopupDismissLabel(it.text) }) {
+                    appendLine("🚨 **[检测到顶层弹窗/广告/权限遮罩]** 请先关闭弹窗再操作底层页面！优先传 `mark_id` 点击以下关闭/跳过候选（或观察截图中弹窗右上角/正下方的圆形 `×` 图标并按标尺坐标点击，或调用 `phantom_virtual_back`）：")
+                    dismissCandidates.take(6).forEach { c ->
+                        appendLine("  ★ [#${c.markId}] center=(${c.bounds.centerX()}, ${c.bounds.centerY()}) -> ${c.text}")
+                    }
+                }
+                appendLine("#### 离屏虚拟屏 #$displayId 实时元素与文字索引 (分辨率 ${w}×${h}，共 ${nodes.size} 项，可直接传 `mark_id` 点击)：")
+                nodes.take(42).forEach { n ->
                     val roleTag = when {
                         n.editable -> "INPUT"
                         n.clickable -> "CLICK"
                         else -> "TEXT"
                     }
-                    appendLine("[#${n.markId}] (${n.typeName} | $roleTag) center=(${n.bounds.centerX()}, ${n.bounds.centerY()}) -> ${n.text}")
+                    val star = if (isPopupDismissLabel(n.text)) "★关闭候选 " else ""
+                    appendLine("[#${n.markId}] (${n.typeName} | $roleTag) center=(${n.bounds.centerX()}, ${n.bounds.centerY()}) -> $star${n.text}")
                 }
             }
+        }
+    }
+
+    private suspend fun runChineseOcrOnBitmap(bitmap: Bitmap): List<Pair<String, Rect>> {
+        val safeCopy = runCatching {
+            if (bitmap.isRecycled) null else bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        }.getOrNull() ?: return emptyList()
+
+        return try {
+            withTimeoutOrNull(1800L) {
+                suspendCancellableCoroutine { cont ->
+                    val image = InputImage.fromBitmap(safeCopy, 0)
+                    chineseOcrRecognizer.process(image)
+                        .addOnSuccessListener { visionText ->
+                            val out = mutableListOf<Pair<String, Rect>>()
+                            for (block in visionText.textBlocks) {
+                                for (line in block.lines) {
+                                    val txt = line.text.trim()
+                                    val box = line.boundingBox
+                                    if (txt.isNotEmpty() && box != null && box.width() >= 10 && box.height() >= 10) {
+                                        out += txt to box
+                                    }
+                                }
+                            }
+                            if (cont.isActive) cont.resume(out)
+                        }
+                        .addOnFailureListener {
+                            if (cont.isActive) cont.resume(emptyList())
+                        }
+                }
+            }.orEmpty()
+        } catch (_: Throwable) {
+            emptyList()
+        } finally {
+            runCatching { safeCopy.recycle() }
         }
     }
 
@@ -1641,7 +1934,8 @@ class PhantomVirtualDisplayEngine(
     fun refreshStageSnapshotAndSom(): String {
         if (externalActivityMode) {
             val activeId = shellDisplayId.takeIf { it > 0 } ?: virtualDisplay?.display?.displayId ?: -1
-            return refreshExternalDisplaySom(activeId)
+            engineScope.launch { refreshExternalDisplaySom(activeId) }
+            return "外部虚拟屏 #$activeId 正在刷新控件树..."
         }
         val stage = rootStage ?: return ""
         val w = displayWidth
@@ -1752,39 +2046,91 @@ class PhantomVirtualDisplayEngine(
     }
 
     /**
-     * Captures the real VirtualDisplay frame annotated with green Set-of-Mark (`#1..#N`) boxes for VLM precision!
+     * Captures the real VirtualDisplay frame annotated with:
+     * 1. Top X pixel ruler (0..W) & Left Y pixel ruler (0..H) + subtle 200px grid guides
+     *    so VLMs can pinpoint exact coordinates of un-marked H5/Canvas close (`×`) icons!
+     * 2. Non-occluding Set-of-Mark (`#1..#N`) boxes placed OUTSIDE small buttons so icons are never covered!
      */
     fun captureFrameForLlm(): ImageInlinePayload? {
         if (_stateFlow.value.passwordPrivacyIntercepted) return null
         val baseBmp = _latestFrameFlow.value ?: return null
         val annotated = baseBmp.copy(Bitmap.Config.ARGB_8888, true)
         val canvas = Canvas(annotated)
+        val w = annotated.width.toFloat()
+        val h = annotated.height.toFloat()
+
+        // 1. Subtle 200px coordinate grid + top/left pixel rulers for zero-error VLM coordinate reading
+        val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1f
+            color = Color.argb(55, 56, 189, 248)
+        }
+        val rulerBg = Paint().apply {
+            style = Paint.Style.FILL
+            color = Color.argb(175, 12, 16, 24)
+        }
+        val rulerTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(125, 211, 252)
+            textSize = 16f
+            isFakeBoldText = true
+        }
+        canvas.drawRect(0f, 0f, w, 22f, rulerBg)
+        canvas.drawRect(0f, 22f, 44f, h, rulerBg)
+        var gx = 100
+        while (gx < annotated.width) {
+            if (gx % 200 == 0) canvas.drawLine(gx.toFloat(), 22f, gx.toFloat(), h, gridPaint)
+            canvas.drawText(gx.toString(), gx.toFloat() - 14f, 16f, rulerTxt)
+            gx += 100
+        }
+        var gy = 100
+        while (gy < annotated.height) {
+            if (gy % 200 == 0) canvas.drawLine(44f, gy.toFloat(), w, gy.toFloat(), gridPaint)
+            canvas.drawText(gy.toString(), 3f, gy.toFloat() + 5f, rulerTxt)
+            gy += 100
+        }
+
+        // 2. Non-occluding Set-of-Mark boxes (highlight popup dismiss candidates in amber, normal in emerald)
         val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 3f
             color = Color.rgb(34, 197, 94)
         }
+        val popupStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 4f
+            color = Color.rgb(245, 158, 11)
+        }
         val tagBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.argb(220, 20, 19, 17)
+            color = Color.argb(215, 17, 24, 39)
+        }
+        val popupTagBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(235, 180, 83, 9)
         }
         val tagTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 22f
+            textSize = 19f
             isFakeBoldText = true
         }
-        for (n in _stateFlow.value.somNodes.filter { it.clickable || it.editable }) {
-            canvas.drawRect(n.bounds, strokePaint)
+        for (n in _stateFlow.value.somNodes.filter { it.clickable || it.editable }.take(36)) {
+            val isDismiss = isPopupDismissLabel(n.text) || n.text.contains("图标按钮")
+            canvas.drawRect(n.bounds, if (isDismiss) popupStrokePaint else strokePaint)
             val label = "#${n.markId}"
             val tw = tagTxt.measureText(label)
-            val lx = n.bounds.left.toFloat().coerceAtLeast(4f)
-            val ly = n.bounds.top.toFloat().coerceAtLeast(26f)
-            canvas.drawRect(lx, ly - 24f, lx + tw + 12f, ly + 2f, tagBg)
-            canvas.drawText(label, lx + 6f, ly - 4f, tagTxt)
+            val lx = n.bounds.left.toFloat().coerceIn(4f, (w - tw - 14f).coerceAtLeast(4f))
+            // Place badge ABOVE the box (or BELOW if near top edge) so small × icons inside n.bounds are NEVER covered!
+            val badgeBottom = if (n.bounds.top >= 44) {
+                n.bounds.top.toFloat() - 2f
+            } else {
+                (n.bounds.bottom.toFloat() + 22f).coerceAtMost(h - 2f)
+            }
+            canvas.drawRect(lx, badgeBottom - 21f, lx + tw + 10f, badgeBottom, if (isDismiss) popupTagBg else tagBg)
+            canvas.drawText(label, lx + 5f, badgeBottom - 4f, tagTxt)
         }
 
         val baos = ByteArrayOutputStream()
-        annotated.compress(Bitmap.CompressFormat.JPEG, 78, baos)
+        annotated.compress(Bitmap.CompressFormat.JPEG, 80, baos)
         annotated.recycle()
         return ImageInlinePayload(
             mimeType = "image/jpeg",

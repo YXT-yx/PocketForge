@@ -47,5 +47,7 @@ dependencies {
     implementation(libs.conscrypt.android)
     implementation(libs.bouncycastle.prov)
     implementation(libs.bouncycastle.pkix)
+    implementation(libs.mlkit.text.recognition.chinese)
+    implementation(libs.kotlinx.serialization.json)
     testImplementation(libs.junit)
 }

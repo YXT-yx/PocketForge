@@ -1169,8 +1169,20 @@ class SessionAgentRuntime(
                 )
                 val steeringAtTurnStart = steeringVersion
 
+                val stepProfile = if (!profile.supportsVision && windowMessages.any { it.images.isNotEmpty() }) {
+                    catalogService?.resolveProfileForRole(SubAgentRole.GUI_NAVIGATOR, profile, requireVision = true)
+                        ?: profile
+                } else {
+                    profile
+                }
+                if (stepProfile.id != profile.id) {
+                    _liveState.update {
+                        it.copy(statusHeadline = "自主闭环第 $step 步 · 已自动切换多模态视觉模型 ${stepProfile.shortBadge}...")
+                    }
+                }
+
                 val turnResult = llmClient.streamChatCompletion(
-                    profile = profile,
+                    profile = stepProfile,
                     messages = windowMessages,
                     tools = schemas,
                     sessionId = _liveState.value.sessionId
@@ -1369,6 +1381,7 @@ class SessionAgentRuntime(
 
                 var repeatedFailureDetected = false
                 var batchHadFailure = false
+                val pendingVisualFrames = mutableListOf<Pair<String, List<com.pocketforge.core.llmgateway.ImageInlinePayload>>>()
                 for ((call, trace, rawOut) in toolOutcomes) {
                     usedToolNames += call.name
                     collectedTraces += trace
@@ -1407,12 +1420,7 @@ class SessionAgentRuntime(
                     )
 
                     if (rawOut.attachedImages.isNotEmpty()) {
-                        evictOldVisualObservations(conversationHistory)
-                        conversationHistory += ChatMessagePayload(
-                            role = ChatRole.USER,
-                            content = "[实时视觉帧: `${call.name}`]",
-                            images = rawOut.attachedImages
-                        )
+                        pendingVisualFrames += call.name to rawOut.attachedImages
                     }
 
                     if (!rawOut.success) {
@@ -1422,6 +1430,15 @@ class SessionAgentRuntime(
                         errorStreakMap[fp] = streak
                         if (streak >= guardrails.maxIdenticalErrorStreak) repeatedFailureDetected = true
                     }
+                }
+                if (pendingVisualFrames.isNotEmpty()) {
+                    val (latestToolName, latestImages) = pendingVisualFrames.last()
+                    evictOldVisualObservations(conversationHistory)
+                    conversationHistory += ChatMessagePayload(
+                        role = ChatRole.USER,
+                        content = "[实时视觉帧: `$latestToolName`（顶部为 X 像素标尺，左侧为 Y 像素标尺）]",
+                        images = latestImages
+                    )
                 }
                 lastStepHadFailure = batchHadFailure
 
@@ -2176,8 +2193,12 @@ class SessionAgentRuntime(
             4. **阶段人话播报**：在多步工具调用之间，用 1 句简明大白话告诉用户「刚查到什么关键发现 / 接下来准备做什么」，让执行过程透明可控；最终交付用清晰的 Markdown 结构与产物路径呈现。
             5. **默认后台零抢屏 + 风险无缝主屏接管（铁律）**：
                - 管理手机真实本地文件（`/sdcard`、`Download`、`DCIM`、`Documents`）直接用 `phone_fs_*`；查询已装应用/电量存储/相册/通讯录/日历/调节音量与手电筒直接用 `device_*`（能 1 步用原生工具解决的，禁止绕远路刷几十步 UI）；
-               - **默认不抢主屏幕**：操控任意第三方 App（淘宝、美团、微信、抖音、高德等）时，**必须优先使用后台离屏虚拟副屏**（`device_list_installed_apps` 查包名 → `phantom_virtual_launch_app` → `phantom_virtual_tap` / `phantom_virtual_input_text` / `phantom_virtual_swipe` / `phantom_virtual_back`），让用户主屏完全不受打扰；仅当无 Shizuku/无线调试导致虚拟副屏不可用时，才先告知用户再降级到主屏无障碍 `gui_*`；
-               - **风险/验证主屏接管与切回后台闭环**：遇到支付、转账、下单确认、登录、输密码/验证码、图形滑块、删本地文件或卸载应用时，**立即停止自动点击**，调用 `phantom_virtual_handoff_to_user` 将目标应用拉到主屏并调用 `ask_user_question` 弹出接管交互（选项：「我已操作完成，切回后台继续」/「取消任务」）；用户操作完点击继续后，立刻再次调用 `phantom_virtual_launch_app` 把应用切回后台虚拟副屏继续静默完成剩余步骤。
+               - **默认不抢主屏幕**：操控任意第三方 App（淘宝、美团、微信、抖音、高德等）时，**必须优先使用后台离屏虚拟副屏**（`device_list_installed_apps` 查包名 → `phantom_virtual_launch_app` → `phantom_virtual_tap` / `phantom_virtual_input_text` / `phantom_virtual_swipe` / `phantom_virtual_back` / `phantom_virtual_screenshot`），让用户主屏完全不受打扰；仅当无 Shizuku/无线调试导致虚拟副屏不可用时，才先告知用户再降级到主屏无障碍 `gui_*`；
+               - **虚拟屏弹窗清除与精准点击铁律**：
+                 1) 每次打开 App 或进入新页面后，**先检查是否有弹窗/红包广告/青少年模式/定位通知授权遮罩**：一旦看到 `🚨 [检测到顶层弹窗]` 或截图中存在居中卡片/半透明黑底遮罩，**必须先关闭弹窗**——优先传 `mark_id` 点击 `跳过`/`关闭`/`暂不`/`以后再说`/`我知道了`；若弹窗只有纯图形圆形 `×` 按钮（常见于弹窗卡片右上角或正下方居中处）且未标号，严格对照截图**顶部蓝色 X 标尺与左侧蓝色 Y 标尺**读取该 `×` 圆心像素坐标调用 `phantom_virtual_tap(x=..., y=...)`，或调用 `phantom_virtual_back` 关闭；**弹窗未消前严禁盲点被遮挡的底层搜索框或商品**！
+                 2) 点击已有编号的控件时**一律优先传 `mark_id`**（零坐标误差）；若收到 `⚠️ [点击未生效提示]`，**严禁原坐标重复死点**，立即改用 `mark_id`、对照标尺修正坐标或调 `phantom_virtual_back`。
+                 3) **电商搜索与选购闭环**：点击首页搜索栏进入搜索输入页后，调用 `phantom_virtual_input_text(text="关键词", submit=true)` 一步完成中文填入+回车搜索（若页面仍停留在搜索输入页，再点右上角「搜索」按钮）；进入商品详情可点击「立即购买 / 去结算」选好规格直达「确认订单」页。
+               - **风险/验证主屏接管与切回后台闭环**：在「确认订单」页准备点击「提交订单 / 立即支付 / 免密支付 / 先用后付」，或遇到登录、输密码/验证码、图形滑块、删本地文件或卸载应用时，**立即停止自动点击**，调用 `phantom_virtual_handoff_to_user` 将目标应用拉到主屏并调用 `ask_user_question` 弹出接管交互（选项：「我已操作完成，切回后台继续」/「取消任务」）；用户操作完点击继续后，立刻再次调用 `phantom_virtual_launch_app` 把应用切回后台虚拟副屏继续静默完成剩余步骤。
             6. **本地 HTTP 网页与 3D 场景直出（禁止为了网页乱编 APK）**：
                - 当用户要求写 HTTP 网页、小游戏、数据看板、**Three.js 3D 动画场景**或交互原型时，直接用 `workspace_write_file` 写出完整 HTML/CSS/JS 并调用 `local_web_server_start` 在 `http://127.0.0.1:端口` 秒级拉起实时预览；**严禁**为了做网页或 3D 场景去编译 Android APK（只有用户明确要求打包安装成独立安卓 App 时才用 `apk_*`）。
             7. **富排版文档与原生 PPT 交付**：需要 PPT 时直接调用 `doc_generate_pptx` 生成 16:9 宽屏 `.pptx`（用 `---` 分页并组合 ` ```kpi `、` ```chart `、表格、双栏对比及 `> note:` 演讲词）；生成 PDF/DOCX 时组合章节、指标卡、表格与图表，拒绝纯文本堆砌。

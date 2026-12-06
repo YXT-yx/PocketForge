@@ -20,8 +20,8 @@ class ShellDaemonClient(private val appContext: Context) {
 
     companion object {
         private const val TAG = "ShellDaemonClient"
-        private const val PORT = 43119
-        private const val TOKEN = "loom_vd_2026_v2"
+        private const val PORT = 43120
+        private const val TOKEN = "loom_vd_2026_v3"
     }
 
     private val startMutex = Mutex()
@@ -104,9 +104,14 @@ class ShellDaemonClient(private val appContext: Context) {
         requestText("/key?id=$id&code=$keyCode", timeoutMs = 3000) == "OK"
     }
 
-    suspend fun injectText(id: Int, text: String): String = withContext(Dispatchers.IO) {
+    suspend fun injectText(id: Int, text: String, pressEnter: Boolean = false): String = withContext(Dispatchers.IO) {
         val encoded = java.net.URLEncoder.encode(text, "UTF-8")
-        requestText("/text?id=$id&text=$encoded", timeoutMs = 4000) ?: "ERR:daemon_unreachable"
+        val enterFlag = if (pressEnter) "1" else "0"
+        requestText("/text?id=$id&text=$encoded&enter=$enterFlag", timeoutMs = 4500) ?: "ERR:daemon_unreachable"
+    }
+
+    suspend fun dumpDisplayNodesJson(id: Int, w: Int, h: Int): String? = withContext(Dispatchers.IO) {
+        requestText("/nodes?id=$id&w=$w&h=$h", timeoutMs = 3500)
     }
 
     suspend fun moveTaskToDisplay(taskId: Int, displayId: Int): Boolean = withContext(Dispatchers.IO) {
