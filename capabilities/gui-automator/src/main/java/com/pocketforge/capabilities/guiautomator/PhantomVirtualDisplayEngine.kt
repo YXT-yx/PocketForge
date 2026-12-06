@@ -42,6 +42,7 @@ import com.pocketforge.core.llmgateway.ImageInlinePayload
 import dalvik.system.DexClassLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -116,9 +117,17 @@ class PhantomVirtualDisplayEngine(
     private var activeWebView: WebView? = null
 
     private val shellVdClient = ShellVirtualDisplayClient(appContext)
+    private val shellDaemonClient = ShellDaemonClient(appContext)
+    private val engineScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
+    )
+    private var daemonPollerJob: kotlinx.coroutines.Job? = null
 
     @Volatile
     private var shellDisplayId: Int = -1
+
+    @Volatile
+    private var shellUsingDaemon: Boolean = false
 
     @Volatile
     private var shellDisplayFlagsLabel: String = ""
@@ -178,7 +187,7 @@ class PhantomVirtualDisplayEngine(
 
     @Synchronized
     fun ensureVirtualDisplayInitialized(): Int {
-        if (shellDisplayId > 0 && shellVdClient.currentServiceOrNull() != null) {
+        if (shellDisplayId > 0 && (shellUsingDaemon && shellDaemonClient.isAlive() || shellVdClient.currentServiceOrNull() != null)) {
             return shellDisplayId
         }
         virtualDisplay?.display?.displayId?.let { if (it > 0) return it }
@@ -234,71 +243,145 @@ class PhantomVirtualDisplayEngine(
      * + per-display WakeLock keeps Taobao / WeChat / Douyin genuinely isolated off-screen!
      */
     private suspend fun ensureShellPublicVirtualDisplayInitialized(): Pair<Int, String> {
-        val existingSvc = shellVdClient.currentServiceOrNull()
-        if (shellDisplayId > 0 && existingSvc != null) {
-            return shellDisplayId to shellDisplayFlagsLabel
+        if (shellDisplayId > 0) {
+            if (!shellUsingDaemon && shellVdClient.currentServiceOrNull() != null) {
+                return shellDisplayId to shellDisplayFlagsLabel
+            }
+            if (shellUsingDaemon && shellDaemonClient.isAlive()) {
+                return shellDisplayId to shellDisplayFlagsLabel
+            }
         }
-        val svc = shellVdClient.getOrBindService()
-            ?: return -1 to "Shizuku UserService 未连接（请确认 Shizuku 正在运行且已授权 Loom）"
 
         val w = displayWidth
         val h = displayHeight
         withContext(Dispatchers.Main) { dismissPresentationForExternalAppSync() }
 
-        // Release any old unprivileged App-UID private VirtualDisplay before creating the Shell-UID PUBLIC display
-        synchronized(this) {
-            runCatching { virtualDisplay?.release() }
-            virtualDisplay = null
-            if (shellDisplayId > 0) {
-                runCatching { svc.releaseDisplay(shellDisplayId) }
-                shellDisplayId = -1
+        // Path 1: Shizuku UserService (zero-copy Surface over Binder when Shizuku app is running)
+        val svc = shellVdClient.getOrBindService()
+        if (svc != null) {
+            synchronized(this) {
+                runCatching { virtualDisplay?.release() }
+                virtualDisplay = null
+                daemonPollerJob?.cancel()
+                daemonPollerJob = null
+                if (shellDisplayId > 0 && !shellUsingDaemon) {
+                    runCatching { svc.releaseDisplay(shellDisplayId) }
+                    shellDisplayId = -1
+                }
+                val oldReader = imageReader
+                val reader = createImageReader(w, h)
+                imageReader = reader
+                if (oldReader != null && oldReader !== reader) {
+                    bgHandler.postDelayed({ runCatching { oldReader.close() } }, 600L)
+                }
             }
-            val oldReader = imageReader
-            val reader = createImageReader(w, h)
-            imageReader = reader
-            if (oldReader != null && oldReader !== reader) {
-                bgHandler.postDelayed({ runCatching { oldReader.close() } }, 600L)
+            val surface = imageReader?.surface
+            if (surface != null) {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching { svc.createDisplay(w, h, VIRTUAL_DISPLAY_DPI, surface) }
+                        .getOrElse { "ERR:${it.message}" }
+                }
+                if (res.startsWith("OK:")) {
+                    val parts = res.split(":", limit = 4)
+                    val newId = parts.getOrNull(1)?.toIntOrNull() ?: -1
+                    val flagsLabel = parts.getOrNull(3).orEmpty().ifBlank { parts.getOrNull(2).orEmpty() }
+                    if (newId > 0) {
+                        shellDisplayId = newId
+                        shellUsingDaemon = false
+                        shellDisplayFlagsLabel = "Shizuku:$flagsLabel"
+                        externalActivityMode = true
+                        _stateFlow.update {
+                            it.copy(
+                                displayId = newId,
+                                isReady = true,
+                                width = w,
+                                height = h,
+                                stepSubtitle = "Shell 公共虚拟屏 #$newId 已就绪 [$flagsLabel]"
+                            )
+                        }
+                        Log.i("PhantomVD", "Upgraded to Shizuku UserService PUBLIC VirtualDisplay #$newId ($w×$h) [$flagsLabel]")
+                        return newId to shellDisplayFlagsLabel
+                    }
+                } else {
+                    Log.w("PhantomVD", "Shizuku UserService createDisplay failed ($res); trying app_process daemon")
+                }
             }
         }
 
-        val surface = imageReader?.surface ?: return -1 to "ImageReader Surface 创建失败"
-        val res = withContext(Dispatchers.IO) {
-            runCatching { svc.createDisplay(w, h, VIRTUAL_DISPLAY_DPI, surface) }
-                .getOrElse { "ERR:${it.message}" }
+        // Path 2: Built-in app_process Shell UID 2000 Daemon over Wireless ADB (no external Shizuku app required!)
+        val (daemonOk, daemonErr) = shellDaemonClient.ensureDaemonRunning()
+        if (!daemonOk) {
+            return -1 to "Shizuku UserService 未启动且内置 app_process 守护拉起失败：$daemonErr"
         }
+        synchronized(this) {
+            runCatching { virtualDisplay?.release() }
+            virtualDisplay = null
+        }
+        val res = shellDaemonClient.createDisplay(w, h, VIRTUAL_DISPLAY_DPI)
         if (!res.startsWith("OK:")) {
-            Log.e("PhantomVD", "Shell-UID createDisplay failed: $res")
-            return -1 to res.removePrefix("ERR:")
+            return -1 to "内置 Shell 守护进程创建虚拟屏失败：${res.removePrefix("ERR:")}"
         }
-        // Format: OK:<displayId>:<flagsHex>:<flagsLabel>
         val parts = res.split(":", limit = 4)
         val newId = parts.getOrNull(1)?.toIntOrNull() ?: -1
         val flagsLabel = parts.getOrNull(3).orEmpty().ifBlank { parts.getOrNull(2).orEmpty() }
         if (newId <= 0) {
-            return -1 to "Shell-UID 返回无效 displayId: $res"
+            return -1 to "内置 Shell 守护进程返回无效 displayId: $res"
         }
         shellDisplayId = newId
-        shellDisplayFlagsLabel = flagsLabel
+        shellUsingDaemon = true
+        shellDisplayFlagsLabel = "AppProcess:$flagsLabel"
         externalActivityMode = true
+        startDaemonFramePoller(newId)
         _stateFlow.update {
             it.copy(
                 displayId = newId,
                 isReady = true,
                 width = w,
                 height = h,
-                stepSubtitle = "Shell 公共虚拟屏 #$newId 已就绪 [$flagsLabel]"
+                stepSubtitle = "Shell 公共虚拟屏 #$newId 已就绪 [内置无线调试 · $flagsLabel]"
             )
         }
-        Log.i("PhantomVD", "Upgraded to Shell-UID PUBLIC VirtualDisplay #$newId ($w×$h) [$flagsLabel]")
-        return newId to flagsLabel
+        Log.i("PhantomVD", "Upgraded to app_process Shell-UID PUBLIC VirtualDisplay #$newId ($w×$h) [$flagsLabel]")
+        return newId to shellDisplayFlagsLabel
+    }
+
+    private fun startDaemonFramePoller(displayId: Int) {
+        daemonPollerJob?.cancel()
+        daemonPollerJob = engineScope.launch {
+            while (shellUsingDaemon && shellDisplayId == displayId) {
+                val curState = _stateFlow.value
+                if (!curState.passwordPrivacyIntercepted) {
+                    val bmp = shellDaemonClient.fetchFrameBitmap(displayId)
+                    if (bmp != null) {
+                        _latestFrameFlow.value = bmp
+                    }
+                }
+                val intervalMs = if (curState.pipMode == VirtualPipMode.MINI_WINDOW) 220L else 600L
+                delay(intervalMs)
+            }
+        }
+    }
+
+    private suspend fun pullFreshDaemonFrameIfNeeded(displayId: Int) {
+        if (shellUsingDaemon && shellDisplayId == displayId && !_stateFlow.value.passwordPrivacyIntercepted) {
+            shellDaemonClient.fetchFrameBitmap(displayId)?.let { _latestFrameFlow.value = it }
+        }
     }
 
     private fun releaseShellDisplayForLocalMode() {
         val oldShellId = shellDisplayId
+        val wasDaemon = shellUsingDaemon
+        daemonPollerJob?.cancel()
+        daemonPollerJob = null
         if (oldShellId > 0) {
             shellDisplayId = -1
+            shellUsingDaemon = false
             shellDisplayFlagsLabel = ""
-            runCatching { shellVdClient.currentServiceOrNull()?.releaseDisplay(oldShellId) }
+            if (wasDaemon) {
+                engineScope.launch { runCatching { shellDaemonClient.releaseDisplay(oldShellId) } }
+            } else {
+                runCatching { shellVdClient.currentServiceOrNull()?.releaseDisplay(oldShellId) }
+            }
         }
     }
 
@@ -393,6 +476,21 @@ class PhantomVirtualDisplayEngine(
     private fun resizeVirtualDisplayTo(targetW: Int, targetH: Int): Boolean {
         val current = _stateFlow.value
         val sId = shellDisplayId
+        if (sId > 0 && shellUsingDaemon && shellDaemonClient.isAlive()) {
+            if (current.width == targetW && current.height == targetH) return true
+            _latestFrameFlow.value = null
+            _stateFlow.update {
+                it.copy(
+                    width = targetW,
+                    height = targetH,
+                    stepSubtitle = "Shell 虚拟屏 #$sId 已调整为 ${targetW}×${targetH}"
+                )
+            }
+            engineScope.launch {
+                runCatching { shellDaemonClient.resizeDisplay(sId, targetW, targetH, VIRTUAL_DISPLAY_DPI) }
+            }
+            return true
+        }
         val shellSvc = if (sId > 0) shellVdClient.currentServiceOrNull() else null
         if (sId > 0 && shellSvc != null) {
             if (current.width == targetW && current.height == targetH) return true
@@ -986,16 +1084,21 @@ class PhantomVirtualDisplayEngine(
         val safeY = y.coerceIn(1, maxY).toFloat()
 
         val somSummary = if (externalActivityMode || presentation == null) {
-            val shellSvc = if (shellDisplayId == displayId) shellVdClient.currentServiceOrNull() else null
-            val injectedViaBinder = if (shellSvc != null) {
-                withContext(Dispatchers.IO) {
-                    runCatching { shellSvc.injectTap(displayId, safeX, safeY) == "OK" }.getOrDefault(false)
-                }
-            } else false
-            if (!injectedViaBinder) {
+            val injectedViaPrivilegedApi = if (shellDisplayId == displayId && shellUsingDaemon) {
+                shellDaemonClient.injectTap(displayId, safeX, safeY)
+            } else {
+                val shellSvc = if (shellDisplayId == displayId) shellVdClient.currentServiceOrNull() else null
+                if (shellSvc != null) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { shellSvc.injectTap(displayId, safeX, safeY) == "OK" }.getOrDefault(false)
+                    }
+                } else false
+            }
+            if (!injectedViaPrivilegedApi) {
                 ShizukuPrivilegeBridge.executePrivilegedShell("input -d $displayId tap ${safeX.toInt()} ${safeY.toInt()}")
             }
             delay(360)
+            pullFreshDaemonFrameIfNeeded(displayId)
             val targetPkg = _stateFlow.value.targetPackage
             val reclaimNote = if (targetPkg.isNotBlank()) reclaimEscapedTaskIfNeeded(displayId, targetPkg) else ""
             val som = refreshExternalDisplaySom(displayId)
@@ -1048,27 +1151,39 @@ class PhantomVirtualDisplayEngine(
         val ex = endX.coerceIn(1, maxX)
         val ey = endY.coerceIn(1, maxY)
         val somSummary = if (externalActivityMode || presentation == null) {
-            val shellSvc = if (shellDisplayId == displayId) shellVdClient.currentServiceOrNull() else null
-            val injectedViaBinder = if (shellSvc != null) {
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        shellSvc.injectSwipe(
-                            displayId,
-                            sx.toFloat(),
-                            sy.toFloat(),
-                            ex.toFloat(),
-                            ey.toFloat(),
-                            durationMs.toInt()
-                        ) == "OK"
-                    }.getOrDefault(false)
-                }
-            } else false
-            if (!injectedViaBinder) {
+            val injectedViaPrivilegedApi = if (shellDisplayId == displayId && shellUsingDaemon) {
+                shellDaemonClient.injectSwipe(
+                    displayId,
+                    sx.toFloat(),
+                    sy.toFloat(),
+                    ex.toFloat(),
+                    ey.toFloat(),
+                    durationMs.toInt()
+                )
+            } else {
+                val shellSvc = if (shellDisplayId == displayId) shellVdClient.currentServiceOrNull() else null
+                if (shellSvc != null) {
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            shellSvc.injectSwipe(
+                                displayId,
+                                sx.toFloat(),
+                                sy.toFloat(),
+                                ex.toFloat(),
+                                ey.toFloat(),
+                                durationMs.toInt()
+                            ) == "OK"
+                        }.getOrDefault(false)
+                    }
+                } else false
+            }
+            if (!injectedViaPrivilegedApi) {
                 ShizukuPrivilegeBridge.executePrivilegedShell(
                     "input -d $displayId swipe $sx $sy $ex $ey $durationMs"
                 )
             }
             delay(360)
+            pullFreshDaemonFrameIfNeeded(displayId)
             refreshExternalDisplaySom(displayId)
         } else {
             withContext(Dispatchers.Main) {
@@ -1111,18 +1226,23 @@ class PhantomVirtualDisplayEngine(
     suspend fun pressBackInVirtualDisplay(): String {
         val displayId = ensureVirtualDisplayInitialized()
         val somSummary = if (externalActivityMode || presentation == null) {
-            val shellSvc = if (shellDisplayId == displayId) shellVdClient.currentServiceOrNull() else null
-            val injectedViaBinder = if (shellSvc != null) {
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        shellSvc.injectKeyEvent(displayId, android.view.KeyEvent.KEYCODE_BACK) == "OK"
-                    }.getOrDefault(false)
-                }
-            } else false
-            if (!injectedViaBinder) {
+            val injectedViaPrivilegedApi = if (shellDisplayId == displayId && shellUsingDaemon) {
+                shellDaemonClient.injectKey(displayId, android.view.KeyEvent.KEYCODE_BACK)
+            } else {
+                val shellSvc = if (shellDisplayId == displayId) shellVdClient.currentServiceOrNull() else null
+                if (shellSvc != null) {
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            shellSvc.injectKeyEvent(displayId, android.view.KeyEvent.KEYCODE_BACK) == "OK"
+                        }.getOrDefault(false)
+                    }
+                } else false
+            }
+            if (!injectedViaPrivilegedApi) {
                 ShizukuPrivilegeBridge.executePrivilegedShell("input -d $displayId keyevent 4")
             }
             delay(320)
+            pullFreshDaemonFrameIfNeeded(displayId)
             refreshExternalDisplaySom(displayId)
         } else {
             withContext(Dispatchers.Main) {
@@ -1323,12 +1443,16 @@ class PhantomVirtualDisplayEngine(
 
         if (escapedTaskId <= 0) return ""
 
-        // Attempt 1: Direct Shell-UID UserService IActivityTaskManager.moveRootTaskToDisplay
-        var moved = shellVdClient.currentServiceOrNull()?.let { svc ->
-            withContext(Dispatchers.IO) {
-                runCatching { svc.moveTaskToDisplay(escapedTaskId, displayId) }.getOrDefault(false)
-            }
-        } ?: false
+        // Attempt 1: Direct Shell-UID Daemon or Shizuku UserService IActivityTaskManager.moveRootTaskToDisplay
+        var moved = if (shellUsingDaemon && shellDaemonClient.isAlive()) {
+            shellDaemonClient.moveTaskToDisplay(escapedTaskId, displayId)
+        } else {
+            shellVdClient.currentServiceOrNull()?.let { svc ->
+                withContext(Dispatchers.IO) {
+                    runCatching { svc.moveTaskToDisplay(escapedTaskId, displayId) }.getOrDefault(false)
+                }
+            } ?: false
+        }
 
         // Attempt 2: Direct Shizuku Binder IActivityTaskManager.moveRootTaskToDisplay(taskId, displayId)
         if (!moved) {
