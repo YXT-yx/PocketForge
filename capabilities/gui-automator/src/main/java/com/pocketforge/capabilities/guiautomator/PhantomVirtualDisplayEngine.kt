@@ -181,19 +181,39 @@ class PhantomVirtualDisplayEngine(
             val reader = createImageReader(w, h)
 
             val dm = appContext.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-            // IMPORTANT: Never use VIRTUAL_DISPLAY_FLAG_PUBLIC (requires signature permission CAPTURE_VIDEO_OUTPUT)!
-            val vd = runCatching {
-                dm.createVirtualDisplay(
-                    "PocketForgePhantomScreen",
-                    w,
-                    h,
-                    VIRTUAL_DISPLAY_DPI,
-                    reader.surface,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
-                )
-            }.recoverCatching {
-                dm.createVirtualDisplay("PocketForgePhantomScreen", w, h, VIRTUAL_DISPLAY_DPI, reader.surface, 0)
-            }.getOrNull()
+            // Progressive high-capability VirtualDisplay flags:
+            // SUPPORTS_TOUCH (1<<6) + SHOULD_SHOW_SYSTEM_DECORATIONS (1<<9) + TRUSTED (1<<10) + OWN_FOCUS (1<<14)
+            // keeps third-party apps (Taobao, WeChat, Douyin) focused inside the virtual display instead of bouncing to Display #0!
+            val flagTouch = 1 shl 6
+            val flagSysDecor = 1 shl 9
+            val flagTrusted = 1 shl 10
+            val flagOwnFocus = 1 shl 14
+            val flagOwnContent = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+            val flagCandidates = listOf(
+                flagOwnContent or flagTouch or flagSysDecor or flagTrusted or flagOwnFocus,
+                flagOwnContent or flagTouch or flagTrusted or flagOwnFocus,
+                flagOwnContent or flagTouch or flagOwnFocus,
+                flagOwnContent or flagTouch,
+                flagOwnContent,
+                0
+            )
+            var vd: VirtualDisplay? = null
+            for (flags in flagCandidates) {
+                vd = runCatching {
+                    dm.createVirtualDisplay(
+                        "LoomPhantomScreen",
+                        w,
+                        h,
+                        VIRTUAL_DISPLAY_DPI,
+                        reader.surface,
+                        flags
+                    )
+                }.getOrNull()
+                if (vd != null && vd.display != null && vd.display.displayId > 0) {
+                    Log.d("PhantomVD", "Created VirtualDisplay #${vd.display.displayId} with flags=0x${flags.toString(16)}")
+                    break
+                }
+            }
 
             imageReader = reader
             virtualDisplay = vd
@@ -553,11 +573,12 @@ class PhantomVirtualDisplayEngine(
                 // Break Android ActivityTaskManager cross-display Task reuse (if target app already had a Task on
                 // Display #0 or another virtual display, `am start --display` would reuse that other display's Task
                 // and leave our displayId black with mHasContent=false!)
+                ensureMultiDisplaySystemFlagsOnce()
                 var lastLaunchOut = ""
                 var frameVerified = false
                 var attemptUsed = 0
                 val launchCommands = listOf(
-                    "am start --display $displayId -W -n $comp",
+                    "am start --display $displayId --windowingMode 1 -f 0x18000000 -W -n $comp",
                     "am start --display $displayId --windowingMode 1 --activity-clear-task -W -n $comp"
                 )
                 for ((idx, launchCmd) in launchCommands.withIndex()) {
@@ -565,7 +586,7 @@ class PhantomVirtualDisplayEngine(
                     _latestFrameFlow.value = null
                     if (packageName != appContext.packageName && packageName != "com.android.systemui") {
                         ShizukuPrivilegeBridge.executePrivilegedShell("am force-stop $packageName")
-                        delay(if (idx == 0) 80L else 160L)
+                        delay(if (idx == 0) 120L else 220L)
                     }
                     val (code, out) = ShizukuPrivilegeBridge.executePrivilegedShell(launchCmd)
                     lastLaunchOut = out
@@ -574,20 +595,29 @@ class PhantomVirtualDisplayEngine(
                         !out.contains("Error: Activity not started", ignoreCase = true)
                     if (!launchedOk) continue
 
-                    // Wait up to 1.5s until ImageReader delivers a real, visually non-black frame on displayId
-                    repeat(15) {
+                    // Wait up to 4.5s for heavy apps (Taobao, WeChat, Douyin) to cold-start and render on displayId;
+                    // if the app escaped to Display #0 mid-splash, immediately pull its Task back onto displayId!
+                    var checkedEscape = false
+                    repeat(45) { tick ->
                         val frame = _latestFrameFlow.value
                         if (frame != null && isFrameVisuallyNonBlank(frame)) {
                             frameVerified = true
                             return@repeat
+                        }
+                        if (!checkedEscape && tick == 14) {
+                            checkedEscape = true
+                            reclaimEscapedTaskIfNeeded(displayId, packageName)
                         }
                         delay(100)
                     }
                     if (frameVerified) break
                 }
 
+                // Final escape check after splash -> MainActivity transition
+                val reclaimNote = reclaimEscapedTaskIfNeeded(displayId, packageName)
+
                 if (frameVerified || _latestFrameFlow.value != null) {
-                    delay(150)
+                    delay(180)
                     val somSummary = refreshExternalDisplaySom(displayId)
                     val statusTag = if (frameVerified) {
                         "画面非黑屏校验通过 (第 $attemptUsed 次投屏)"
@@ -611,11 +641,12 @@ class PhantomVirtualDisplayEngine(
                     }
                     saveRingBufferSnapshotNote(traceLine)
                     return buildString {
-                        appendLine("已在独立离屏虚拟屏 #$displayId 启动 `$packageName`（$statusTag，已阻断跨屏实例复用并卸载遮罩窗）。")
+                        appendLine("已在独立离屏虚拟屏 #$displayId 启动 `$packageName`（$statusTag，已启用防逃逸守护）。")
+                        if (reclaimNote.isNotBlank()) appendLine(reclaimNote)
                         if (somSummary.isNotBlank()) appendLine(somSummary)
                     }
                 }
-                return "特权通道已尝试 2 次投屏 `am start --display $displayId`，但目标组件未在该屏幕渲染有效画面 (`$packageName`)。最后回执：${lastLaunchOut.take(240)}。可改用 `gui_launch_app` 在主屏打开。"
+                return "[VIRTUAL_DISPLAY_LAUNCH_FAILED] 特权通道已等待 4.5s 并尝试 2 次投屏 `am start --display $displayId`，但 `$packageName` 未在虚拟副屏渲染有效画面。${if (reclaimNote.isNotBlank()) "$reclaimNote " else ""}最后回执：${lastLaunchOut.take(240)}。请勿擅自抢占主屏，可先用 `ask_user_question` 询问用户是否授权切换到主屏执行。"
             }
             return "特权通道无法解析目标启动组件 (`$packageName`)。可改用 `gui_launch_app` 在主屏打开。"
         }
@@ -858,8 +889,11 @@ class PhantomVirtualDisplayEngine(
 
         val somSummary = if (externalActivityMode || presentation == null) {
             ShizukuPrivilegeBridge.executePrivilegedShell("input -d $displayId tap ${safeX.toInt()} ${safeY.toInt()}")
-            delay(320)
-            refreshExternalDisplaySom(displayId)
+            delay(360)
+            val targetPkg = _stateFlow.value.targetPackage
+            val reclaimNote = if (targetPkg.isNotBlank()) reclaimEscapedTaskIfNeeded(displayId, targetPkg) else ""
+            val som = refreshExternalDisplaySom(displayId)
+            if (reclaimNote.isNotBlank()) "$reclaimNote\n$som" else som
         } else {
             withContext(Dispatchers.Main) {
                 val decor = presentation?.window?.decorView
@@ -1091,6 +1125,125 @@ class PhantomVirtualDisplayEngine(
         }
         return "$status\n请立即调用 `ask_user_question` 弹出接管交互卡片（选项：「我已操作完成，切回后台继续」/「取消本次任务」），待用户确认后再调用 `phantom_virtual_launch_app(\"$pkg\")` 切回后台虚拟副屏继续静默执行。"
     }
+
+    @Volatile
+    private var multiDisplayFlagsConfigured = false
+
+    private suspend fun ensureMultiDisplaySystemFlagsOnce() {
+        if (multiDisplayFlagsConfigured) return
+        multiDisplayFlagsConfigured = true
+        runCatching {
+            ShizukuPrivilegeBridge.executePrivilegedShell(
+                "settings put global force_resizable_activities 1; settings put global enable_freeform_support 1"
+            )
+        }
+    }
+
+    /**
+     * Anti-Escape Guard:
+     * Detects when a third-party app (e.g. Taobao / WeChat / Douyin) escapes from our VirtualDisplay
+     * back onto physical Display #0 (via internal `ApplicationContext.startActivity(NEW_TASK)` / `singleTask`)
+     * and immediately pulls its Task back onto our VirtualDisplay via Shizuku `IActivityTaskManager.moveRootTaskToDisplay`
+     * (with privileged shell fallback)!
+     */
+    private suspend fun reclaimEscapedTaskIfNeeded(displayId: Int, targetPackage: String): String {
+        if (targetPackage.isBlank() || targetPackage == appContext.packageName) return ""
+        val svc = PocketAccessibilityService.instanceFlow.value
+        val vdHasTarget = runCatching {
+            svc?.windowsOnAllDisplays?.get(displayId).orEmpty().any {
+                it.root?.packageName?.toString() == targetPackage
+            }
+        }.getOrDefault(false)
+        val mainScreenHijacked = PocketAccessibilityService.foregroundPackage.value == targetPackage
+        if (vdHasTarget && !mainScreenHijacked) return ""
+
+        // Query dumpsys activity activities to find any Task of targetPackage sitting on Display #0
+        val (code, dump) = ShizukuPrivilegeBridge.executePrivilegedShell(
+            "dumpsys activity activities | grep -E 'Display #|Task\\{|realActivity=' | head -n 160"
+        )
+        if (code != 0 || dump.isBlank()) return ""
+
+        var currentDisplay = -1
+        var escapedTaskId = -1
+        val taskIdRegex = Regex("Task\\{[^#]*#(\\d+)")
+        val altTaskIdRegex = Regex("id=(\\d+)")
+        var lastTaskIdInBlock = -1
+
+        for (rawLine in dump.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.startsWith("Display #")) {
+                currentDisplay = line.removePrefix("Display #").takeWhile { it.isDigit() }.toIntOrNull() ?: -1
+                lastTaskIdInBlock = -1
+            } else if (line.contains("Task{")) {
+                lastTaskIdInBlock = taskIdRegex.find(line)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: altTaskIdRegex.find(line)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: -1
+                if (currentDisplay == 0 && lastTaskIdInBlock > 0 && line.contains(targetPackage)) {
+                    escapedTaskId = lastTaskIdInBlock
+                    break
+                }
+            } else if (currentDisplay == 0 && lastTaskIdInBlock > 0 && line.contains(targetPackage)) {
+                escapedTaskId = lastTaskIdInBlock
+                break
+            }
+        }
+
+        if (escapedTaskId <= 0) return ""
+
+        // Attempt 1: Direct Shizuku Binder IActivityTaskManager.moveRootTaskToDisplay(taskId, displayId)
+        var moved = tryMoveRootTaskViaShizukuBinder(escapedTaskId, displayId)
+
+        // Attempt 2: Privileged Shell fallback (am display move-stack / am task move)
+        if (!moved) {
+            val (c1, _) = ShizukuPrivilegeBridge.executePrivilegedShell("am display move-stack $escapedTaskId $displayId")
+            moved = (c1 == 0)
+        }
+        if (!moved) {
+            val (c2, _) = ShizukuPrivilegeBridge.executePrivilegedShell("am task move $escapedTaskId $displayId")
+            moved = (c2 == 0)
+        }
+
+        if (moved) {
+            delay(320)
+            Log.d("PhantomVD", "Reclaimed escaped task #$escapedTaskId ($targetPackage) from Display #0 -> Display #$displayId")
+            return "[防逃逸守护] 检测到 `$targetPackage` 尝试跳回主屏，已自动将其任务 #$escapedTaskId 拉回后台虚拟屏 #$displayId。"
+        }
+        return "[VIRTUAL_DISPLAY_ESCAPED] `$targetPackage` 内部页面强行跳到了物理主屏 (Task #$escapedTaskId)，当前 ROM 限制跨屏强移。请暂停盲操作并用 `ask_user_question` 询问用户是否切换主屏接管。"
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun tryMoveRootTaskViaShizukuBinder(taskId: Int, displayId: Int): Boolean = runCatching {
+        if (!rikka.shizuku.Shizuku.pingBinder() ||
+            rikka.shizuku.Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        val rawBinder = rikka.shizuku.SystemServiceHelper.getSystemService("activity_task") ?: return false
+        val wrapped = rikka.shizuku.ShizukuBinderWrapper(rawBinder)
+        val stubClass = Class.forName("android.app.IActivityTaskManager\$Stub")
+        val asInterface = stubClass.getMethod("asInterface", android.os.IBinder::class.java)
+        val atm = asInterface.invoke(null, wrapped) ?: return false
+
+        // Try Android 12-16 signatures: moveRootTaskToDisplay(int, int) or moveStackToDisplay(int, int)
+        val m2 = atm.javaClass.methods.firstOrNull {
+            (it.name == "moveRootTaskToDisplay" || it.name == "moveStackToDisplay") &&
+                it.parameterTypes.size == 2 &&
+                it.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                it.parameterTypes[1] == Int::class.javaPrimitiveType
+        }
+        if (m2 != null) {
+            m2.invoke(atm, taskId, displayId)
+            return true
+        }
+        val m3 = atm.javaClass.methods.firstOrNull {
+            it.name == "moveRootTaskToDisplay" && it.parameterTypes.size == 3
+        }
+        if (m3 != null) {
+            m3.invoke(atm, taskId, displayId, true)
+            return true
+        }
+        false
+    }.getOrDefault(false)
 
     /**
      * Extracts real Set-of-Mark (`[#1]..[#N]`) interactive elements from an external Activity
